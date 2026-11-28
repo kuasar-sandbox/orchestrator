@@ -269,6 +269,17 @@ class OrchestratorProxyGoSelection(unittest.TestCase):
                 self.assertIn('-buildid=orchestrator-inplace-target', rows[7]['argv'])
                 self.assertEqual(json.loads(native_log.read_text().splitlines()[-1]),
                     ['-B', str(owner/'scripts/test_fdb_assets.py'), '--arch', arch, '--output', str(output)])
+        # Named selections retain the same admitted Go driver/workspace and
+        # must not enter the unrelated native database preparation command.
+        log.unlink(); native_log.unlink()
+        result = subprocess.run(['bash', str(wrapper), 'x86_64', str(output),
+                                 'custom-proxy', 'telemetry-grpc-probe'],
+                                cwd=owner, env=env, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = [json.loads(line) for line in log.read_text().splitlines()]
+        self.assertEqual(len(rows), 2)
+        self.assertEqual([row['env']['GOWORK'] for row in rows], [env['GOWORK']]*2)
+        self.assertFalse(native_log.exists())
         selected_root = self.root / 'selected-root'
         (selected_root/'bin').mkdir(parents=True)
         shutil.copy2(driver,selected_root/'bin/go')
