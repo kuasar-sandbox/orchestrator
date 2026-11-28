@@ -43,9 +43,11 @@ for helper in "$@"; do
                 -o "$WORK/$helper" ./examples/custom-proxy ;;
     esac
 done
-if [ -n "${selected[fdbserver-test]:-}${selected[fdbcli-test]:-}" ]; then
-    # Cluster cases consume this authenticated server/client pair. Preserve its
-    # native runtime validation and download it once only when requested.
+# Cluster cases consume this authenticated server/client pair. Preserve its
+# native runtime validation and direct delivery when both outputs are selected.
+if [ -n "${selected[fdbserver-test]:-}" ] && [ -n "${selected[fdbcli-test]:-}" ]; then
+    python3 -B "$ROOT/scripts/test_fdb_assets.py" --arch "$arch" --output "$WORK"
+elif [ -n "${selected[fdbserver-test]:-}${selected[fdbcli-test]:-}" ]; then
     work="$(mktemp -d)"
     trap 'rm -rf "$work"' EXIT
     python3 -B "$ROOT/scripts/test_fdb_assets.py" --arch "$arch" --output "$work"
