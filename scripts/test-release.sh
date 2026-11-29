@@ -394,7 +394,7 @@ for path in ./bin/node-ctl ./bin/cluster-ctl ./bin/node-stub-ctl \
   ./bin/e2b-key-ctl ./bin/run-cluster-ctl ./lib/cluster-ctl/ld.so \
   ./lib/cluster-ctl/libfdb_c.so ./lib/cluster-ctl/libresolv.so.2 ./share/licenses/orchestrator/native/runtime.json \
   ./deploy/node-ctl.service \
-  ./deploy/node-telemetry.service ./deploy/telemetry.example.yaml \
+  ./deploy/node-telemetry.service ./deploy/node-telemetry.sysusers.conf ./deploy/telemetry.example.yaml \
   ./deploy/telemetry-fanout.example.yaml \
   ./deploy/telemetry-prometheus.example.yaml \
   ./deploy/telemetry-clickhouse.example.yaml \
@@ -407,6 +407,9 @@ for path in ./bin/node-ctl ./bin/cluster-ctl ./bin/node-stub-ctl \
   ./share/licenses/orchestrator/go-toolchain/"$go_toolchain"/LICENSE; do
   tar -tzf "$archive" | grep -Fx "$path" >/dev/null || fail "archive is missing $path"
 done
+tar -xOf "$archive" ./deploy/node-telemetry.sysusers.conf > "$TMP/packaged-telemetry.sysusers.conf"
+cmp -s "$fixture_root/deploy/node-telemetry.sysusers.conf" "$TMP/packaged-telemetry.sysusers.conf" \
+  || fail "archive changed the telemetry sysusers definition"
 if tar -tzf "$archive" | grep -E '(^|/)sources/|SOURCES[.]tsv|GO-BUILD-INFO[.]tsv|GO-MODULES[.]tsv|MATERIALS[.]sha256|CLOUD-HYPERVISOR-Cargo.lock' >/dev/null; then
   fail "new archive includes historical source or build records"
 fi
@@ -440,6 +443,18 @@ repack_candidate() (
   tar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@1700000000 \
     -czf "$candidate/assets/$(basename "$archive")" -C "$candidate/root" .
 )
+
+candidate="$TMP/missing-telemetry-sysusers"
+cp -a "$TMP/bundle" "$candidate"
+mkdir "$candidate/root"
+tar -xzf "$archive" -C "$candidate/root"
+rm "$candidate/root/deploy/node-telemetry.sysusers.conf"
+repack_candidate "$candidate"
+if "$fixture_root/scripts/release.sh" validate v1.2.3 "$fixture_arch" "$candidate" > "$candidate/result.log" 2>&1; then
+  fail "validator accepted telemetry without its sysusers definition"
+fi
+grep -Fq 'missing member "./deploy/node-telemetry.sysusers.conf"' "$candidate/result.log" \
+  || fail "missing telemetry sysusers was rejected for an unrelated reason"
 
 git clone --quiet --no-local "$fixture_root" "$TMP/target-source"
 for target in "darwin/$fixture_goarch" "linux/$other_goarch"; do
