@@ -55,6 +55,7 @@ var archiveContract = map[string]entryContract{
 	"./deploy/node-ctl.service":                     {typeflag: tar.TypeReg, mode: 0o644},
 	"./deploy/node-proxy.service":                   {typeflag: tar.TypeReg, mode: 0o644},
 	"./deploy/node-telemetry.service":               {typeflag: tar.TypeReg, mode: 0o644},
+	"./deploy/node-telemetry.sysusers.conf":          {typeflag: tar.TypeReg, mode: 0o644},
 	"./deploy/cluster-registry.service":             {typeflag: tar.TypeReg, mode: 0o644},
 	"./deploy/cluster-router.service":               {typeflag: tar.TypeReg, mode: 0o644},
 	"./deploy/cluster-placer.service":               {typeflag: tar.TypeReg, mode: 0o644},
