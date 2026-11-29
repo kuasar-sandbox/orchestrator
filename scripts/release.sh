@@ -208,6 +208,7 @@ package_release() {
   copy_file deploy/node-ctl.service deploy/node-ctl.service
   copy_file deploy/node-proxy.service deploy/node-proxy.service
   copy_file deploy/node-telemetry.service deploy/node-telemetry.service
+  copy_file deploy/node-telemetry.sysusers.conf deploy/node-telemetry.sysusers.conf
   copy_file deploy/cluster-registry.service deploy/cluster-registry.service
   copy_file deploy/cluster-router.service deploy/cluster-router.service
   copy_file deploy/cluster-placer.service deploy/cluster-placer.service

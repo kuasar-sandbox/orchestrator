@@ -5,6 +5,7 @@ package main
 import (
 	"archive/tar"
 	"compress/gzip"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
@@ -14,6 +15,11 @@ import (
 
 func archiveFixture(t *testing.T, memberSize int, trailing []byte) string {
 	t.Helper()
+	return archiveFixtureWithEntries(t, memberSize, trailing, nil, "")
+}
+
+func archiveFixtureWithEntries(t *testing.T, memberSize int, trailing []byte, extra map[string]entryContract, omitted string) string {
+	t.Helper()
 	name := filepath.Join(t.TempDir(), "fixture.tar.gz")
 	file, err := os.Create(name)
 	if err != nil {
@@ -21,13 +27,16 @@ func archiveFixture(t *testing.T, memberSize int, trailing []byte) string {
 	}
 	gz := gzip.NewWriter(file)
 	tw := tar.NewWriter(gz)
+	entries := maps.Clone(archiveContract)
+	maps.Copy(entries, extra)
+	delete(entries, omitted)
 	var names []string
-	for name := range archiveContract {
+	for name := range entries {
 		names = append(names, name)
 	}
 	sort.Strings(names)
 	for _, name := range names {
-		entry := archiveContract[name]
+		entry := entries[name]
 		header := &tar.Header{Name: name, Mode: entry.mode, Typeflag: entry.typeflag}
 		if entry.typeflag == tar.TypeReg {
 			header.Size = int64(memberSize)
@@ -54,6 +63,22 @@ func archiveFixture(t *testing.T, memberSize int, trailing []byte) string {
 		t.Fatal(err)
 	}
 	return name
+}
+
+func TestArchiveTelemetrySysusers(t *testing.T) {
+	const name = "./deploy/node-telemetry.sysusers.conf"
+	t.Run("present", func(t *testing.T) {
+		extra := map[string]entryContract{name: {typeflag: tar.TypeReg, mode: 0o644}}
+		if err := validateArchive(archiveFixtureWithEntries(t, 16, nil, extra, "")); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("missing", func(t *testing.T) {
+		err := validateArchive(archiveFixtureWithEntries(t, 16, nil, nil, name))
+		if err == nil || !strings.Contains(err.Error(), "missing member \""+name+"\"") {
+			t.Fatalf("want missing telemetry sysusers rejection, got %v", err)
+		}
+	})
 }
 
 func TestArchiveTrailer(t *testing.T) {
