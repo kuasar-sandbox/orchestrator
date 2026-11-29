@@ -460,3 +460,184 @@ func TestWebSocketFailed101FlushDoesNotReturnResponseOwnership(t *testing.T) {
 		t.Fatalf("hijacked client was not closed: %v", err)
 	}
 }
+
+func ordinaryHopHeaders() http.Header {
+	return http.Header{
+		"Connection":          {" , kEeP-aLiVe, \tX-HOP\t, ,", "x-second, X-Wrapper,"},
+		"X-Hop":               {"remove"},
+		"X-Second":            {"remove"},
+		"X-Wrapper":           {"upstream"},
+		"Keep-Alive":          {"timeout=60"},
+		"Proxy-Connection":    {"keep-alive"},
+		"Proxy-Authenticate":  {"Basic realm=upstream"},
+		"Proxy-Authorization": {"Basic upstream"},
+		"Te":                  {"trailers"},
+		"Trailer":             {"X-Trailer"},
+		"Transfer-Encoding":   {"chunked"},
+		"Upgrade":             {"h2c"},
+	}
+}
+
+func TestWriteHTTPResponseFiltersUpstreamHeaders(t *testing.T) {
+	headers := ordinaryHopHeaders()
+	headers.Set("Content-Type", "text/plain")
+	headers.Set("Content-Length", "4")
+	headers.Set("Retry-After", "1")
+	headers.Set(proxy.HeaderProxyError, proxy.ProxyErrorMaxInflightReached)
+	headers["Set-Cookie"] = []string{"one=yes", "two=yes"}
+	original := headers.Clone()
+	upstream := &http.Response{
+		StatusCode: http.StatusTooManyRequests, Header: headers,
+		Body: io.NopCloser(strings.NewReader("busy")),
+	}
+	w := httptest.NewRecorder()
+	w.Header().Set("X-Wrapper", "preserved")
+	proxy.WriteHTTPResponse(w, upstream)
+	resp := w.Result()
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusTooManyRequests || w.Body.String() != "busy" || !w.Flushed {
+		t.Fatalf("response status=%d body=%q flushed=%v", resp.StatusCode, w.Body.String(), w.Flushed)
+	}
+	for name := range ordinaryHopHeaders() {
+		want := ""
+		if name == "X-Wrapper" {
+			want = "preserved"
+		}
+		if got := resp.Header.Values(name); len(got) > 0 && (want == "" || !reflect.DeepEqual(got, []string{want})) {
+			t.Errorf("downstream %s=%q, want %q", name, got, want)
+		}
+	}
+	for name, want := range map[string]string{
+		"Content-Type": "text/plain", "Content-Length": "4", "Retry-After": "1",
+		proxy.HeaderProxyError: proxy.ProxyErrorMaxInflightReached, "X-Wrapper": "preserved",
+	} {
+		if got := resp.Header.Get(name); got != want {
+			t.Errorf("end-to-end %s=%q, want %q", name, got, want)
+		}
+	}
+	if got := resp.Header.Values("Set-Cookie"); !reflect.DeepEqual(got, []string{"one=yes", "two=yes"}) {
+		t.Errorf("Set-Cookie=%q", got)
+	}
+	if !reflect.DeepEqual(upstream.Header, original) {
+		t.Fatalf("upstream headers were mutated: got %v, want %v", upstream.Header, original)
+	}
+}
+
+func TestForwardHTTPFiltersHopHeadersAndStreams(t *testing.T) {
+	for _, http2 := range []bool{false, true} {
+		t.Run(fmt.Sprintf("http2=%v", http2), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			continueBody := make(chan struct{})
+			backendDone, forwardDone := make(chan error, 1), make(chan error, 1)
+			front := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				original := r.Header.Clone()
+				backend, peer := net.Pipe()
+				defer backend.Close()
+				_ = peer.SetDeadline(time.Now().Add(5 * time.Second))
+				go func() {
+					defer peer.Close()
+					backendDone <- func() error {
+						request, err := http.ReadRequest(bufio.NewReader(peer))
+						if err != nil {
+							return err
+						}
+						defer request.Body.Close()
+						body, err := io.ReadAll(request.Body)
+						if err != nil || string(body) != "request-body" {
+							return fmt.Errorf("guest body=%q err=%v", body, err)
+						}
+						for name := range ordinaryHopHeaders() {
+							want := ""
+							if name == "Connection" {
+								want = "close" // The proxy owns this one-shot backend connection.
+							}
+							if got := request.Header.Get(name); got != want {
+								return fmt.Errorf("guest %s=%q, want %q", name, got, want)
+							}
+						}
+						if request.Header.Get("X-Rewrite-Hop") != "" || request.Header.Get("Authorization") != "Bearer guest" ||
+							request.Header.Get("Cookie") != "session=yes" || !reflect.DeepEqual(request.Header.Values("X-End-To-End"), []string{"one", "two"}) {
+							return fmt.Errorf("incorrect guest headers: %v", request.Header)
+						}
+						_, err = io.WriteString(peer, "HTTP/1.1 200 OK\r\nConnection: keep-alive, X-Hop\r\nConnection: \t x-second, X-Wrapper\t\r\nX-Hop: remove\r\nX-Second: remove\r\nX-Wrapper: upstream\r\nKeep-Alive: timeout=60\r\nUpgrade: h2c\r\nContent-Type: text/plain\r\nContent-Length: 11\r\nSet-Cookie: one=yes\r\nSet-Cookie: two=yes\r\n\r\nfirst")
+						if err != nil {
+							return err
+						}
+						select {
+						case <-continueBody:
+						case <-ctx.Done():
+							return ctx.Err()
+						}
+						_, err = io.WriteString(peer, "second")
+						return err
+					}()
+				}()
+				w.Header().Set("X-Wrapper", "preserved")
+				accepted := 0
+				err := proxy.ForwardHTTP(w, r, backend, nil, func(out *http.Request) error {
+					for name, values := range ordinaryHopHeaders() {
+						out.Header[name] = values
+					}
+					out.Header.Add("Connection", "X-Rewrite-Hop")
+					out.Header.Set("X-Rewrite-Hop", "remove after rewrite")
+					return nil
+				}, func() { accepted++ })
+				if err == nil && (!reflect.DeepEqual(r.Header, original) || accepted != 1) {
+					err = fmt.Errorf("original headers changed or response accepted %d times", accepted)
+				}
+				forwardDone <- err
+			}))
+			front.EnableHTTP2 = http2
+			front.StartTLS()
+			defer front.Close()
+			request, err := http.NewRequestWithContext(ctx, http.MethodPost, front.URL+"/stream", strings.NewReader("request-body"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			request.Header.Set("Authorization", "Bearer guest")
+			request.Header.Set("Cookie", "session=yes")
+			request.Header["X-End-To-End"] = []string{"one", "two"}
+			resp, err := front.Client().Do(request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			wantProto := 1
+			if http2 {
+				wantProto = 2
+			}
+			if resp.ProtoMajor != wantProto || resp.StatusCode != http.StatusOK {
+				t.Fatalf("response=%s %d", resp.Proto, resp.StatusCode)
+			}
+			for _, name := range []string{"Connection", "Keep-Alive", "Upgrade", "X-Hop", "X-Second"} {
+				if got := resp.Header.Get(name); got != "" {
+					t.Errorf("downstream %s=%q", name, got)
+				}
+			}
+			if resp.Header.Get("X-Wrapper") != "preserved" || resp.Header.Get("Content-Type") != "text/plain" ||
+				!reflect.DeepEqual(resp.Header.Values("Set-Cookie"), []string{"one=yes", "two=yes"}) {
+				t.Errorf("incorrect downstream headers: %v", resp.Header)
+			}
+			prefix := make([]byte, len("first"))
+			if _, err := io.ReadFull(resp.Body, prefix); err != nil || string(prefix) != "first" {
+				t.Fatalf("first streamed bytes=%q err=%v", prefix, err)
+			}
+			close(continueBody)
+			tail, err := io.ReadAll(resp.Body)
+			if err != nil || string(tail) != "second" {
+				t.Fatalf("streamed tail=%q err=%v", tail, err)
+			}
+			for _, done := range []<-chan error{backendDone, forwardDone} {
+				select {
+				case err := <-done:
+					if err != nil {
+						t.Fatal(err)
+					}
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+			}
+		})
+	}
+}

@@ -137,17 +137,20 @@ func isWebSocketUpgrade(h http.Header) bool {
 }
 
 func normalizeWebSocketHeaders(h http.Header) {
-	for _, value := range h.Values("Connection") {
-		for _, token := range strings.Split(value, ",") {
-			h.Del(strings.TrimSpace(token))
-		}
-	}
 	removeHopHeaders(h)
 	h.Set("Connection", "Upgrade")
 	h.Set("Upgrade", "websocket")
 }
 
 func removeHopHeaders(h http.Header) {
+	// Connection can name additional fields that belong only to this hop.
+	for _, value := range h.Values("Connection") {
+		for _, token := range strings.Split(value, ",") {
+			if name := strings.TrimSpace(token); name != "" {
+				h.Del(name)
+			}
+		}
+	}
 	for _, k := range []string{
 		"Connection", "Proxy-Connection", "Keep-Alive", "Proxy-Authenticate",
 		"Proxy-Authorization", "Te", "Trailer", "Transfer-Encoding", "Upgrade",
@@ -160,7 +163,9 @@ func removeHopHeaders(h http.Header) {
 // arrives, preserving streaming semantics without keeping a reusable upstream
 // connection alive.
 func WriteHTTPResponse(w http.ResponseWriter, resp *http.Response) {
-	copyHeader(w.Header(), resp.Header)
+	headers := resp.Header.Clone()
+	removeHopHeaders(headers)
+	copyHeader(w.Header(), headers)
 	w.WriteHeader(resp.StatusCode)
 	if resp.Body != nil {
 		_, _ = io.Copy(flushWriter{w}, resp.Body)

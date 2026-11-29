@@ -1737,6 +1737,9 @@ func (o *Orchestrator) resolveSnapshotPolicy(metadata map[string]string, actionO
 }
 
 func (o *Orchestrator) Connect(ctx context.Context, id, apiKey, migrationToken string, options api.ConnectOptions) (*types.Sandbox, error) {
+	if err := api.ValidateTimeout(options.TimeoutSec); err != nil {
+		return nil, err
+	}
 	_, err := o.prepareStandaloneTarget(ctx, id, apiKey, migrationToken, api.ImportOptions{Memory: options.Memory})
 	if err != nil {
 		return nil, err
@@ -1767,6 +1770,9 @@ func (o *Orchestrator) Connect(ctx context.Context, id, apiKey, migrationToken s
 // both completely. A real import admits routes only from the token and accepts
 // request-side initial secret values only.
 func (o *Orchestrator) ConnectWithMMDS(ctx context.Context, id, apiKey, migrationToken string, options api.ConnectOptions, metadata map[string]string, header *string) (*types.Sandbox, error) {
+	if err := api.ValidateTimeout(options.TimeoutSec); err != nil {
+		return nil, err
+	}
 	existing, err := o.st.Get(ctx, id)
 	if err != nil {
 		return nil, err
@@ -2166,6 +2172,9 @@ func (o *Orchestrator) ensureResumeAcceptedPreparedFrom(
 }
 
 func (o *Orchestrator) SetTimeout(ctx context.Context, id, apiKey string, timeoutSec int) (bool, error) {
+	if err := api.ValidateTimeout(timeoutSec); err != nil {
+		return false, err
+	}
 	ctx, unlock, err := o.lockLifecycleMutation(ctx, id)
 	if err != nil {
 		return false, err

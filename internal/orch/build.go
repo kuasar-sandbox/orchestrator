@@ -658,21 +658,28 @@ func (o *Orchestrator) resolveTemplateAlias(ctx context.Context, apiKey, ref str
 // transient id, name, or alias) to its ready Build row. It supports status-window
 // conveniences only; canonical Create never treats this row as template data.
 func (o *Orchestrator) templateBuild(ctx context.Context, apiKey, ref string) *types.Build {
+	build, _ := o.lookupTemplateBuild(ctx, apiKey, ref)
+	return build
+}
+
+// lookupTemplateBuild preserves storage errors for callers that distinguish a
+// missing alias from an unavailable template lookup.
+func (o *Orchestrator) lookupTemplateBuild(ctx context.Context, apiKey, ref string) (*types.Build, error) {
 	builds, err := o.ListTemplates(ctx, apiKey)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	for _, b := range builds {
 		if ref == b.PersistID || ref == b.TemplateID {
-			return b
+			return b, nil
 		}
 		for _, n := range append(append([]string{}, b.Names...), b.Aliases...) {
 			if n == ref {
-				return b
+				return b, nil
 			}
 		}
 	}
-	return nil
+	return nil, nil
 }
 
 // --- builder durable admission + scheduler ---
