@@ -616,6 +616,10 @@ func (a *API) create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req := body.CreateReq
+	if err := ValidateCreateTimeout(req.TimeoutSec); err != nil {
+		a.fail(w, err)
+		return
+	}
 	req.APIKey = apiKeyFrom(r.Context())
 	req.MMDSHeader, err = singleOptionalHeader(r.Header, mmdsHeader)
 	if err != nil {
@@ -725,6 +729,10 @@ func (a *API) connect(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeErr(w, http.StatusBadRequest, "bad body")
+		return
+	}
+	if err := ValidateTimeout(body.Timeout); err != nil {
+		a.fail(w, err)
 		return
 	}
 	options := ConnectOptions{TimeoutSec: body.Timeout, Memory: body.Memory}
@@ -987,6 +995,10 @@ func (a *API) timeout(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeErr(w, 400, "bad body")
+		return
+	}
+	if err := ValidateTimeout(body.Timeout); err != nil {
+		a.fail(w, err)
 		return
 	}
 	ok, err := a.core.SetTimeout(r.Context(), r.PathValue("id"), apiKeyFrom(r.Context()), body.Timeout)

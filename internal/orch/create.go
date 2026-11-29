@@ -43,6 +43,9 @@ func (o *Orchestrator) Create(ctx context.Context, req api.CreateReq) (*types.Sa
 	if req.TimeoutSec <= 0 {
 		req.TimeoutSec = o.cfg.Sandbox.TimeoutSec
 	}
+	if err := api.ValidateCreateTimeout(req.TimeoutSec); err != nil {
+		return nil, err
+	}
 	pair, err := o.resolveAllowed(ctx, req.APIKey)
 	if err != nil {
 		return nil, err
@@ -85,6 +88,9 @@ func (o *Orchestrator) Create(ctx context.Context, req api.CreateReq) (*types.Sa
 		if candidate.TimeoutSeconds <= 0 {
 			return nil, fmt.Errorf("%w: sandbox timeout must be positive", api.ErrBadRequest)
 		}
+		if err := api.ValidateCreateTimeout(candidate.TimeoutSeconds); err != nil {
+			return nil, err
+		}
 		finalTemplate, finalConfig, finalMMDS, err := o.normalizeSandboxCreateDefinition(ctx, req.APIKey, candidate.TemplateID, candidate.Metadata, candidate.MMDS)
 		if err != nil {
 			return nil, err
@@ -119,14 +125,22 @@ func (o *Orchestrator) normalizeSandboxCreateDefinition(
 	metadata map[string]string,
 	mmdsHeader *string,
 ) (types.TemplateID, sandboxCreateConfig, sandboxcfg.MMDSDocument, error) {
+	if templateRef == "" {
+		return types.TemplateID{}, sandboxCreateConfig{}, sandboxcfg.MMDSDocument{}, fmt.Errorf("%w: templateID is required", api.ErrBadRequest)
+	}
 	tmpl, err := types.ParseTemplateID(templateRef)
 	if err != nil {
-		persist := o.resolveTemplateAlias(ctx, apiKey, templateRef)
-		if persist == "" {
-			return types.TemplateID{}, sandboxCreateConfig{}, sandboxcfg.MMDSDocument{}, err
+		build, lookupErr := o.lookupTemplateBuild(ctx, apiKey, templateRef)
+		if lookupErr != nil {
+			return types.TemplateID{}, sandboxCreateConfig{}, sandboxcfg.MMDSDocument{}, lookupErr
 		}
-		if tmpl, err = types.ParseTemplateID(persist); err != nil {
-			return types.TemplateID{}, sandboxCreateConfig{}, sandboxcfg.MMDSDocument{}, err
+		if build == nil {
+			return types.TemplateID{}, sandboxCreateConfig{}, sandboxcfg.MMDSDocument{}, fmt.Errorf("%w: %v", api.ErrBadRequest, err)
+		}
+		// The caller supplies the alias, but its persisted target is internal
+		// Build state. A corrupt target must not become a client input error.
+		if tmpl, err = types.ParseTemplateID(build.PersistID); err != nil {
+			return types.TemplateID{}, sandboxCreateConfig{}, sandboxcfg.MMDSDocument{}, fmt.Errorf("build %s has invalid persist ID: %w", build.BuildID, err)
 		}
 	}
 	// Template artifacts, not retention-bounded Build history, own portable
@@ -216,6 +230,9 @@ type sandboxCreateSpec struct {
 // and node-link Create. Source-specific authentication and Hook restrictions
 // stay in the adapters; launch ownership and rollback stay in acceptFreshLaunch.
 func (o *Orchestrator) acceptSandboxCreate(ctx context.Context, spec sandboxCreateSpec) (*types.Sandbox, *launchAttempt, error) {
+	if err := api.ValidateCreateTimeout(spec.TimeoutSeconds); err != nil {
+		return nil, nil, err
+	}
 	if err := types.ValidateIdleTimeout(spec.IdleTimeout); err != nil {
 		return nil, nil, fmt.Errorf("%w: %v", api.ErrBadRequest, err)
 	}

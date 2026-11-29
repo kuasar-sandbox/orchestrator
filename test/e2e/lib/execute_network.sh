@@ -1,6 +1,25 @@
 #!/usr/bin/env bash
 # Prepared process/configuration and assertion primitives; cases own test flows.
-free_port() { python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()'; }
+free_port() {
+    python3 - "${PORT:-}" "${PROXY_PORT:-}" "${STORE_PORT:-}" "${ZOT_PORT:-}" "${MMDS_PORT:-}" <<'PY'
+from contextlib import ExitStack
+import socket
+import sys
+
+# These fixture ports may be selected before their services bind. Keep rejected
+# candidates bound until selection ends so the kernel cannot pick them again.
+# The returned port is still a probe, not a reservation against other processes.
+reserved = {int(value) for value in sys.argv[1:] if value}
+with ExitStack() as held:
+    while True:
+        listener = held.enter_context(socket.socket())
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+        if port not in reserved:
+            print(port)
+            break
+PY
+}
 wait_port() { for _ in $(seq 1 60); do (exec 3<>"/dev/tcp/$1/$2") 2>/dev/null && { exec 3>&- 3<&-; return 0; }; sleep 0.5; done; fail "$3 did not open $1:$2"; }
 wait_mmds_listener() {
     local hex

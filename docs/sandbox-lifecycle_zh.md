@@ -59,6 +59,12 @@ APISecret+ManifestKey 凭据对在白名单,否则 **403**。
 | pause | `POST /sandboxes/{id}/pause` → 204 或 200 | body 支持 `checkpoint`/`ifIdle` (默认 false, [Capture 与 Pause](#capture-and-pause)); `memory` omitted/null/true 保存 Snapshot S,false 保存 Sandbox E;false 与 snapshot-only merge/drop 字段组合返回 400;普通已暂停或正在 starting 回 409；缺省内存 Pause 可直接接管资源暂停，不再 capture |
 | timeout | `POST /sandboxes/{id}/timeout` | body `{timeout:秒}`,重置 TTL;starting 允许窄字段更新 |
 
+Standalone Connect 和 Timeout 接受 `0` 至 `9223372036` 的整数秒。越界值在
+import、resume 或 deadline 变更前返回 400。Connect 的 `timeout: 0` 不显式覆盖
+deadline；Timeout 的 `timeout: 0` 将 deadline 设为当前时间。Create 保留非正值
+选择节点默认值的语义；解析后的 timeout 和 Hook 修改后的值也必须满足该上限，
+才可接纳 Sandbox。
+
 兼容范围以实际验证的上游 API/SDK 版本和测试为准。2026-09-07 核验的 E2B 官方
 [Create](https://docs.e2b.dev/api-reference/sandboxes/create-sandbox)、
 [Pause](https://docs.e2b.dev/api-reference/sandboxes/pause-sandbox) 与

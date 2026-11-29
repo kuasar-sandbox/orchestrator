@@ -55,6 +55,13 @@ Base URL is `https://api.<domain>`. Authentication accepts **X-API-KEY** for SDK
 | Pause | POST /sandboxes/{id}/pause → 204 or 200 with checkpointID | checkpoint/ifIdle default to false ([Capture and Pause](#capture-and-pause)). Omitted/null/true memory saves Snapshot S; false saves Sandbox E. False with snapshot-only merge/drop fields returns 400; ordinary already-paused or starting returns 409; default memory Pause adopts resource-paused state without recapture |
 | Timeout | POST /sandboxes/{id}/timeout | Body timeout in seconds resets TTL; starting permits a narrow-field update |
 
+Standalone Connect and Timeout accept integer seconds from `0` through `9223372036`.
+Out-of-range values return 400 before import, resume or deadline changes. Connect
+with `timeout: 0` makes no explicit deadline override; Timeout with `timeout: 0`
+sets the deadline to now. Create retains its nonpositive-value node-default
+selection; the resolved timeout and any Hook replacement must also fit the upper
+bound before Sandbox admission.
+
 Compatibility is bounded by the upstream API/SDK versions and actual tests. The upstream [Create](https://docs.e2b.dev/api-reference/sandboxes/create-sandbox), [Pause](https://docs.e2b.dev/api-reference/sandboxes/pause-sandbox) and [Connect](https://docs.e2b.dev/api-reference/sandboxes/connect-to-sandbox) references checked on 2026-09-07 document autoPauseMemory and memory selection, including Connect memory=false. Thus the field is not exclusively a Kuasar extension. Kuasar's nil→source-dependent auto behavior and its existing authorized-traffic Wake of both E and S are specific local semantics; upstream documents restrictions on traffic-triggered resume of filesystem-only snapshots. Kuasar does not claim the complete E2B autoResume policy.
 
 Create templateID accepts a persistent ID ([Template IDs and artifact authority](node-build.md#artifact-identity)), registration-time transient ID, or a ready Build's name/alias. The latter two resolve to persistent ID before the common path. envdVersion is `0.6.1` for e2b and compatibility stub `0.1.0` for bare (SDKs require at least 0.1.0). Bare has no envd or Envd/Traffic tokens. Both profiles return a separate forwardAccessToken signed at creation and persisted with the Sandbox.
