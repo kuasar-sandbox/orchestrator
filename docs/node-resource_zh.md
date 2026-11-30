@@ -201,7 +201,7 @@ sandbox YAML,runner 仍通过继承 cgroup FD 注入该 host capability。
 
 同一 Sandbox 的可写盘共享一份宿主机 DiffCOW 缓存。`cache_size` 缺省为 32 MiB；十项 QoS 限制最终缺省均不设置额外上限。上例得到 64 MiB 共享缓存，没有独立脏数据上限。整体和统一单盘限制的单位、继承及计量规则见 [Diffstore QoS](#diff-cow-qos)。
 
-tenant resource patch 支持 `capacity`、`allocatable`、`startup`，以及 `diff_cow` 的缓存、整体/统一单盘 QoS 和冷启动 discard 策略。`control`、
+tenant resource patch 支持 `capacity`、`allocatable`、`startup`、`diff_cow` 的缓存、整体/统一单盘 QoS 和冷启动 discard 策略，以及 `network` 的带宽/PPS 限制。`control`、
 `overhead`、`watermark_high`、sensor 和 `deflate_on_oom` 均由 node resolver 管理。
 parser 对未知字段和这些越权字段直接报错,不会静默忽略。
 
@@ -227,6 +227,8 @@ parser 对未知字段和这些越权字段直接报错,不会静默忽略。
 | `sandbox.resources.diff_cow.read_iops` / `.write_iops` | `0` | 整体普通读写请求次数/秒，非负整数 |
 | `sandbox.resources.diff_cow.read_iops_per_disk` / `.write_iops_per_disk` | `0` | 统一单盘普通读写请求次数/秒，非负整数 |
 | `sandbox.resources.diff_cow.discard` | `auto` | 可写 ext4 的冷启动挂载策略：`auto` 使用 `discard` 挂载；`manual` 使用 `nodiscard`，同时保留显式 trim 能力 |
+| `sandbox.resources.network.bandwidth` | `0`（不限速） | virtio-net 字节/秒，RX 与 TX 独立计量；二进制容量字符串 |
+| `sandbox.resources.network.pps` | `0`（不限速） | virtio-net 帧处理次数/秒，RX 与 TX 独立计量；非负整数 |
 | `resource_listen` | 缺省(不内置) | controller endpoint 的唯一配置源:`socket` 解析为 bind 用的绝对 `Listen` 与 owner/inventory/lease/sandbox.yaml 使用的 canonical `SocketIdentity`;sandbox client 经 canonical path 连接同一 socket inode。`enabled` 开关及其余调参见 node-resource.md [resource_listen](#resource_listen)。省略或 disabled = 静态 cgroup |
 
 <a id="diff-cow-qos"></a>
@@ -277,6 +279,50 @@ Conductor 与 `node-ctl` runner/builder 必须部署配套版本，并替换仍�
 已持久化的 Build preparation 记录也包含新资源字段，仅删除节点配置中的新字段，
 不能让旧版本读取这些记录。
 
+<a id="network-qos"></a>
+
+### 网络带宽与 PPS
+
+可在沙箱资源策略中配置默认值：
+
+```yaml
+sandbox:
+  resources:
+    network:
+      bandwidth: 100MiB
+      pps: 100000
+```
+
+`bandwidth` 沿用 sandboxer 的二进制容量单位，隐含字节/秒；`100MiB` 表示
+104,857,600 B/s。`pps` 是非负整数，表示每秒 virtio-net 帧处理次数。两项可以单独
+配置。省略叶子时继承前层策略；显式 `bandwidth: "0"` 或 `pps: 0` 只清除对应的
+继承限制。最终没有值的维度不限速。节点策略是允许请求覆盖的默认值。
+
+请求复用既有资源 namespace，例如
+`X-Kuasar-Sandbox-Resource: {"network":{"bandwidth":"20MiB","pps":0}}`。
+JSON 中带宽使用字符串，包括 `"0"`；PPS 使用整数。空带宽字符串、负数/小数 PPS
+和未知网络资源字段均拒绝。节点多文件配置保留后层 `null` 删除叶子的既有语义；
+请求 JSON 不接受 `null`。
+
+限制作用于沙箱的 virtio-net 设备。RX 与 TX 使用相同配置但独立预算，因此配置速率
+分别适用于每个方向。带宽或 PPS 额度耗尽均可暂停该方向的后续处理。关闭网络时，
+配置不会创建网卡；它也不限制 vsock/Exec 转发或宿主机的制品传输。
+
+Cloud Hypervisor 以一秒配置速率作为桶容量，不增加额外的一次性突发额度。普通桶
+初始为满，空闲后可以再次补满。PPS 计量已处理的 virtio-net descriptor chain；
+offload 会使其不同于物理线上的包数。带宽计量包含 virtio header。当前传输完成后
+才记账，最后一帧可能先通过再进入节流；定时器精度与大帧会影响实测速率，低 PPS
+下尤为明显。这些字段用于持续流量控制，不保证每个时间窗口的精确最大值。
+
+从镜像启动、从 Sandbox 制品冷启动和内存恢复时，均将当前节点与请求策略解析为
+Host YAML。Build A/B 执行继承节点策略，目标 Sandbox 独立叠加其请求覆盖。
+Portable Sandbox schema 不携带网络 QoS 策略。Cloud Hypervisor snapshot 可能
+包含源侧限流器配置；恢复时用当前 Host 策略完整替换，包括清除一个或全部限制。
+该入口不热更新已经运行的沙箱。
+
+BuildTask 保持 v9。新二进制接受没有网络资源字段的旧配置与任务数据，对这些字段
+保持默认不限速。可选网络策略不引入新的 wire-version 门禁。
+
 <a id="request-resources"></a>
 
 ## 请求资源 schema 与优先级
@@ -288,6 +334,7 @@ Conductor 与 `node-ctl` runner/builder 必须部署配套版本，并替换仍�
   "capacity": {"cpu": 2, "memory": "8GiB"},
   "allocatable": {"cpu": 0.5, "memory": "256MiB"},
   "startup": {"memory": "1GiB"},
+  "network": {"bandwidth": "100MiB", "pps": 100000},
   "diff_cow": {
     "discard": "auto",
     "cache_size": "32MiB",
