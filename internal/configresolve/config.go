@@ -92,6 +92,11 @@ func SandboxResources(in publicconfig.ResourcesConfig) sandboxcfg.NodeResourcePo
 	if in.Startup != nil {
 		out.Startup = &sandboxcfg.NodeStartupPolicy{Memory: in.Startup.Memory}
 	}
+	if network := in.Network; network != nil {
+		out.Network = &sandboxcfg.NetworkQoSPatch{
+			Bandwidth: clonePtr(network.Bandwidth), PPS: clonePtr(network.PPS),
+		}
+	}
 	if cow := in.DiffCOW; cow != nil {
 		out.DiffCOW = &sandboxcfg.DiffCOWPatch{
 			CacheSize: clonePtr(cow.CacheSize), MaxDirtySize: clonePtr(cow.MaxDirtySize),
@@ -128,6 +133,11 @@ func PublicSandboxResources(policy sandboxcfg.NodeResourcePolicy) publicconfig.R
 	}
 	if policy.Startup != nil {
 		out.Startup = &publicconfig.ResourceStartup{Memory: policy.Startup.Memory}
+	}
+	if network := policy.Network; network != nil {
+		out.Network = &publicconfig.ResourceNetwork{
+			Bandwidth: clonePtr(network.Bandwidth), PPS: clonePtr(network.PPS),
+		}
 	}
 	if cow := policy.DiffCOW; cow != nil {
 		out.DiffCOW = &publicconfig.ResourceDiffCOW{
