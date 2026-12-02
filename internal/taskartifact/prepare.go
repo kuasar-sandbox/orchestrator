@@ -100,6 +100,22 @@ func Prepare(ctx context.Context, spec configsock.ArtifactPrepareSpec) (*Result,
 	if err := validateRequest(sourceKind, spec.RootRef, launchMode); err != nil {
 		return nil, err
 	}
+	// The source role selects the grammar. Only S carries scheduling metadata;
+	// E, disk and carrier filenames may contain literal @runtime text.
+	rootBase := spec.RootRef
+	if sourceKind == types.ResumeSourceSnapshot {
+		var err error
+		rootBase, err = snapshotBaseRef(spec.RootRef)
+		if err != nil {
+			return nil, err
+		}
+	}
+	locationRef := func(raw string) string {
+		if sourceKind == types.ResumeSourceSnapshot && raw == spec.RootRef {
+			return rootBase
+		}
+		return raw
+	}
 	if spec.SnapshotRuntime != "" && (sourceKind != types.ResumeSourceSnapshot || launchMode != types.LaunchMemory) {
 		return nil, errors.New("task artifact prepare: runtime admission requires a memory Snapshot create")
 	}
@@ -113,7 +129,7 @@ func Prepare(ctx context.Context, spec configsock.ArtifactPrepareSpec) (*Result,
 	if maxRefs < 1 || maxRefs > HardMaxRefs {
 		return nil, fmt.Errorf("task artifact prepare: max_refs=%d outside 1..%d", maxRefs, HardMaxRefs)
 	}
-	if err := validateRootResolution(spec.RootRef, spec.RelativeDir); err != nil {
+	if err := validateRootResolution(rootBase, spec.RelativeDir); err != nil {
 		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
@@ -161,13 +177,13 @@ func Prepare(ctx context.Context, spec configsock.ArtifactPrepareSpec) (*Result,
 		uriLocations[name] = location.URI
 		return nil
 	}
-	if name, err := refLocationName(spec.RootRef); err != nil {
+	if name, err := refLocationName(rootBase); err != nil {
 		return nil, fmt.Errorf("task artifact prepare: root ref: %w", err)
 	} else if err := addLocation("root", name); err != nil {
 		return nil, err
 	}
 
-	bundleRefs, binding, err := rootCarrier(spec.RootRef, spec.RelativeDir, pathLocations)
+	bundleRefs, binding, err := rootCarrier(rootBase, spec.RelativeDir, pathLocations)
 	if err != nil {
 		return nil, err
 	}
@@ -321,7 +337,7 @@ func Prepare(ctx context.Context, spec configsock.ArtifactPrepareSpec) (*Result,
 		return nil, err
 	}
 	for _, raw := range requiredRefs {
-		name, err := refLocationName(raw)
+		name, err := refLocationName(locationRef(raw))
 		if err != nil {
 			return nil, fmt.Errorf("task artifact prepare: required ref %q: %w", raw, err)
 		}
@@ -336,7 +352,7 @@ func Prepare(ctx context.Context, spec configsock.ArtifactPrepareSpec) (*Result,
 	if launchMode == types.LaunchCold {
 		reachableLocations := make(map[string]struct{})
 		for _, raw := range append(append([]string(nil), requiredRefs...), prepared.Ref) {
-			name, err := refLocationName(raw)
+			name, err := refLocationName(locationRef(raw))
 			if err != nil {
 				return nil, fmt.Errorf("task artifact prepare: reachable ref %q: %w", raw, err)
 			}
@@ -425,7 +441,11 @@ func Prepare(ctx context.Context, spec configsock.ArtifactPrepareSpec) (*Result,
 	digest := sha256.Sum256(encoded)
 	// Runtime runs from RunDir, not the checkpoint directory. Resolve only the
 	// task-local argv here; the durable paired identity keeps its original refs.
-	if ref, err := manifest.ParseRef(prepared.Ref); err == nil && ref.Scheme == manifest.RefSchemeFile && ref.Location == "" && !filepath.IsAbs(ref.Path) {
+	parsePrepared := manifest.ParseBaseRef
+	if prepared.Kind == types.ResumeSourceSnapshot {
+		parsePrepared = manifest.ParseRef
+	}
+	if ref, err := parsePrepared(prepared.Ref); err == nil && ref.Scheme == manifest.RefSchemeFile && ref.Location == "" && !filepath.IsAbs(ref.Path) {
 		ref.Path = filepath.Join(spec.RelativeDir, ref.Path)
 		prepared.Ref = ref.String()
 	}
@@ -623,7 +643,7 @@ func openArtifactStreamWithFetcher(
 
 func sourceRelativeDir(raw, fallback string, locations rtconfig.RefLocations) string {
 	if strings.HasPrefix(raw, "file://") {
-		ref, err := manifest.ParseRef(raw)
+		ref, err := manifest.ParseBaseRef(raw)
 		if err == nil {
 			if path, resolveErr := locations.ResolveFile(ref, fallback); resolveErr == nil {
 				if absolute, absoluteErr := filepath.Abs(path); absoluteErr == nil {
@@ -639,7 +659,7 @@ func sourceRelativeDir(raw, fallback string, locations rtconfig.RefLocations) st
 
 func parseArtifactRef(raw, relativeDir string) (manifest.Ref, error) {
 	if strings.HasPrefix(raw, "manifest://") || strings.HasPrefix(raw, "file://") {
-		return manifest.ParseRef(raw)
+		return manifest.ParseBaseRef(raw)
 	}
 	path := raw
 	if !filepath.IsAbs(path) {
@@ -775,14 +795,14 @@ func pairedSandboxIdentity(root, selected, relativeDir string, locations rtconfi
 	if err != nil || r.Scheme != manifest.RefSchemeFile || (r.Location == "" && filepath.IsAbs(r.Path)) {
 		return selected, nil
 	}
-	e, err := manifest.ParseRef(selected)
+	e, err := manifest.ParseBaseRef(selected)
 	if err != nil {
 		return "", err
 	}
 	if e.Scheme == manifest.RefSchemeFile && e.Location == "" && filepath.IsAbs(e.Path) {
 		// A relative child of a located S inherits that same physical namespace.
 		// It must not become an absolute host path in the durable portable pair.
-		rootDir := sourceRelativeDir(root, relativeDir, locations)
+		rootDir := sourceRelativeDir(r.Base().String(), relativeDir, locations)
 		rel, err := filepath.Rel(rootDir, e.Path)
 		if err != nil || filepath.Base(rel) != rel || rel == "." || rel == ".." {
 			return "", errors.New("task artifact prepare: E is outside the checkpoint namespace")
@@ -792,13 +812,26 @@ func pairedSandboxIdentity(root, selected, relativeDir string, locations rtconfi
 	return e.String(), nil
 }
 
+// snapshotBaseRef validates a known S before passing its physical reference to
+// the base-only resolution helpers. Its original public reference is retained.
+func snapshotBaseRef(raw string) (string, error) {
+	if !strings.HasPrefix(raw, "manifest://") && !strings.HasPrefix(raw, "file://") {
+		return raw, nil
+	}
+	ref, err := manifest.ParseRef(raw)
+	if err != nil {
+		return "", err
+	}
+	return ref.Base().String(), nil
+}
+
 func validateRootResolution(raw, relativeDir string) error {
 	if strings.HasPrefix(raw, "manifest://") {
-		_, err := manifest.ParseRef(raw)
+		_, err := manifest.ParseBaseRef(raw)
 		return err
 	}
 	if strings.HasPrefix(raw, "file://") {
-		ref, err := manifest.ParseRef(raw)
+		ref, err := manifest.ParseBaseRef(raw)
 		if err != nil {
 			return err
 		}
@@ -817,7 +850,7 @@ func refLocationName(raw string) (string, error) {
 	if !strings.HasPrefix(raw, "file://") && !strings.HasPrefix(raw, "manifest://") {
 		return "", nil
 	}
-	ref, err := manifest.ParseRef(raw)
+	ref, err := manifest.ParseBaseRef(raw)
 	if err != nil {
 		return "", err
 	}
@@ -841,7 +874,7 @@ func rootCarrier(root, relativeDir string, locations rtconfig.RefLocations) ([]s
 		return nil, CarrierBinding{}, fmt.Errorf("task artifact prepare: read root Bundle metadata: %w", err)
 	}
 	binding := CarrierBinding{Format: "bundle", FilePath: path}
-	if parsed, err := manifest.ParseRef(root); err == nil && parsed.DigestScheme == "manifest" {
+	if parsed, err := manifest.ParseBaseRef(root); err == nil && parsed.DigestScheme == "manifest" {
 		binding.RootManifestKey = parsed.Digest
 	}
 	return metadata.Refs(), binding, nil
@@ -852,7 +885,7 @@ func rootFilePath(root, relativeDir string, locations rtconfig.RefLocations) (st
 		return "", false, nil
 	}
 	if strings.HasPrefix(root, "file://") {
-		ref, err := manifest.ParseRef(root)
+		ref, err := manifest.ParseBaseRef(root)
 		if err != nil {
 			return "", false, fmt.Errorf("task artifact prepare: parse root file ref: %w", err)
 		}
