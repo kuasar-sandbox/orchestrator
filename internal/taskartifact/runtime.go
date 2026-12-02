@@ -22,7 +22,11 @@ func CheckSnapshotRuntime(ctx context.Context, spec configsock.SnapshotRuntimeCh
 	if spec.Source.Kind != types.ResumeSourceSnapshot || !spec.Source.Valid() {
 		return errors.New("snapshot runtime admission requires an exact S/E pair")
 	}
-	if err := validateRootResolution(spec.Source.Ref, spec.RelativeDir); err != nil {
+	rootBase, err := snapshotBaseRef(spec.Source.Ref)
+	if err != nil {
+		return err
+	}
+	if err := validateRootResolution(rootBase, spec.RelativeDir); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
@@ -36,7 +40,7 @@ func CheckSnapshotRuntime(ctx context.Context, spec configsock.SnapshotRuntimeCh
 		manifestCfg = nil
 	}
 	locations := rtconfig.RefLocations{}
-	for _, raw := range []string{spec.Source.Ref, spec.Source.SandboxRef} {
+	for _, raw := range []string{rootBase, spec.Source.SandboxRef} {
 		name, err := refLocationName(raw)
 		if err != nil {
 			return fmt.Errorf("snapshot runtime admission: source ref: %w", err)

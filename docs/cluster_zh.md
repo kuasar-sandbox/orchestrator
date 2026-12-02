@@ -593,7 +593,17 @@ Registry 有界扫描已正式发布的 Group 支持，校验完整 API-key MAC�
 
 ### Runtime 目录与选点诊断
 
-Conductor **仅在启动时**从 `sandbox.boot.runtime` 的字面父目录扫描以 `.bundle` 结尾的文件/符号链接，重建保留 runtime labels。例如 `/opt/boot/current.bundle` 指向版本目录时，扫描边界仍是 `/opt/boot`，不是符号链接目标的父目录。每个有效项必须具有合法 basename 和 Bundle 声明 digest；无效项会记录诊断并被忽略。手写的 `kuasar-sandbox.boot/` 前缀 label 会被移除，不能伪造支持能力。
+Conductor 加入集群时，**仅在启动时**从 `sandbox.boot.runtime` 的字面父目录扫描符合 `cluster.runtime_bundle.glob` 的文件，重建保留 runtime labels。缺省规则是 `["*.bundle"]`；保留 `sandbox-runtime.bundle-26.11.0.B002` 或 `sandbox-runtime.erofs` 等名称时，可配置相应规则：
+
+```yaml
+cluster:
+  runtime_bundle:
+    glob: ["*.bundle", "*.bundle-*", "*.erofs"]
+```
+
+多个规则取并集，使用 Go `path.Match` 的文件名匹配语法（`*`、`?`、字符集合、反斜杠转义），不递归扫描。空字符串、包含 `/` 或语法非法的规则会在配置校验时被拒绝。省略 `glob` 或设为 `null` 使用缺省规则；显式 `[]` 不通告任何扫描得到的 runtime。多个规则匹配同一文件不会重复上报。这些规则仅决定集群能力通告，不限制 Sandboxer 的 runtime 命名，也不要求配置的主 runtime 必须匹配。
+
+例如 `/opt/boot/current.bundle` 指向版本目录时，扫描边界仍是 `/opt/boot`，不是符号链接目标的父目录。符号链接指向普通文件时使用链接自身的 basename；目录及其他非普通文件会被跳过。每个上报项必须通过 Bundle 格式检查，并且 basename/digest 能表示为快照 runtime 声明；无效项会记录诊断并被忽略。手写的 `kuasar-sandbox.boot/` 前缀 label 会被移除，不能伪造支持能力。文件名匹配本身不代表 runtime 兼容。
 
 将仍被快照依赖的 runtime 按其声明的精确 basename 安装到上述目录，并保持引用中的字节不可变。进程不会 watch 新文件或下载 runtime。按正常节点维护流程重启 Conductor 重新扫描，再等候新 registration/full support 发布完成。只改 label、主 runtime 符号链接目标或 Group template，不会让运行中的进程重新扫描。旧快照仍依赖的 bundle 应继续保留；默认 runtime 兼容不能证明所有 captured basename 都已通告。同一 Node 的一个 basename 只能通告一个 digest。旧新快照若记录了相同 basename 但内容不同，应保留各自兼容的 Node pool；未来捕获使用不同的不可变 basename。重命名引用或改写注解不能产生兼容性。
 

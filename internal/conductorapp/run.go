@@ -157,7 +157,7 @@ func Run(parent context.Context, cfg *publicconfig.Conductor, nodeCtlExecutable 
 			}
 		}
 		capacity, registrationCapacity, executionCapacity, runtimeDigest := core.ClusterNodeInfo()
-		labels := orch.RuntimeLabels(cfg.Cluster.Labels, cfg.Sandbox.Boot.Runtime, func(path string, err error) {
+		labels := orch.RuntimeLabels(cfg.Cluster.Labels, cfg.Sandbox.Boot.Runtime, cfg.Cluster.RuntimeBundle.Patterns(), func(path string, err error) {
 			logger.Warn("omit invalid local runtime from Node labels", "path", path, "err", err)
 		})
 		nodeClient := nodelink.NewWithEndpoint(
