@@ -106,6 +106,7 @@ sandbox:
     # startup: { memory: 512MiB }                 # cold headroom in static/dynamic mode; omitted => capacity.memory
     overhead: { memory: 32MiB }                   # node-owned host VMM overhead
     watermark_high: { ratio: 0.875 }              # node-owned memory.high pressure ratio
+    # network: { bandwidth: 100MiB, pps: 100000 }  # optional, independent RX/TX limits; omitted or 0 = unrestricted
   network:
     switch: sw0
     # tapfd_socket: /run/kuasar/connector/sw0/tapfd.sock # enables persistent tapfd; connector must run `vswitch serve --tapfd-listen` on this path

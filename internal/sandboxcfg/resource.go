@@ -28,6 +28,7 @@ type ResourcePatch struct {
 	Allocatable *AllocatablePatch `json:"allocatable,omitempty" yaml:"allocatable,omitempty"`
 	Startup     *StartupPatch     `json:"startup,omitempty" yaml:"startup,omitempty"`
 	DiffCOW     *DiffCOWPatch     `json:"diff_cow,omitempty" yaml:"diff_cow,omitempty"`
+	Network     *NetworkQoSPatch  `json:"network,omitempty" yaml:"network,omitempty"`
 }
 
 type CapacityPatch struct {
@@ -74,6 +75,7 @@ type NodeResourcePolicy struct {
 	Overhead      NodeOverheadPolicy       `yaml:"overhead" json:"overhead"`
 	WatermarkHigh *NodeWatermarkHighPolicy `yaml:"watermark_high,omitempty" json:"watermark_high,omitempty"`
 	DiffCOW       *DiffCOWPatch            `yaml:"diff_cow,omitempty" json:"diff_cow,omitempty"`
+	Network       *NetworkQoSPatch         `yaml:"network,omitempty" json:"network,omitempty"`
 }
 
 type NodeCapacityPolicy struct {
@@ -137,6 +139,9 @@ func MaterializedNodeResourcePolicy(policy NodeResourcePolicy) NodeResourcePolic
 // daemon creates sockets, cgroups, networks, or runners.
 func ValidateNodeResourcePolicy(policy NodeResourcePolicy, dynamic bool) error {
 	policy.ApplyDefaults()
+	if _, err := resolveNetworkQoS(policy.Network, "sandbox.resources"); err != nil {
+		return err
+	}
 	if _, err := resolveDiffCOW(policy.DiffCOW, "sandbox.resources"); err != nil {
 		return err
 	}
@@ -221,6 +226,12 @@ func ParseResourcePatch(raw string) (ResourcePatch, error) {
 				return patch, err
 			}
 			patch.DiffCOW = parsed
+		case "network":
+			parsed, err := parseNetworkQoSPatch(path, value)
+			if err != nil {
+				return patch, err
+			}
+			patch.Network = parsed
 		case "control":
 			return patch, fmt.Errorf("%s is node-managed", path)
 		case "overhead":
@@ -599,6 +610,9 @@ func positiveFinite(value float64) bool {
 // template may be built with a snapshot capacity that differs from the node's
 // cold-boot default, and restore validation owns that final constraint.
 func ValidateResourcePatch(patch ResourcePatch) error {
+	if _, err := resolveNetworkQoS(patch.Network, resourceFieldPath); err != nil {
+		return err
+	}
 	cfg, err := patch.DiffCOW.runtimeConfig(resourceFieldPath)
 	if err != nil {
 		return err
@@ -677,6 +691,9 @@ func MergeResourcePatch(base, over ResourcePatch) (ResourcePatch, error) {
 		return ResourcePatch{}, err
 	}
 	out := cloneResourcePatch(base)
+	if over.Network != nil {
+		out.Network = mergeNetworkQoS(base.Network, over.Network)
+	}
 	if over.DiffCOW != nil {
 		out.DiffCOW = mergeDiffCOW(base.DiffCOW, over.DiffCOW)
 	}
@@ -718,6 +735,7 @@ func MergeResourcePatch(base, over ResourcePatch) (ResourcePatch, error) {
 
 func cloneResourcePatch(in ResourcePatch) ResourcePatch {
 	var out ResourcePatch
+	out.Network = mergeNetworkQoS(in.Network, nil)
 	out.DiffCOW = mergeDiffCOW(in.DiffCOW, nil)
 	if in.Capacity != nil {
 		out.Capacity = &CapacityPatch{}
@@ -928,7 +946,12 @@ func ResolveResources(input ResourceResolveInput) (rtconfig.ResourcesConfig, err
 	if err != nil {
 		return rtconfig.ResourcesConfig{}, fmt.Errorf("%w: %v", ErrInvalidResourceRequest, err)
 	}
+	network, err := resolveNetworkQoS(mergeNetworkQoS(policy.Network, input.Patch.Network), resourceFieldPath)
+	if err != nil {
+		return rtconfig.ResourcesConfig{}, fmt.Errorf("%w: %v", ErrInvalidResourceRequest, err)
+	}
 	resources := rtconfig.ResourcesConfig{
+		Network:  network,
 		DiffCOW:  diffCOW,
 		Capacity: capacity,
 		Allocatable: rtconfig.AllocatableConfig{
@@ -985,6 +1008,9 @@ func nodeAllocatableMemory(policy NodeResourcePolicy) string {
 // ValidateResolvedResources checks the pure resource relationships without
 // requiring the node-owned cgroup FD, which run-sandbox injects later.
 func ValidateResolvedResources(resources rtconfig.ResourcesConfig, dynamic bool) error {
+	if err := resources.Network.Validate(); err != nil {
+		return err
+	}
 	if _, _, err := resources.DiffCOW.Bytes(); err != nil {
 		return err
 	}

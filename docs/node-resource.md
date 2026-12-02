@@ -162,7 +162,7 @@ Preflight requires `host_reserved.memory < physical_memory` and validates `0 <= 
 
 ### Request/template ownership
 
-Tenant resource patches allow `capacity`, `allocatable`, `startup` and the `diff_cow` cache limits and cold-start discard policy. The node resolver owns `control`, `overhead`, `watermark_high`, sensors and deflate_on_oom. The parser rejects unknown or unauthorized fields.
+Tenant resource patches allow `capacity`, `allocatable`, `startup`, the `diff_cow` cache limits and cold-start discard policy, and `network` bandwidth/PPS limits. The node resolver owns `control`, `overhead`, `watermark_high`, sensors and deflate_on_oom. The parser rejects unknown or unauthorized fields.
 
 <a id="conductor-resource-configuration"></a>
 
@@ -186,6 +186,8 @@ These fields belong to Conductor configuration. Shared loading, path and environ
 | `sandbox.resources.diff_cow.read_iops` / `.write_iops` | `0` | Aggregate ordinary read/write requests per second; nonnegative integers |
 | `sandbox.resources.diff_cow.read_iops_per_disk` / `.write_iops_per_disk` | `0` | Uniform per-logical-disk read/write requests per second; nonnegative integers |
 | `sandbox.resources.diff_cow.discard` | `auto` | Writable ext4 cold-mount policy: `auto` mounts with `discard`; `manual` uses `nodiscard` while retaining explicit trim support |
+| `sandbox.resources.network.bandwidth` | `0` (unrestricted) | Virtio-net bytes per second, independently for RX and TX; binary size string |
+| `sandbox.resources.network.pps` | `0` (unrestricted) | Virtio-net frame operations per second, independently for RX and TX; nonnegative integer |
 | `resource_listen` | Absent/not embedded | Sole controller endpoint source: socket resolves to absolute bind Listen and canonical SocketIdentity for ownership/inventory/lease/Sandbox YAML. Clients reach the same socket inode through its canonical path. enabled and tuning are in node-resource [resource_listen](#resource_listen). Omitted/disabled means static cgroups |
 
 <a id="diff-cow-qos"></a>
@@ -258,6 +260,61 @@ compatible newer Conductor to recover them. Durable Build preparation records
 also contain the new resource fields; removing node configuration fields does
 not make those records readable by an older version.
 
+<a id="network-qos"></a>
+
+### Network bandwidth and PPS
+
+Configure optional defaults under the sandbox resource policy:
+
+```yaml
+sandbox:
+  resources:
+    network:
+      bandwidth: 100MiB
+      pps: 100000
+```
+
+`bandwidth` uses sandboxer's binary size units with bytes per second implied;
+`100MiB` means 104,857,600 B/s. `pps` is a nonnegative integer counting
+virtio-net frame operations per second. Either dimension can be configured
+alone. Omitted leaves inherit earlier policy layers; explicit `bandwidth: "0"`
+or `pps: 0` clears only the corresponding inherited limit. Without a final
+value, the dimension is unrestricted. These are overridable node defaults.
+
+Requests use the existing resource namespace, for example
+`X-Kuasar-Sandbox-Resource: {"network":{"bandwidth":"20MiB","pps":0}}`.
+Bandwidth is a string in JSON, including `"0"`. PPS is an integer. Empty size
+strings, negative/fractional PPS and unknown network-resource fields are rejected.
+Node configuration files retain their existing overlay deletion rule for `null`;
+request JSON does not accept `null`.
+
+The limits apply to the sandbox's virtio-net device. RX and TX receive the same
+configuration with independent budgets, so the configured rate is per direction.
+A bandwidth or PPS limit can pause subsequent processing in that direction.
+The configuration does not create a NIC when networking is disabled and does not
+limit vsock/Exec forwarding or host-side artifact transfer.
+
+Cloud Hypervisor uses one second of configured rate as bucket capacity, with no
+additional one-time burst. The ordinary bucket starts full and can refill after
+idle time. PPS counts processed virtio-net descriptor chains; offloads mean it
+need not equal physical-wire packets. Bandwidth accounting includes the virtio
+header. Charging follows the current transfer, so the last frame can pass before
+throttling; timer granularity and large frames affect measured rates, especially
+at low PPS. Treat these as sustained traffic controls rather than exact maxima
+for every time window.
+
+The current node and request policy is resolved into Host YAML for image starts,
+cold starts from a Sandbox artifact, and memory restore. Build A/B execution uses
+the node policy; the target Sandbox separately applies its request overrides.
+The portable Sandbox schema carries no network QoS policy. A Cloud Hypervisor
+snapshot may contain the source limiter configuration; restore replaces it with
+the current host policy, including clearing either or both limits. This does not
+hot-update a running sandbox.
+
+BuildTask remains v9. New binaries accept old configurations and task data with
+no network-resource fields and preserve unrestricted behavior for those fields.
+Optional network policy does not introduce a new wire-version gate.
+
 <a id="request-resources"></a>
 
 ## Request resource schema and precedence
@@ -269,6 +326,7 @@ Resource and traffic merge by leaf. Public resource JSON permits only:
   "capacity": {"cpu": 2, "memory": "8GiB"},
   "allocatable": {"cpu": 0.5, "memory": "256MiB"},
   "startup": {"memory": "1GiB"},
+  "network": {"bandwidth": "100MiB", "pps": 100000},
   "diff_cow": {
     "discard": "auto",
     "cache_size": "32MiB",
