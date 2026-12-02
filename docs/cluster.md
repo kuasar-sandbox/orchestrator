@@ -582,13 +582,34 @@ Valid unannotated legacy SNP templates remain usable. An annotated SNP additiona
 
 ### Runtime inventory and selection diagnostics
 
-Conductor builds its reserved runtime labels **once at startup** by inspecting
-regular entries/symlinks ending in `.bundle` in the lexical parent directory of
-`sandbox.boot.runtime`. For `/opt/boot/current.bundle` pointing into a versioned
-release directory, the inventory is `/opt/boot`, not the symlink target's parent.
-Each usable entry must have a valid basename and Bundle-declared digest. Invalid
-entries are omitted with a diagnostic; manually configured labels under
-`kuasar-sandbox.boot/` are discarded and cannot manufacture support.
+When joining a cluster, Conductor builds its reserved runtime labels **once at
+startup** from files matching `cluster.runtime_bundle.glob` in the lexical parent
+directory of `sandbox.boot.runtime`. The default is `["*.bundle"]`; to include
+retained runtimes such as `sandbox-runtime.bundle-26.11.0.B002` or
+`sandbox-runtime.erofs`, configure the corresponding patterns:
+
+```yaml
+cluster:
+  runtime_bundle:
+    glob: ["*.bundle", "*.bundle-*", "*.erofs"]
+```
+
+Patterns are ORed, match basenames using Go `path.Match` syntax (`*`, `?`, character
+classes and backslash escapes), and never recurse. Empty patterns, patterns
+containing `/` and malformed patterns are configuration errors. Omitted/null
+`glob` uses the default; an explicit `[]` advertises no discovered runtimes.
+Overlapping patterns do not duplicate labels. These patterns control cluster
+advertisements only: they do not constrain Sandboxer's runtime names or require
+the configured primary runtime to match.
+
+For `/opt/boot/current.bundle` pointing into a versioned release directory, the
+inventory is `/opt/boot`, not the symlink target's parent. Symlinks to regular
+files use the link's basename. Directories and other nonregular entries are
+skipped. Each advertised entry must pass Bundle format inspection and have a
+basename/digest representable by a snapshot runtime declaration. Invalid entries
+are omitted with a diagnostic; manually configured labels under
+`kuasar-sandbox.boot/` are discarded and cannot manufacture support. Filename
+matching alone never establishes runtime compatibility.
 
 Install each retained runtime under the exact basename declared by the snapshots
 that need it, in that inventory directory, and keep referenced bytes immutable.

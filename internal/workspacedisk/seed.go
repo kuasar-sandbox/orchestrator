@@ -83,7 +83,7 @@ func FreezeSeed(ctx context.Context, disk rtconfig.DiskV1, storage *artifact.Pro
 	if err != nil {
 		return rtconfig.DiskV1{}, err
 	}
-	ref, err := manifest.ParseRef(raw)
+	ref, err := manifest.ParseBaseRef(raw)
 	if err != nil {
 		return rtconfig.DiskV1{}, err
 	}
@@ -99,7 +99,7 @@ func FreezeSeed(ctx context.Context, disk rtconfig.DiskV1, storage *artifact.Pro
 func collapseParents(ctx context.Context, refs []string, storage *artifact.ProcessStorage, loc rtconfig.RefLocations, directory string) (_ string, retErr error) {
 	var layers []fetch.Stream
 	for _, raw := range refs {
-		ref, err := manifest.ParseRef(raw)
+		ref, err := manifest.ParseBaseRef(raw)
 		if err != nil {
 			return "", err
 		}
@@ -116,7 +116,7 @@ func collapseParents(ctx context.Context, refs []string, storage *artifact.Proce
 	if err != nil {
 		return "", err
 	}
-	ref, err := manifest.ParseRef(raw)
+	ref, err := manifest.ParseBaseRef(raw)
 	if err != nil {
 		return "", err
 	}

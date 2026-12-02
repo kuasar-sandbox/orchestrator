@@ -60,7 +60,7 @@ func AddLocation(loc rtconfig.RefLocations, parent, raw string) error {
 		_, err := rtconfig.ParseDiffTemplate(raw)
 		return err
 	}
-	ref, err := manifest.ParseRef(raw)
+	ref, err := manifest.ParseBaseRef(raw)
 	if err != nil {
 		return err
 	}
@@ -161,7 +161,7 @@ func PlanContext(ctx context.Context, input json.RawMessage, o Options) (rtconfi
 		if raw == "" {
 			continue
 		}
-		r, _ := manifest.ParseRef(raw)
+		r, _ := manifest.ParseBaseRef(raw)
 		if r.Scheme == manifest.RefSchemeFile && (r.Location == "" || r.DigestScheme != "manifest") {
 			return disk, nil, false, ErrUnauthorized
 		}
@@ -197,7 +197,7 @@ func AuthorizeLayers(ctx context.Context, disk rtconfig.DiskV1, locations rtconf
 	}
 	defer st.Close()
 	for _, raw := range append([]string{disk.Base}, disk.BaseFromRefs...) {
-		r, _ := manifest.ParseRef(raw)
+		r, _ := manifest.ParseBaseRef(raw)
 		if r.Scheme == manifest.RefSchemeFile && (r.Location == "" || r.DigestScheme != "manifest") {
 			return ErrUnauthorized
 		}

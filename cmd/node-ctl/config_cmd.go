@@ -325,6 +325,9 @@ checkpoint:                                        # paused-state capture
 #     tls: { cert: "", key: "", ca: "" }          # node_link client mTLS; empty = plain h2c
 #   node_id: ""                                   # "" = hostname
 #   labels: { zone: z1, pool: default }
+#   runtime_bundle:
+#     glob: ["*.bundle"]                         # basename patterns in sandbox.boot.runtime's directory; [] disables discovery
+#     # glob: ["*.bundle", "*.bundle-*", "*.erofs"] # include retained runtime names when advertising cluster support
 #   api_endpoint: node.example.com:3000           # required plaintext Router -> conductor endpoint
 #   data_endpoint: sandbox.example.com:3443        # required plaintext Router -> Proxy endpoint
 #   heartbeat_interval: 10s

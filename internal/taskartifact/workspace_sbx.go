@@ -99,7 +99,7 @@ func prepareWorkspaceSandbox(ctx context.Context, spec configsock.ArtifactPrepar
 			}
 			var refs []string
 			for _, raw := range append([]string{fixed.Base}, fixed.BaseFromRefs...) {
-				ref, err := manifest.ParseRef(raw)
+				ref, err := manifest.ParseBaseRef(raw)
 				if err != nil {
 					return "", nil, err
 				}
@@ -169,9 +169,13 @@ func stageSandboxRoot(ctx context.Context, raw string, storage *artifact.Process
 	if input.Scheme == manifest.RefSchemeFile && input.Location == "" && !filepath.IsAbs(input.Path) {
 		input.Path = filepath.Join(directory, input.Path)
 	}
+	materializationRef, err := sandboxMaterializationRef(ctx, input, storage, locations, directory)
+	if err != nil {
+		return nil, err
+	}
 	// The whole-artifact publisher relocates every disk layout and pins the
 	// version of each writable disk referenced by a checkpoint.
-	staged, err := storage.MaterializeCheckpoint(ctx, input.String(), locations, directory)
+	staged, err := storage.MaterializeCheckpoint(ctx, materializationRef, locations, directory)
 	if err != nil {
 		return nil, fmt.Errorf("stage source Sandbox E: %w", err)
 	}
@@ -192,16 +196,43 @@ func stageSandboxRoot(ctx context.Context, raw string, storage *artifact.Process
 	return root, nil
 }
 
+// MaterializeCheckpoint also accepts snapshots, so its string parser cannot
+// infer that annotation-looking text in this known E filename is literal.
+// Bind the actual file's existing content identity before crossing that API;
+// keep the original path and location, and never infer a digest from its name.
+func sandboxMaterializationRef(ctx context.Context, input manifest.Ref, storage *artifact.ProcessStorage, locations rtconfig.RefLocations, directory string) (string, error) {
+	if parsed, err := manifest.ParseRef(input.String()); err == nil && parsed == input {
+		return input.String(), nil
+	}
+	path, err := locations.ResolveFile(input, directory)
+	if err != nil {
+		return "", err
+	}
+	opened, err := storage.OpenFileWithLocations(ctx, path, input, locations)
+	if err != nil {
+		return "", err
+	}
+	if key, ok := opened.RootManifestKey(); ok {
+		input.DigestScheme, input.Digest = "manifest", manifest.HexKey(key)
+	} else {
+		input.DigestScheme, input.Digest = opened.Digest()
+	}
+	if err := errors.Join(input.Validate(), opened.Close()); err != nil {
+		return "", err
+	}
+	return input.String(), nil
+}
+
 // A copied Bundle keeps its manifest references implicit. Once the child E
 // is in a tarstream, each borrowed member needs its selected Bundle carrier.
 func bindBundleMembers(ctx context.Context, rootRef string, file *artifact.OpenedFile, cfg *rtconfig.PortableSandboxConfig) (*rtconfig.PortableSandboxConfig, error) {
-	carrier, err := manifest.ParseRef(rootRef)
+	carrier, err := manifest.ParseBaseRef(rootRef)
 	if err != nil {
 		return nil, err
 	}
 	rewrite := map[string]string{}
 	for _, raw := range portableArtifactRefs(cfg) {
-		ref, err := manifest.ParseRef(raw)
+		ref, err := manifest.ParseBaseRef(raw)
 		if err != nil {
 			return nil, err
 		}
@@ -221,7 +252,7 @@ func bindBundleMembers(ctx context.Context, rootRef string, file *artifact.Opene
 		}
 		at := carrier
 		if member.Ref != "" {
-			at, err = manifest.ParseRef(member.Ref)
+			at, err = manifest.ParseBaseRef(member.Ref)
 			if err != nil {
 				return nil, err
 			}
