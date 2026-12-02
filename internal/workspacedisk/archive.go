@@ -52,7 +52,7 @@ func openArchive(ctx context.Context, req Request, key string) (_ *workspaceArch
 			_ = st.Close()
 		}
 	}()
-	r, err := manifest.ParseRef(a.ref)
+	r, err := manifest.ParseBaseRef(a.ref)
 	if err != nil {
 		return nil, err
 	}
@@ -66,6 +66,20 @@ func openArchive(ctx context.Context, req Request, key string) (_ *workspaceArch
 		}
 	}()
 	if opened, ok := a.root.(*artifact.OpenedFile); ok {
+		// ExportDisk accepts general artifact strings. Preserve this known E's
+		// literal filename across that boundary by using the identity of the
+		// file already opened here, without changing its path or location.
+		if parsed, parseErr := manifest.ParseRef(a.ref); parseErr != nil || parsed != r {
+			if root, ok := opened.RootManifestKey(); ok {
+				r.DigestScheme, r.Digest = "manifest", manifest.HexKey(root)
+			} else {
+				r.DigestScheme, r.Digest = opened.Digest()
+			}
+			if err := r.Validate(); err != nil {
+				return nil, err
+			}
+			a.ref = r.String()
+		}
 		a.dir = filepath.Dir(opened.ResolvedPath())
 		// Supply available trusted paths for selected Bundle members. Export
 		// may retain external refs without a mapping on this publishing node.
@@ -123,7 +137,7 @@ func (a *workspaceArchive) inventory(ctx context.Context, plan []workspace.Entry
 			if err := AddLocation(a.locations, a.parent, disk.Base); err != nil {
 				return nil, err
 			}
-			r, err := manifest.ParseRef(disk.Base)
+			r, err := manifest.ParseBaseRef(disk.Base)
 			if err != nil {
 				return nil, err
 			}

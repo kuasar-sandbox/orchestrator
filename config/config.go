@@ -91,6 +91,7 @@ func (c *Conductor) Clone() *Conductor {
 		out.Units.BuilderPools[i].Capacity = clonePtr(c.Units.BuilderPools[i].Capacity)
 	}
 	out.Cluster.Labels = cloneMap(c.Cluster.Labels)
+	out.Cluster.RuntimeBundle.Glob = slices.Clone(c.Cluster.RuntimeBundle.Glob)
 	out.Sandbox.Boot.Cmdline = clonePtr(c.Sandbox.Boot.Cmdline)
 	out.Sandbox.Network.DNS = cloneSlice(c.Sandbox.Network.DNS)
 	out.Sandbox.Resources.Allocatable.CPU = clonePtr(c.Sandbox.Resources.Allocatable.CPU)
@@ -328,12 +329,13 @@ func (r *ResourceListenConfig) ApplyDefaults() {
 // ClusterConfig connects this node to a cluster-ctl registry over node_link
 // (docs/cluster.md#node-attachment). Empty NodeLink.Endpoint = standalone single-node (no cluster).
 type ClusterConfig struct {
-	NodeLink          ClusterNodeLink   `yaml:"node_link" json:"node_link"`                   // how to reach registry node_link
-	NodeID            string            `yaml:"node_id" json:"node_id"`                       // this node's id; "" = hostname
-	Labels            map[string]string `yaml:"labels" json:"labels"`                         // zone / pool / slot / node (nodeSelectors)
-	APIEndpoint       string            `yaml:"api_endpoint" json:"api_endpoint"`             // host:port the router forwards node control requests to
-	DataEndpoint      string            `yaml:"data_endpoint" json:"data_endpoint"`           // host:port the router forwards the data plane to
-	HeartbeatInterval string            `yaml:"heartbeat_interval" json:"heartbeat_interval"` // node-link heartbeat period; "" = 10s
+	NodeLink          ClusterNodeLink     `yaml:"node_link" json:"node_link"`                   // how to reach registry node_link
+	NodeID            string              `yaml:"node_id" json:"node_id"`                       // this node's id; "" = hostname
+	Labels            map[string]string   `yaml:"labels" json:"labels"`                         // zone / pool / slot / node (nodeSelectors)
+	RuntimeBundle     RuntimeBundleConfig `yaml:"runtime_bundle" json:"runtime_bundle"`         // discovery patterns for advertised runtime support
+	APIEndpoint       string              `yaml:"api_endpoint" json:"api_endpoint"`             // host:port the router forwards node control requests to
+	DataEndpoint      string              `yaml:"data_endpoint" json:"data_endpoint"`           // host:port the router forwards the data plane to
+	HeartbeatInterval string              `yaml:"heartbeat_interval" json:"heartbeat_interval"` // node-link heartbeat period; "" = 10s
 }
 
 // ClusterNodeLink is how the node dials the registry's node_link listener.
@@ -1085,6 +1087,9 @@ func (c *Conductor) applyDefaults() {
 	def(&c.Sandbox.Usage.FlushInterval, "5m")
 	def(&c.Paths.BaseRoot, "/var/lib/sandbox")
 	def(&c.Paths.ConfigSocket, "/run/sandbox/node-ctl.socket")
+	if c.Cluster.RuntimeBundle.Glob == nil {
+		c.Cluster.RuntimeBundle.Glob = c.Cluster.RuntimeBundle.Patterns()
+	}
 	if c.Paths.DBPath == "" {
 		c.Paths.DBPath = filepath.Join(c.Paths.BaseRoot, "node-ctl.db")
 	}
@@ -1214,6 +1219,9 @@ func validateAdvertisedEndpoint(name, endpoint string) error {
 }
 
 func (c *Conductor) validateDeclarative() error {
+	if err := c.Cluster.RuntimeBundle.validate(); err != nil {
+		return err
+	}
 	for _, field := range []struct {
 		name  string
 		value *string
