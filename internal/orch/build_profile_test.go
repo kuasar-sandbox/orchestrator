@@ -198,10 +198,12 @@ func TestBuildRegisterRejectsE2BLaunchOverrideBeforePersistence(t *testing.T) {
 }
 
 func TestSourceBuildDefersTargetResourcesUntilPortableCapacityArrives(t *testing.T) {
-	cacheSize := "128MiB"
+	cacheSize, bandwidth := "128MiB", "10MiB"
+	pps := uint64(1000)
 	policy := sandboxcfg.NodeResourcePolicy{
 		Capacity: sandboxcfg.NodeCapacityPolicy{CPU: 2, Memory: "2GiB"},
 		DiffCOW:  &sandboxcfg.DiffCOWPatch{CacheSize: &cacheSize},
+		Network:  &sandboxcfg.NetworkQoSPatch{Bandwidth: &bandwidth, PPS: &pps},
 	}
 	policy.ApplyDefaults()
 	o := testOrchCfg(t, &config.Config{
@@ -210,7 +212,7 @@ func TestSourceBuildDefersTargetResourcesUntilPortableCapacityArrives(t *testing
 	b := &types.Build{
 		Resources: testBuildResources(),
 		Metadata: map[string]string{
-			sandboxcfg.NsResource: `{"startup":{"memory":"4GiB"},"diff_cow":{"cache_size":"64MiB"}}`,
+			sandboxcfg.NsResource: `{"startup":{"memory":"4GiB"},"diff_cow":{"cache_size":"64MiB"},"network":{"bandwidth":"20MiB","pps":0}}`,
 		},
 		Builder: types.BuildOptions{Target: &types.BuildTarget{Kind: types.BuildTargetSandbox}},
 	}
@@ -227,6 +229,11 @@ func TestSourceBuildDefersTargetResourcesUntilPortableCapacityArrives(t *testing
 		t.Fatalf("execution/target DiffCOW = %+v/%+v", execution.DiffCOW, unresolved.DiffCOW)
 	}
 
+	if execution.Network.Bandwidth != "10MiB" || execution.Network.PPS == nil || *execution.Network.PPS != 1000 ||
+		unresolved.Network != (rtconfig.NetworkQoSConfig{}) {
+		t.Fatalf("execution/target network = %+v/%+v", execution.Network, unresolved.Network)
+	}
+
 	resolved, err := o.resolveBuildTargetResources(spec, &configsock.ArtifactCapacity{
 		CPU: 4, Memory: "8GiB", AllocatableCPU: 4, AllocatableMemory: "8GiB",
 	})
@@ -238,6 +245,10 @@ func TestSourceBuildDefersTargetResourcesUntilPortableCapacityArrives(t *testing
 		resolved.Allocatable.CPU != 4 || resolved.Allocatable.Memory != "8GiB" ||
 		resolved.Startup == nil || resolved.Startup.Memory != "4GiB" {
 		t.Fatalf("resolved source target resources = %+v", resolved)
+	}
+
+	if resolved.Network.Bandwidth != "20MiB" || resolved.Network.PPS == nil || *resolved.Network.PPS != 0 {
+		t.Fatalf("target network did not independently overlay node policy: %+v", resolved.Network)
 	}
 
 	disabled := false

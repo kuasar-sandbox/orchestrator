@@ -18,13 +18,13 @@ import (
 	rtconfig "github.com/kuasar-sandbox/sandboxer/pkg/config"
 )
 
-type diskQoSPolicyProvider struct {
+type resourceQoSPolicyProvider struct {
 	stubProvider
 	execution rtconfig.ResourcesConfig
 	target    rtconfig.ResourcesConfig
 }
 
-func (p diskQoSPolicyProvider) BuildTaskSpecFor(ctx context.Context, buildID, runID string) (*BuildTaskSpec, bool, error) {
+func (p resourceQoSPolicyProvider) BuildTaskSpecFor(ctx context.Context, buildID, runID string) (*BuildTaskSpec, bool, error) {
 	spec, ok, err := p.stubProvider.BuildTaskSpecFor(ctx, buildID, runID)
 	if spec != nil && spec.Final != nil {
 		spec.Final.Resources, spec.Final.SandboxResources = p.execution, p.target
@@ -32,7 +32,7 @@ func (p diskQoSPolicyProvider) BuildTaskSpecFor(ctx context.Context, buildID, ru
 	return spec, ok, err
 }
 
-func (p diskQoSPolicyProvider) CompleteBuildPrepare(ctx context.Context, buildID, runID string, summary ArtifactPrepareSummary) (*BuildSpec, error) {
+func (p resourceQoSPolicyProvider) CompleteBuildPrepare(ctx context.Context, buildID, runID string, summary ArtifactPrepareSummary) (*BuildSpec, error) {
 	spec, err := p.stubProvider.CompleteBuildPrepare(ctx, buildID, runID, summary)
 	if spec != nil {
 		spec.Resources, spec.SandboxResources = p.execution, p.target
@@ -66,7 +66,7 @@ func testBuildDiskQoSVersionGate(t *testing.T, path string) {
 			mustWrite(t, pidFile, strconv.Itoa(os.Getpid()))
 			var authCalls, specCalls, prepareCalls atomic.Int32
 			zero, targetIOPS := uint64(0), uint64(37)
-			provider := diskQoSPolicyProvider{
+			provider := resourceQoSPolicyProvider{
 				stubProvider: stubProvider{
 					pidFile: pidFile, buildAuthHits: &authCalls,
 					buildSpecHits: &specCalls, buildPrepHits: &prepareCalls,

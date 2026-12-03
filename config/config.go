@@ -96,6 +96,11 @@ func (c *Conductor) Clone() *Conductor {
 	out.Sandbox.Network.DNS = cloneSlice(c.Sandbox.Network.DNS)
 	out.Sandbox.Resources.Allocatable.CPU = clonePtr(c.Sandbox.Resources.Allocatable.CPU)
 	out.Sandbox.Resources.Allocatable.Memory = clonePtr(c.Sandbox.Resources.Allocatable.Memory)
+	if network := c.Sandbox.Resources.Network; network != nil {
+		out.Sandbox.Resources.Network = &ResourceNetwork{
+			Bandwidth: clonePtr(network.Bandwidth), PPS: clonePtr(network.PPS),
+		}
+	}
 	if cow := c.Sandbox.Resources.DiffCOW; cow != nil {
 		out.Sandbox.Resources.DiffCOW = &ResourceDiffCOW{
 			CacheSize: clonePtr(cow.CacheSize), MaxDirtySize: clonePtr(cow.MaxDirtySize), CacheIdleAfter: clonePtr(cow.CacheIdleAfter), Discard: clonePtr(cow.Discard),
@@ -482,6 +487,7 @@ type ResourcesConfig struct {
 	Overhead      ResourceOverhead       `yaml:"overhead" json:"overhead"`
 	WatermarkHigh *ResourceWatermarkHigh `yaml:"watermark_high,omitempty" json:"watermark_high,omitempty"`
 	DiffCOW       *ResourceDiffCOW       `yaml:"diff_cow,omitempty" json:"diff_cow,omitempty"`
+	Network       *ResourceNetwork       `yaml:"network,omitempty" json:"network,omitempty"`
 }
 
 // ResourceDiffCOW configures one shared host cache, aggregate and uniform
@@ -583,6 +589,11 @@ func (r ResourcesConfig) nodeResourcePolicy() sandboxcfg.NodeResourcePolicy {
 			return &sandboxcfg.NodeWatermarkHighPolicy{Ratio: r.WatermarkHigh.Ratio}
 		}(),
 	}
+	if network := r.Network; network != nil {
+		policy.Network = &sandboxcfg.NetworkQoSPatch{
+			Bandwidth: clonePtr(network.Bandwidth), PPS: clonePtr(network.PPS),
+		}
+	}
 	if cow := r.DiffCOW; cow != nil {
 		policy.DiffCOW = &sandboxcfg.DiffCOWPatch{
 			CacheSize: clonePtr(cow.CacheSize), MaxDirtySize: clonePtr(cow.MaxDirtySize), CacheIdleAfter: clonePtr(cow.CacheIdleAfter), Discard: clonePtr(cow.Discard),
@@ -601,6 +612,12 @@ func (r ResourcesConfig) nodeResourcePolicy() sandboxcfg.NodeResourcePolicy {
 }
 
 func (r *ResourcesConfig) setNodeResourcePolicy(policy sandboxcfg.NodeResourcePolicy) {
+	r.Network = nil
+	if network := policy.Network; network != nil {
+		r.Network = &ResourceNetwork{
+			Bandwidth: clonePtr(network.Bandwidth), PPS: clonePtr(network.PPS),
+		}
+	}
 	r.DiffCOW = nil
 	if cow := policy.DiffCOW; cow != nil {
 		r.DiffCOW = &ResourceDiffCOW{
