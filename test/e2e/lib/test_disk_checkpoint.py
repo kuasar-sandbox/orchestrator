@@ -172,6 +172,59 @@ class DiskCheckpoint(unittest.TestCase):
             disk_checkpoint.wait_memory_collected(self.checkpoint, locator["memory_id"], [old], timeout=0)
         self.assertTrue(old.exists())
 
+    def test_artifact_collection_waits_for_actual_deletion(self):
+        self.artifact_payload()
+        expected = disk_checkpoint.local_metadata(self.database, "sandbox")
+        old = self.checkpoint / "obsolete.sandbox"
+        old.touch()
+        observations = []
+        def advance(_):
+            observations.append(old.exists())
+            if len(observations) == 2:
+                old.unlink()
+        with mock.patch.object(disk_checkpoint.time, "sleep", side_effect=advance):
+            result = disk_checkpoint.wait_artifact_collected(self.database, "sandbox", expected, old)
+        self.assertEqual(observations, [True, True])
+        self.assertTrue(result["initially_present"] and result["removed"])
+        self.assertEqual(disk_checkpoint.local_metadata(self.database, "sandbox"), expected)
+
+    def test_artifact_collection_times_out_without_removing_files(self):
+        self.artifact_payload()
+        expected = disk_checkpoint.local_metadata(self.database, "sandbox")
+        old = self.checkpoint / "obsolete.sandbox"
+        for symlink in (False, True):
+            with self.subTest(symlink=symlink):
+                if symlink:
+                    old.symlink_to(self.checkpoint / "missing")
+                else:
+                    old.touch()
+                with self.assertRaisesRegex(AssertionError, "obsolete E was not selectively cleaned"):
+                    disk_checkpoint.wait_artifact_collected(self.database, "sandbox", expected, old, timeout=0)
+                self.assertTrue(os.path.lexists(old))
+                self.assertTrue(self.artifact.is_file())
+                old.unlink()
+
+    def test_artifact_collection_rejects_source_change_even_after_deletion(self):
+        self.artifact_payload()
+        expected = disk_checkpoint.local_metadata(self.database, "sandbox")
+        old = self.checkpoint / "obsolete.sandbox"
+        old.touch()
+        def advance(_):
+            old.unlink()
+            with sqlite3.connect(self.database) as db:
+                db.execute("update sandboxes set state='running'")
+        with mock.patch.object(disk_checkpoint.time, "sleep", side_effect=advance):
+            with self.assertRaises(AssertionError):
+                disk_checkpoint.wait_artifact_collected(self.database, "sandbox", expected, old)
+
+    def test_artifact_collection_rejects_loss_of_retained_source(self):
+        self.artifact_payload()
+        expected = disk_checkpoint.local_metadata(self.database, "sandbox")
+        old = self.checkpoint / "obsolete.sandbox"
+        self.artifact.unlink()
+        with self.assertRaises(FileNotFoundError):
+            disk_checkpoint.wait_artifact_collected(self.database, "sandbox", expected, old, timeout=0)
+
     def test_memory_record_uses_exact_current_attempt_not_latest_or_legacy(self):
         locator, path = self.memory_attempt()
         self.memory_attempt(memory="memory-newer", epoch=2)

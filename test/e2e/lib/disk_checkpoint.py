@@ -151,6 +151,25 @@ def local_metadata(database, sid):
     return result
 
 
+def wait_artifact_collected(database, sid, expected, obsolete, timeout=60):
+    """Observe deferred GC without collecting files or changing source ownership."""
+    obsolete = Path(obsolete)
+    retained = Path(expected["artifact"])
+    assert obsolete.parent == retained.parent and obsolete != retained, (obsolete, retained)
+    started = time.monotonic()
+    initially_present = os.path.lexists(obsolete)
+    while True:
+        # Runtime ownership can be retired while a holder still pins the old E.
+        # A different Pause/Resume or loss of the new E cannot satisfy this wait.
+        assert local_metadata(database, sid) == expected, "checkpoint source changed while waiting for GC"
+        if not os.path.lexists(obsolete):
+            return {"obsolete": str(obsolete), "retained": str(retained),
+                    "initially_present": initially_present, "removed": True,
+                    "elapsed_seconds": time.monotonic() - started}
+        assert time.monotonic() - started < timeout, ("obsolete E was not selectively cleaned", str(obsolete), expected)
+        time.sleep(.1)
+
+
 def memory_record(directory, locator=None):
     """Read only the attempt named by the current (or captured) locator."""
     directory = Path(directory)
