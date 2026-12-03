@@ -193,10 +193,12 @@ func TestCompanionCLIRejectsLiveUpload(t *testing.T) {
 		t.Skip("KUASAR_TEST_SANDBOX_CTL is required for companion CLI integration")
 	}
 	for _, command := range []string{"snapshot", "export"} {
-		cmd := exec.Command(binary, command, "--path-id", "missing", "--output", t.TempDir(), "--upload=false")
-		out, err := cmd.CombinedOutput()
-		if err == nil || !strings.Contains(string(out), "flag provided but not defined") {
-			t.Fatalf("legacy %s accepted: %s %v", command, out, err)
-		}
+		t.Run(command, func(t *testing.T) {
+			cmd := exec.Command(binary, command, "--path-id", "missing", "--output", t.TempDir(), "--upload=false")
+			out, err := cmd.CombinedOutput()
+			if err == nil || !strings.Contains(string(out), "flag provided but not defined: -upload") {
+				t.Fatalf("legacy %s accepted: %s %v", command, out, err)
+			}
+		})
 	}
 }

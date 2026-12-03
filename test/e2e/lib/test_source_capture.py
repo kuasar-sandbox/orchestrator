@@ -9,7 +9,7 @@ import unittest
 
 SOURCE = Path(__file__).resolve().parents[2] / "source" / "capture_cli.sh"
 PARSER = SOURCE.read_text().split('python3 - "$RESULTS" <<\'PY\'\n', 1)[1].split("\nPY\n", 1)[0]
-GROUPS = ("TestCapturePairCLIToPausedDatabase", "TestUploadCaptureCLIToPausedDatabase",
+GROUPS = ("TestCapturePairCLIToPausedDatabase", "TestCompanionCLIRejectsLiveUpload",
           "TestExportPublicationCLIAPI")
 
 

@@ -24,7 +24,7 @@ trap 'rm -rf "$WORK"' EXIT
 RESULTS="$WORK/results.jsonl"
 if KUASAR_TEST_SANDBOX_CTL="$WORK/sandbox-ctl" \
     go test -json -count=1 -timeout=5m ./internal/orch \
-    -run '^(TestCapturePairCLIToPausedDatabase|TestUploadCaptureCLIToPausedDatabase|TestExportPublicationCLIAPI)$' \
+    -run '^(TestCapturePairCLIToPausedDatabase|TestCompanionCLIRejectsLiveUpload|TestExportPublicationCLIAPI)$' \
     >"$RESULTS"; then
     :
 else
@@ -39,7 +39,7 @@ import sys
 
 required = {
     "TestCapturePairCLIToPausedDatabase",
-    "TestUploadCaptureCLIToPausedDatabase",
+    "TestCompanionCLIRejectsLiveUpload",
     "TestExportPublicationCLIAPI",
 }
 started = set()
