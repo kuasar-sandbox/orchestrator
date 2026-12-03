@@ -100,15 +100,26 @@ func (p BuildColdParams) BuildColdConfig() (*rtconfig.SandboxConfig, error) {
 	// interface authority, so retain it exactly as ordinary run --from does.
 	merged.Network.Interface = p.Source.Network.Interface
 	sourceDisks := merged.Boot.Disks
+	inheritedNames := make(map[string]bool, len(sourceDisks))
+	for i := range sourceDisks {
+		// The YAML host schema omits authenticated bindings and pure-block flags.
+		sourceDisks[i].PureBlock = p.Source.Boot.Disks[i].PureBlock
+		sourceDisks[i].Binding = p.Source.Boot.Disks[i].Binding
+		inheritedNames[sourceDisks[i].Name] = true
+	}
 	merged.Boot = projected.Boot
-	if len(sourceDisks) > 0 {
-		// The YAML host schema intentionally omits the authenticated binding
-		// and pure-block flag. Preserve both from the selected native E.
-		merged.Boot.Disks = sourceDisks
-		for i := range sourceDisks {
-			sourceDisks[i].PureBlock = p.Source.Boot.Disks[i].PureBlock
-			sourceDisks[i].Binding = p.Source.Boot.Disks[i].Binding
+	merged.Boot.Disks = sourceDisks
+	for _, disk := range projected.Boot.Disks {
+		if inheritedNames[disk.Name] {
+			continue
 		}
+		if !disk.Unbound() {
+			return nil, fmt.Errorf("sandboxcfg: new build disk %q must be an empty slot", disk.Name)
+		}
+		merged.Boot.Disks = append(merged.Boot.Disks, disk)
+	}
+	if len(merged.Boot.Disks) > rtconfig.MaxDataDisks {
+		return nil, fmt.Errorf("sandboxcfg: build data disk limit exceeded")
 	}
 	merged.Timeouts = projected.Timeouts
 	merged.Restore = projected.Restore
@@ -126,7 +137,7 @@ func (p BuildColdParams) BuildColdConfig() (*rtconfig.SandboxConfig, error) {
 	if p.NamespacePresent[NsMounts] {
 		merged.Mounts = append([]rtconfig.MountConfig(nil), p.Spec.Mounts...)
 	}
-	if len(captured) > 0 {
+	if len(merged.Boot.Disks) > 0 {
 		// Disk projections are source-owned, including disk ordinals unrelated to
 		// workspaces. Keep their relative order when replacing non-disk mounts.
 		if p.NamespacePresent[NsMounts] {
@@ -137,6 +148,13 @@ func (p BuildColdParams) BuildColdConfig() (*rtconfig.SandboxConfig, error) {
 				}
 			}
 			merged.Mounts = mounts
+		}
+		// Add mounts for newly declared slots after preserving inherited disk
+		// mounts. This also applies to a source E with no data disks.
+		for _, mount := range projected.Mounts {
+			if mount.Type == "disk" && !inheritedNames[mount.Source] {
+				merged.Mounts = append(merged.Mounts, mount)
+			}
 		}
 		if err := merged.ValidateMountTopology(merged.Mounts); err != nil {
 			return nil, err
