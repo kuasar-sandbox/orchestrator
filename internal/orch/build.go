@@ -315,6 +315,9 @@ func (o *Orchestrator) TriggerBuild(ctx context.Context, apiKey, tid, bid string
 }
 
 func validateBuildTriggerDefinition(build *types.Build, spec api.TriggerSpec) error {
+	if err := workspace.ValidateBuildPlan(build.WorkspacePlan); err != nil {
+		return fmt.Errorf("%w: %v", api.ErrBadRequest, err)
+	}
 	if err := assertBuildResources(build.Resources, spec.ResourceAssertion); err != nil {
 		return fmt.Errorf("%w: %v", api.ErrBadRequest, err)
 	}
@@ -1663,6 +1666,9 @@ func (o *Orchestrator) prepareBuilderUnit(ctx context.Context, b *types.Build, r
 // artifact metadata is supplied later by the tenant-bound task and never
 // opened here.
 func (o *Orchestrator) resolveBuildRequestInputs(b *types.Build, sourceTemplate bool) (sandboxcfg.SandboxSpec, rtconfig.ResourcesConfig, rtconfig.ResourcesConfig, error) {
+	if err := workspace.ValidateBuildPlan(b.WorkspacePlan); err != nil {
+		return sandboxcfg.SandboxSpec{}, rtconfig.ResourcesConfig{}, rtconfig.ResourcesConfig{}, err
+	}
 	spec, err := sandboxcfg.ParseSpec(b.Metadata)
 	if err != nil {
 		return sandboxcfg.SandboxSpec{}, rtconfig.ResourcesConfig{}, rtconfig.ResourcesConfig{}, err
@@ -2183,6 +2189,9 @@ func (o *Orchestrator) BuildSpecFor(ctx context.Context, configID string) (*conf
 }
 
 func (o *Orchestrator) buildSpecForPending(ctx context.Context, pend *pendingBuild) (*configsock.BuildSpec, error) {
+	if err := workspace.ValidateBuildPlan(pend.build.WorkspacePlan); err != nil {
+		return nil, err
+	}
 	b := pend.build
 	if !b.Profile.Valid() {
 		return nil, fmt.Errorf("build: unknown profile %q", b.Profile)

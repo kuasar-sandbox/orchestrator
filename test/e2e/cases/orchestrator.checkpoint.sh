@@ -101,7 +101,7 @@ FENCE_STARTED=$(checkpoint_clock)
 FENCE_ID=$(python3 "$SCRIPT_DIR/disk_checkpoint.py" new-id)
 python3 "$SCRIPT_DIR/disk_checkpoint.py" fence-state "$WORK/lib/node-ctl.db" "$SID" "$WORK/checkpoint-second.json" \
     >"$WORK/checkpoint-fence.before.json"
-timeout -k 5s 120 "$ORCH_BIN_DIR/sandbox-ctl" export --json --resume --checkpoint "$FENCE_ID" \
+timeout -k 5s 120 "$ORCH_BIN_DIR/sandbox-ctl" checkpoint create --snapshot=false --json --resume --checkpoint "$FENCE_ID" \
     --path-id "$SID" --output "$CHECKPOINT_ROOT/$SID/checkpoint" --mode local \
     --run-root "$EXECUTE_RUN_ROOT/sandboxes" >"$WORK/checkpoint-fence.export.json"
 checkpoint_guest /bin/true

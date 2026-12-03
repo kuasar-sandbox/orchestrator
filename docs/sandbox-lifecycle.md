@@ -524,16 +524,14 @@ operation; only terminal deletion checks all R. CaptureState lifecycle version 2
 and the resource capability must match; old peers cannot partially adopt a set.
 
 This is the existing checkpoint capture behavior, not an additional launch mode.
-Non-checkpoint runtimes and captures without a checkpoint ID keep synchronous
-saving. Managed asynchronous saving requires positive support from the current
-Conductor, node-ctl parent, sandboxer runtime, and the resource controller when
-enabled. An older component that explicitly lacks support keeps synchronous
-capture; unknown capability or an unresolved retirement cannot authorize it.
-A new runtime must understand any existing save obligation before it becomes
-`running`. Before rolling back Conductor/node-ctl, finish all outstanding saves.
-Downgrading sandboxer to a reader without the local checkpoint descriptor also
-requires exporting the local checkpoint as a portable S/E and restoring that
-representation; merely waiting for the payload file is insufficient.
+All managed Pause captures use checkpoint creation. Memory capture requires
+positive retained-memory support from the current Conductor, node-ctl parent,
+sandboxer runtime and enabled resource controller. Unsupported or unknown
+capabilities reject capture; there is no synchronous fallback. A successor
+runtime adopts existing save obligations before becoming running. Finish every
+outstanding save before rolling back the paired host components. An older reader
+that does not understand local checkpoint descriptors needs an ordinary published
+S/E source; a completed payload alone does not make its descriptor compatible.
 
 `ifIdleSince` optionally adds a continuous-idle threshold to `ifIdle=true`.
 Use an RFC 3339 timestamp with a timezone (subsecond precision is retained).
@@ -613,22 +611,22 @@ checkpoint.mode accepts local/bundle for both CaptureKinds:
 
 ```text
 CaptureSnapshot:
-  sandbox-ctl snapshot --json --path-id <sid> --output <dir> --mode <local|bundle> \
+  sandbox-ctl checkpoint create --snapshot=true --json --path-id <sid> --mode <local|bundle> \
     --run-root <run-root> --checkpoint <UUID-v7> [--merge-ref=...] [--drop-caches=...]
   -> ResumeSource{kind:snapshot, ref:<actual S basename + identity>, sandboxRef:<actual E basename + identity>}
 
 CaptureSandbox:
-  sandbox-ctl export --json --path-id <sid> --output <dir> --mode <local|bundle> \
+  sandbox-ctl checkpoint create --snapshot=false --json --path-id <sid> --mode <local|bundle> \
     --run-root <run-root> --checkpoint <UUID-v7>
   -> ResumeSource{kind:sandbox, ref:<actual E basename + identity>, sandboxRef:""}
 ```
 
-Capture returns the producer's actual identities: `snapshot --json` returns
-`{snapshotRef,sandboxRef,removedRefs}` and local `export --output DIR --json` returns
+Checkpoint creation returns the producer's actual identities: `--snapshot=true --json` returns
+`{snapshotRef,sandboxRef,removedRefs}` and `--snapshot=false --json` returns
 `{sandboxRef,removedRefs}`. Capture removals are `[]`. A Snapshot Bundle carries
 the S and E selectors in the same physical file. Local refs retain their identity
 qualifiers but expose only basenames; the checkpoint directory is execution
-context. Default human output and upload-key stdout are unchanged. The adapter
+context derived from its owner. The adapter
 validates the complete structured result before committing pausing→paused;
 Snapshot stores the actual S/E pair, while E-only capture clears the old Snapshot
 and its association. Capture failure never commits a partial pair.
@@ -636,8 +634,8 @@ and its association. Capture failure never commits a partial pair.
 Pause checks current capture capability and request/quota before entering
 `pausing`, then completes the online Proxy handshake,
 captures the runtime and atomically commits the exact RunID's source and paused
-state. Synchronous capture stops/resets the old runner. Checkpoint memory saving
-instead commits its holder role and waits for the old parent to stop/join metrics,
+state. Non-memory checkpoint creation stops/resets the old runner. Memory checkpoint creation
+also commits its holder role and waits for the old parent to stop/join metrics,
 read its final usage into a private value and acknowledge retirement. It keeps the
 holder unit and its generation directory alive. Both paths detach the exact
 network, attempt selective checkpoint cleanup and clear normal RunDir ownership
@@ -650,8 +648,7 @@ only successfully released ownership; failures block new Resume/Wake/Exec
 ownership and retry at admission or startup. BaseDir/checkpoint remains. A managed
 capture's committed record drives recovery forward even if the command response
 is lost. Only definite precommit rejection/abort permits rollback; an unknown
-outcome preserves the retirement intent. Ordinary synchronous failure keeps its
-existing exact-run rollback/result behavior. No failed capture publishes a partial
+outcome preserves the retirement intent. Uncommitted capture failure follows exact-run rollback/result handling. No failed capture publishes a partial
 S/E pair or silently changes a memory snapshot into a disk-only source.
 
 <a id="local-disk-checkpoints"></a>
@@ -671,15 +668,7 @@ command. Repeated requests that do not capture again create no new version.
 and `drop_caches` retain their own meanings. E records fixed disk versions in
 `checkpoint.json`; the ordinary disk payload is not copied during this capture.
 
-Old running instances are not converted in place. Only sandbox-ctl's explicit
-unsupported result (exit 78) permits one retry without `--checkpoint`, using fresh
-arguments and output buffers and validating that retry's complete report. I/O,
-space, corruption and incomplete-report failures never trigger this fallback.
-New starts must support the enabled mode. Deploy matching sandboxer source and
-binaries containing [sandboxer #336](https://github.com/kuasar-sandbox/sandboxer/pull/336)
-(`7cd3ed4c5a8807b75b175bdb845867effb1c5018` or a successor); the selected Sandboxer SDK
-module must also match. Standalone builds use the version committed in `go.mod`; coordinated builds select local modules through
-an explicit Go workspace ([Build and test](../CONTRIBUTING.md#build-and-test)).
+All managed Pause/Capture invokes `sandbox-ctl checkpoint create`, with memory selecting `--snapshot=true|false`. The request's `Checkpoint` flag controls long-term registration only. There is no exit-78 retry through ordinary capture or old-binary negotiation: deploy matching SDK, sandbox-ctl and node-ctl together. Running owners, Builders and holders hand over through existing retirement/recovery flows; replacing an executable does not complete that handover.
 
 Task-local Open, Clone and Validate preserve the Checkpoint layout. Its root and
 data disks already contain active data even when the ordinary active-base field

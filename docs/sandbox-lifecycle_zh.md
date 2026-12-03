@@ -504,13 +504,11 @@ revision 和 handoff 身份，不把全集塞进 64 KiB 帧。首次受理先准
 operation 判断，只有终端删除检查全部 R。CaptureState lifecycle version 2 与资源
 能力须配套，旧端不能部分接管集合。
 
-这是既有 checkpoint 捕获行为的改进，不增加运行模式。未启用 checkpoint，或捕获未
-指定 checkpoint ID 时，继续同步保存。受管理的异步保存要求当前 Conductor、node-ctl
-父进程、sandboxer runtime，以及启用时的资源控制器，明确支持完整生命周期；旧组件
-明确不支持时继续同步捕获，未知能力或未解决的退役状态不能授权异步操作。新 runtime
-理解已有保存责任后才能变为 `running`。回退 Conductor/node-ctl 前需先完成全部保存。
-若 sandboxer 一并回退到不认识本地 checkpoint 描述符的版本，还需先导出为普通可移植
-S/E 并从该表示恢复；仅等待 payload 文件完成不足以兼容旧 reader。
+所有托管 Pause 都调用 checkpoint create。内存捕获要求当前 Conductor、node-ctl
+父进程、sandboxer runtime 以及启用的资源控制器明确支持完整保留生命周期。
+不支持或未知能力时拒绝捕获，不同步降级。后继 runtime 接管已有保存责任后才进入
+running。回退配套 host 组件前须完成全部保存；不认识本地 checkpoint 描述符的旧
+reader 需从已发布的普通 S/E 恢复，仅等待 payload 文件完成不足以兼容。
 
 `ifIdleSince` 可为 `ifIdle=true` 增加持续空闲时间阈值。格式为带时区的
 RFC 3339 时间，保留亚秒精度；缺省/null 保持原行为。未指定 `ifIdle=true`、
@@ -570,27 +568,27 @@ checkpoint 始终归属于 sandbox，父对象删除时一并删除，不建立�
 
 ```text
 CaptureSnapshot:
-  sandbox-ctl snapshot --json --path-id <sid> --output <dir> --mode <local|bundle> \
+  sandbox-ctl checkpoint create --snapshot=true --json --path-id <sid> --mode <local|bundle> \
     --run-root <run-root> --checkpoint <UUID-v7> [--merge-ref=...] [--drop-caches=...]
   -> ResumeSource{kind:snapshot, ref:<actual S basename + identity>, sandboxRef:<actual E basename + identity>}
 
 CaptureSandbox:
-  sandbox-ctl export --json --path-id <sid> --output <dir> --mode <local|bundle> \
+  sandbox-ctl checkpoint create --snapshot=false --json --path-id <sid> --mode <local|bundle> \
     --run-root <run-root> --checkpoint <UUID-v7>
   -> ResumeSource{kind:sandbox, ref:<actual E basename + identity>, sandboxRef:""}
 ```
 
-capture 返回生产者的实际身份: `snapshot --json` 返回
-`{snapshotRef,sandboxRef,removedRefs}`, 本地 `export --output DIR --json` 返回
+checkpoint create 返回生产者的实际身份：`--snapshot=true --json` 返回
+`{snapshotRef,sandboxRef,removedRefs}`, `--snapshot=false --json` 返回
 `{sandboxRef,removedRefs}`. capture 的差集为 `[]`. Snapshot Bundle 在同一物理文件
 中携带 S 和 E 两个 selector. 本地引用保留身份限定符, 只公开 basename; checkpoint
-目录属于执行上下文. 默认人类可读输出及 upload-key stdout 不变. 适配器先验证完整
+目录由 owner 派生，属于执行上下文。 适配器先验证完整
 结构化结果, 再原子提交 pausing→paused; Snapshot 保存实际 S/E 对, E-only capture
 清除旧 Snapshot 及其关联. capture 失败绝不提交半对.
 
 Pause 不等待其他 holder 的后台保存。它依次完成协议能力与请求/配额
 校验、在线 Proxy 握手、运行实例捕获，以及精确 RunID 的来源/paused 原子提交。
-同步捕获继续 Stop/Reset 旧 runner；checkpoint 内存保存则同时提交 holder 角色，
+非内存 checkpoint 在提交后 Stop/Reset 旧 runner；内存 checkpoint 同时提交 holder 角色，
 等待旧父进程停止并 join metrics 采样、将最终 usage 读入私有值并确认退役，保留
 holder unit 及其分代目录。两条路径随后都 detach 精确网络、尝试选择性清理 checkpoint，
 清除普通 RunDir 所有权并发布 paused。内存读者的 pin 仅延期垃圾回收，不延迟普通运行
@@ -599,8 +597,7 @@ holder unit 及其分代目录。两条路径随后都 detach 精确网络、尝
 非空 RunID/port/RunDir 表示运行资源清理仍未完成；成功释放后才以 exact CAS 清对应
 字段。失败阻止新的 Resume/Wake/Exec 接管，并由 admission 或重启恢复重试。
 BaseDir/checkpoint 保留。受管理捕获即使丢失命令响应，也按已提交记录前滚；仅明确的
-提交前拒绝或 abort 才可回滚，未知结果保留退役 intent。普通同步捕获失败继续原有
-精确 RunID 回滚/退出结果流程。失败不发布半个 S/E 对，也不将内存来源静默降为磁盘来源。
+提交前拒绝或 abort 才可回滚，未知结果保留退役 intent。未提交捕获的失败按精确 RunID 完成回滚或退出结果处理。失败不发布半个 S/E 对，也不将内存来源静默降为磁盘来源。
 
 现有 SQLite 登记迁为 `(sandbox_id, checkpoint_id)` 复合主键，并将固定为 1 的
 配额约束改为正整数；迁移保留原登记、父行、外键、索引和触发器。导出或删除只消费
@@ -621,13 +618,7 @@ UUID 生成失败时尚不启动捕获命令；没有再次捕获的重复请求
 `checkpoint.mode` 仍选择 local 或 Bundle 载体，`memory`、`merge_ref`、`drop_caches`
 保留各自的含义。E 在 `checkpoint.json` 中记录固定磁盘版本，本次捕获不复制普通磁盘 payload。
 
-旧运行实例不原地转换。只有 sandbox-ctl 明确返回不支持（退出码 78）时，才允许一次
-不带 `--checkpoint` 的普通捕获重试；重试使用独立参数和输出缓冲，并校验自己的完整报告。
-I/O、空间不足、损坏或报告不完整都不能触发降级。新启动必须支持已启用的模式。
-部署需使用包含 [sandboxer #336](https://github.com/kuasar-sandbox/sandboxer/pull/336)
-的匹配源码和二进制（`7cd3ed4c5a8807b75b175bdb845867effb1c5018` 或后继版本）；
-实际选定的 Sandboxer SDK 模块也必须匹配。单仓构建使用 `go.mod` 中提交的版本；
-协同构建通过显式 Go workspace 选择本地模块（[构建与测试](../CONTRIBUTING_zh.md#构建与测试)）。
+所有托管 Pause/Capture 都调用 `sandbox-ctl checkpoint create`；memory 选择 `--snapshot=true|false`。请求的 `Checkpoint` 只控制长期版本登记。没有退出码 78 的普通捕获重试或旧二进制协商；必须成套部署匹配的 SDK、sandbox-ctl 与 node-ctl。运行中的 owner、Builder 和 holder 通过既有退役/恢复流程交接，不因替换可执行文件就视为完成。
 
 Task-local Open、Clone、Validate 保留 Checkpoint 布局。即使普通 active-base 字段为空，
 根盘和数据盘也已有活动内容，因此预检不注入空白盘。普通直接 EROFS 来源仍需准备可写 upper。

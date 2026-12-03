@@ -144,21 +144,39 @@ def sbx_append():
     delete(sibling)
 
 
-def build_steps(source_template=image, pending_default=False):
+def build_steps(source_template=image, pending_default=False, memory=False):
     cpu = int(os.environ["BUILDER_CPU"])
-    target = {"kind": "sandbox", "memory": False}
+    if source_template == image:
+        seed = create(image, declared(1, {"disk": {}}), "build-inherited-seed", 1)
+        guest(seed, "echo inherited > /data/original; sync")
+        pause(seed, False)
+        source_template = template_of(seed)
+        delete(seed)
+    target = {"kind": "sandbox", "memory": memory}
     headers = {
-        "X-Kuasar-Sandbox-Workspace": json.dumps(
-            [{"name": "project", "disk": {}}] if pending_default else declared(1, {"disk": {}})),
         "X-Kuasar-Sandbox-Resource": '{"capacity":{"cpu":1,"memory":"512MiB"}}',
         "X-Kuasar-Sandbox-Builder": json.dumps({
             "target": target, "resources": {"cpu": cpu, "memory": "6GiB", "storage": "4GiB"}}),
     }
-    build = request("POST", "/v3/templates", {"name": "workspace-steps-fixed-slot" if pending_default else "workspace-steps", "profile": "bare",
-                    "cpuCount": cpu, "memoryMB": 6144}, headers=headers, status=202)
+    # New media is rejected at registration, before a worker can take ownership.
+    request("POST", "/v3/templates", {"name": "workspace-new-media-rejected", "profile": "bare",
+            "cpuCount": cpu, "memoryMB": 6144},
+            headers={**headers, "X-Kuasar-Sandbox-Workspace": json.dumps(declared(1, {"disk": {}}))},
+            status=400)
+    if memory:
+        # /c-once is in the rootfs. A later cold launch must NOT recreate a
+        # missing Workspace marker, so E independently proves C disk capture.
+        headers["X-Kuasar-Sandbox-Launch"] = json.dumps({
+            "exec": "/bin/sh", "args": ["-ec",
+                "if test ! -e /c-once; then echo phase-c > /data/c-only; touch /c-once; sync; fi; exec sleep 3600"]})
+    build = request("POST", "/v3/templates", {"name": "workspace-steps-memory" if memory else "workspace-steps",
+                    "profile": "bare", "cpuCount": cpu, "memoryMB": 6144}, headers=headers, status=202)
     tid, bid = build["templateID"], build["buildID"]
-    steps = [{"type": "RUN", "args": ["echo first > /data/build-only; echo root > /workspace-step"]},
-             {"type": "RUN", "args": ['test "$(cat /data/build-only)" = first; echo second >> /workspace-step']}]
+    if pending_default:
+        steps = [{"type": "RUN", "args": ["echo root > /workspace-step"]}]
+    else:
+        steps = [{"type": "RUN", "args": ["test $(cat /data/original) = inherited; echo first > /data/build-only; echo root > /workspace-step"]},
+                 {"type": "RUN", "args": ['test "$(cat /data/build-only)" = first; echo second >> /workspace-step']}]
     request("POST", f"/v2/templates/{tid}/builds/{bid}", {"fromTemplate": source_template, "steps": steps}, status=202)
     deadline = time.monotonic() + 480
     while time.monotonic() < deadline:
@@ -170,11 +188,26 @@ def build_steps(source_template=image, pending_default=False):
         time.sleep(1)
     else:
         raise TimeoutError(f"workspace build {bid} did not complete")
-    assert result["kind"] == "sbx"
-    child = create(result["templateID"], None, "workspace-build", 1)
-    guest(child, 'test "$(head -1 /workspace-step)" = root; test "$(tail -1 /workspace-step)" = second; '
-                 'test ! -e /data/build-only; echo final > /data/final')
-    delete(child)
+    assert result["kind"] == ("snp" if memory else "sbx"), result
+    templates = [result["templateID"]]
+    if memory:
+        encoded = templates[0].split("-", 2)[2]
+        ref = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)).decode()
+        info = json.loads(subprocess.check_output([bin_dir / "sandbox-ctl", "info", "--json",
+                          "--manifest-config", os.environ["WORKSPACE_MANIFEST_CONFIG"], ref]))
+        runtime = info.get("SandboxRef") or info.get("sandbox_ref")
+        assert runtime, info
+        templates.append("bare-sbx-" + base64.urlsafe_b64encode(runtime.encode()).decode().rstrip("="))
+    for template in templates:
+        child = create(template, None, "workspace-build-" + ("S" if "-snp-" in template else "E"), 1)
+        guest(child, 'test "$(head -1 /workspace-step)" = root; test ! -e /data/build-only')
+        if pending_default:
+            assert states(child)["project"]["state"] == "unattached"
+        else:
+            guest(child, 'test "$(cat /data/original)" = inherited; test "$(tail -1 /workspace-step)" = second')
+            if memory:
+                guest(child, 'test -e /c-once; test "$(cat /data/c-only)" = phase-c')
+        delete(child)
 
 
 def explicit_size_precedence():
@@ -272,6 +305,14 @@ def handoff(named_parent=None):
     delete(source)
     imported = create(image, declared(1, {"disk": {"migrationToken": token}}), "img-import", 1)
     guest(imported, "test \"$(cat /data/value)\" = source; test \"$(cat /output/value)\" = result; echo private-b > /data/value; sync")
+    for cycle, memory in enumerate((False, True, False, True), 1):
+        guest(imported, f"echo cycle-{cycle} >> /data/cycles; sync")
+        pause(imported, memory)
+        request("POST", f"/sandboxes/{imported}/connect", {})
+        guest(imported, f'test "$(wc -l < /data/cycles)" = {cycle}; '
+                        'test "$(cat /data/value)" = private-b; test "$(cat /output/value)" = result')
+    record("handoff_repeated_resume", time.monotonic(), cycles=4, source_deleted=True,
+           shared_filesystem=("nfs" if os.environ.get("WORKSPACE_SHARED_PARENT") else "local") if named_parent else "store")
     for n in ([1] if named_parent else [0, 1, 8]):
         seed = create(image, declared(n) if n else None, "img", n)
         if n:
@@ -320,6 +361,7 @@ try:
         handoff()
         sbx_append()
         build_steps()
+        build_steps(memory=True)
         explicit_size_precedence()
 finally:
     for remaining in list(live):

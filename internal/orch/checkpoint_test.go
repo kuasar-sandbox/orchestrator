@@ -117,8 +117,7 @@ func TestPauseCheckpointModeAndPolicyArgv(t *testing.T) {
 			if _, err := o.Pause(context.Background(), sb.ID, apiKey, orchSnapshotCapture(tc.action)); err != nil {
 				t.Fatal(err)
 			}
-			checkpointDir := filepath.Join(sb.BaseDir, "checkpoint")
-			want := []string{"snapshot", "--json", "--path-id", sb.ID, "--output", checkpointDir, "--mode", tc.mode, "--run-root", nodepath.SandboxRunRoot(cfg.Paths.RunRoot)}
+			want := []string{"checkpoint", "create", "--json", "--path-id", sb.ID, "--mode", tc.mode, "--run-root", nodepath.SandboxRunRoot(cfg.Paths.RunRoot), "--snapshot=true"}
 			want = append(want, tc.wantTail...)
 			if got, _ := splitNamedCheckpointArgs(t, readCheckpointArgs(t, argsPath)); !reflect.DeepEqual(got, want) {
 				t.Fatalf("snapshot argv = %#v, want %#v", got, want)
@@ -148,8 +147,7 @@ func TestPauseSandboxCaptureAndTTLAutoPauseSelection(t *testing.T) {
 			if _, err := o.Pause(context.Background(), sb.ID, apiKey, sandboxcfg.CaptureRequest{Kind: types.CaptureSandbox}); err != nil {
 				t.Fatal(err)
 			}
-			checkpointDir := filepath.Join(sb.BaseDir, "checkpoint")
-			want := []string{"export", "--json", "--path-id", sb.ID, "--output", checkpointDir, "--mode", mode, "--run-root", nodepath.SandboxRunRoot(cfg.Paths.RunRoot)}
+			want := []string{"checkpoint", "create", "--json", "--path-id", sb.ID, "--mode", mode, "--run-root", nodepath.SandboxRunRoot(cfg.Paths.RunRoot), "--snapshot=false"}
 			if got, _ := splitNamedCheckpointArgs(t, readCheckpointArgs(t, argsPath)); !reflect.DeepEqual(got, want) {
 				t.Fatalf("export argv = %#v, want %#v", got, want)
 			}
@@ -179,7 +177,7 @@ func TestPauseSandboxCaptureAndTTLAutoPauseSelection(t *testing.T) {
 				t.Fatal(err)
 			}
 			args := readCheckpointArgs(t, argsPath)
-			if len(args) == 0 || args[0] != "export" || containsString(args, "--merge-ref=true") || containsString(args, "--drop-caches=true") {
+			if len(args) == 0 || args[0] != "checkpoint" || !containsString(args, "--snapshot=false") || containsString(args, "--merge-ref=true") || containsString(args, "--drop-caches=true") {
 				t.Fatalf("TTL Sandbox E argv = %#v", args)
 			}
 			stored, err := o.st.Get(context.Background(), sb.ID)
@@ -204,7 +202,7 @@ func TestExplicitPauseDefaultsToSnapshotIndependentlyOfAutoPauseMemory(t *testin
 	if _, err := o.Pause(context.Background(), sb.ID, apiKey, orchSnapshotCapture(sandboxcfg.SnapshotPolicy{})); err != nil {
 		t.Fatal(err)
 	}
-	if args := readCheckpointArgs(t, argsPath); len(args) == 0 || args[0] != "snapshot" {
+	if args := readCheckpointArgs(t, argsPath); len(args) == 0 || args[0] != "checkpoint" || !containsString(args, "--snapshot=true") {
 		t.Fatalf("explicit default Pause argv = %#v, want Snapshot S", args)
 	}
 	stored, err := o.st.Get(context.Background(), sb.ID)
@@ -601,7 +599,7 @@ if [ -n "${CHECKPOINT_STARTED_FILE:-}" ]; then
 fi
 if [ -n "${CHECKPOINT_STDOUT:-}" ]; then
   printf '%s\n' "$CHECKPOINT_STDOUT"
-elif [ "$1" = "snapshot" ]; then
+elif printf '%s\n' "$@" | grep -qx -- "--snapshot=true"; then
   printf '%s\n' '{"snapshotRef":"file://produced.snapshot@digest:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","sandboxRef":"file://associated.sandbox@digest:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","removedRefs":[]}'
 else
   printf '%s\n' '{"sandboxRef":"file://associated.sandbox@digest:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","removedRefs":[]}'

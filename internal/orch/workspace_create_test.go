@@ -117,12 +117,12 @@ func TestImageCreateValidatesWorkspaceTopologyAtAdmission(t *testing.T) {
 	}
 }
 
-func TestWorkspaceTemplateRegistrationRequiresTargetAndRetainsDefault(t *testing.T) {
+func TestWorkspaceTemplateRegistrationAllowsEmptySlotsAndRejectsMedia(t *testing.T) {
 	o := testOrch(t)
 	o.cfg.Sandbox.Boot.WorkspaceDiffTemplate = "/seeds/first.ext4"
 	ctx := context.Background()
 	apiKey, _, _ := allowlistedBuildIdentity(t, o)
-	meta, entries, err := workspace.Extract(map[string]string{workspace.Namespace: `[{"name":"project","mounts":[{"path":"/data"}],"disk":{}}]`})
+	meta, entries, err := workspace.Extract(map[string]string{workspace.Namespace: `[{"name":"project","slot":{"size":"16MiB"}}]`})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,9 +146,16 @@ func TestWorkspaceTemplateRegistrationRequiresTargetAndRetainsDefault(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(stored.WorkspacePlan) != 1 || stored.WorkspacePlan[0].Disk.DiffTemplate != "file:///seeds/first.ext4" || strings.Contains(stored.Metadata[workspace.Namespace], "disk") {
-		t.Fatalf("registration lost its fixed source: %+v", stored.WorkspacePlan)
+	if len(stored.WorkspacePlan) != 1 || stored.WorkspacePlan[0].Disk != nil || stored.WorkspacePlan[0].Slot == nil || stored.WorkspacePlan[0].DefaultFromSlot {
+		t.Fatalf("registration did not preserve an empty slot: %+v", stored.WorkspacePlan)
 	}
+	forbidden := spec
+	forbidden.Workspaces = []workspace.Entry{{Name: "project", Disk: json.RawMessage(`{}`)}}
+	forbidden.Metadata = map[string]string{workspace.Namespace: workspace.TopologyJSON(forbidden.Workspaces)}
+	if _, err := o.RegisterBuild(ctx, apiKey, forbidden); !errors.Is(err, api.ErrBadRequest) {
+		t.Fatalf("registered new Build media: %v", err)
+	}
+
 	stored.FromImage = "example.org/base:1"
 	if err := validateKnownBuildTargetConfig(stored); err != nil {
 		t.Fatal(err)

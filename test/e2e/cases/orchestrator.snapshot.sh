@@ -52,7 +52,7 @@ code=$(req POST "/sandboxes/$SID/pause" "$AK" \
     '{"memory":true,"checkpoint_merge_ref":false,"checkpoint_drop_caches":false}')
 [ "$code" = "204" ] || { cat "$WORK/resp.body"; fail "portable W pause=$code (want 204)"; }
 assert_snapshot_argv "$PORTABLE_W_CALL" \
-    snapshot --json --path-id "$SID" --output "$CHECKPOINT_ROOT/$SID/checkpoint" --mode local --run-root "$EXECUTE_RUN_ROOT/sandboxes" \
+    checkpoint create --json --path-id "$SID" --mode local --run-root "$EXECUTE_RUN_ROOT/sandboxes" --snapshot=true \
     --merge-ref=false --drop-caches=false \
     || fail "portable W Pause policy did not reach sandbox-ctl exactly"
 W_PORTABLE_LOCAL="$CHECKPOINT_ROOT/$SID/checkpoint/$SID.snapshot"
@@ -302,7 +302,7 @@ BUNDLE_CALL=$(snapshot_argv_count)
 code=$(req POST "/sandboxes/$SID/pause" "$AK" '{}')
 [ "$code" = "204" ] || { cat "$WORK/resp.body"; fail "bundle pause=$code"; }
 assert_snapshot_argv "$BUNDLE_CALL" \
-    snapshot --json --path-id "$SID" --output "$CHECKPOINT_ROOT/$SID/checkpoint" --mode bundle --run-root "$EXECUTE_RUN_ROOT/sandboxes" \
+    checkpoint create --json --path-id "$SID" --mode bundle --run-root "$EXECUTE_RUN_ROOT/sandboxes" --snapshot=true \
     --merge-ref=false \
     || fail "bundle Pause did not pass --mode bundle exactly"
 BUNDLE_LOCAL="$CHECKPOINT_ROOT/$SID/checkpoint/$SID.snapshot"
@@ -326,7 +326,7 @@ BUNDLE_B_CALL=$(snapshot_argv_count)
 code=$(req POST "/sandboxes/$SID/pause" "$AK" '{}')
 [ "$code" = "204" ] || { cat "$WORK/resp.body"; fail "bundle B pause=$code"; }
 assert_snapshot_argv "$BUNDLE_B_CALL" \
-    snapshot --json --path-id "$SID" --output "$CHECKPOINT_ROOT/$SID/checkpoint" --mode bundle --run-root "$EXECUTE_RUN_ROOT/sandboxes" \
+    checkpoint create --json --path-id "$SID" --mode bundle --run-root "$EXECUTE_RUN_ROOT/sandboxes" --snapshot=true \
     --merge-ref=false \
     || fail "bundle B Pause did not pass --mode bundle exactly"
 BUNDLE_B_TARGET=$(readlink -f "$BUNDLE_LOCAL")
@@ -416,7 +416,7 @@ BUNDLE_PROMOTE_CALL=$(snapshot_argv_count)
 code=$(req POST "/sandboxes/$SID/pause" "$AK" '{}')
 [ "$code" = "204" ] || { cat "$WORK/resp.body"; fail "bundle C promote pause=$code"; }
 assert_snapshot_argv "$BUNDLE_PROMOTE_CALL" \
-    snapshot --json --path-id "$SID" --output "$CHECKPOINT_ROOT/$SID/checkpoint" --mode bundle --run-root "$EXECUTE_RUN_ROOT/sandboxes" \
+    checkpoint create --json --path-id "$SID" --mode bundle --run-root "$EXECUTE_RUN_ROOT/sandboxes" --snapshot=true \
     --merge-ref=false \
     || fail "bundle C Pause did not pass --mode bundle exactly"
 BUNDLE_PROMOTE_TARGET=$(readlink -f "$BUNDLE_LOCAL")
@@ -507,7 +507,7 @@ E_BUNDLE_EXPORT_CALL=$(export_argv_count)
 code=$(req POST "/sandboxes/$SID/pause" "$AK" '{"memory":false}')
 [ "$code" = "204" ] || { cat "$WORK/resp.body"; fail "Bundle Sandbox E pause=$code"; }
 assert_export_argv "$E_BUNDLE_EXPORT_CALL" \
-    export --json --path-id "$SID" --output "$CHECKPOINT_ROOT/$SID/checkpoint" --mode bundle --run-root "$EXECUTE_RUN_ROOT/sandboxes" \
+    checkpoint create --json --path-id "$SID" --mode bundle --run-root "$EXECUTE_RUN_ROOT/sandboxes" --snapshot=false \
     || fail "Pause(memory=false) did not execute Bundle export"
 E_BUNDLE_LOCAL="$CHECKPOINT_ROOT/$SID/checkpoint/$SID.sandbox"
 [ -L "$E_BUNDLE_LOCAL" ] || fail "Bundle Sandbox E did not retain $E_BUNDLE_LOCAL symlink"

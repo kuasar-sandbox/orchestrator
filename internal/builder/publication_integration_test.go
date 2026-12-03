@@ -12,7 +12,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -21,6 +20,7 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/chunker"
 	manifestcrypto "github.com/kuasar-sandbox/accelerator/pkg/manifest/crypto"
+	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 	acceleratorstore "github.com/kuasar-sandbox/accelerator/pkg/store"
 	storefs "github.com/kuasar-sandbox/accelerator/pkg/store/fs"
@@ -38,6 +38,7 @@ import (
 	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
 	rtsandbox "github.com/kuasar-sandbox/sandboxer/pkg/sandbox"
 	"github.com/kuasar-sandbox/sandboxer/pkg/sandboxfile"
+	"github.com/kuasar-sandbox/sandboxer/pkg/snapshot"
 	"google.golang.org/grpc"
 	"gopkg.in/yaml.v3"
 )
@@ -778,30 +779,21 @@ func anyStrings(value any) []string {
 	return out
 }
 
-func TestWorkspaceTemplateRetainsSeedAndDerivedSlot(t *testing.T) {
+func TestWorkspaceTemplateRetainsInheritedDiskAndEmptySlot(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		bundle bool
 	}{{"store", false}, {"bundle", true}} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newPublicationFixture(t)
-			seed := filepath.Join(t.TempDir(), "workspace.ext4")
 			content := bytes.Repeat([]byte{'W'}, 8192)
-			if err := os.WriteFile(seed, content, 0600); err != nil {
-				t.Fatal(err)
-			}
 			p := f.pipeline(t, "workspace-parent", f.localImageRef, nil, tc.bundle)
 			p.target = types.BuildTarget{Kind: types.BuildTargetSandbox}
-			p.spec.SandboxSpec.WorkspacePlan = []workspace.Prepared{
-				{Name: "reserved", Slot: &rtconfig.DiskSlotConfig{}, Mounts: []workspace.Mount{{Path: "/project", Subpath: "project"}}},
-				{Name: "data", Mounts: []workspace.Mount{{Path: "/data"}}, Disk: &rtconfig.DiskV1{Kind: "disk", Version: 1, DiffTemplate: "file://" + seed}},
-			}
+			installInheritedWorkspaceFixture(t, p, content)
 			if err := p.prepareWorkspaces(); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.Remove(seed); err != nil {
-				t.Fatal(err)
-			}
+
 			parent, err := p.publishSandboxTarget()
 			if err != nil {
 				t.Fatal(err)
@@ -824,23 +816,12 @@ func TestWorkspaceTemplateRetainsSeedAndDerivedSlot(t *testing.T) {
 				t.Fatal(err)
 			}
 			child.spec.SourceSandboxRef = parent
-			child.spec.SandboxSpec.WorkspacePlan = []workspace.Prepared{{Name: "reserved", Disk: p.spec.SandboxSpec.WorkspacePlan[1].Disk}}
+			child.spec.SandboxSpec.WorkspacePlan = []workspace.Prepared{{Name: "reserved", Disk: &rtconfig.DiskV1{Kind: "disk", Version: 1, Size: new(int64(8192))}}}
+			if err := child.prepareWorkspaces(); err == nil {
+				t.Fatal("build accepted new Workspace media")
+			}
+			child.spec.SandboxSpec.WorkspacePlan = nil
 			if err := child.prepareWorkspaces(); err != nil {
-				t.Fatal(err)
-			}
-			if len(child.workspaceBindings) != 1 || child.workspaceBindings[0].SlotName != "reserved" {
-				t.Fatal("selected slot missing from native bind plan")
-			}
-			// The real steps sandbox returns this bound disk in its whole-E capture.
-			// Substitute that capture boundary while exercising both public storage targets.
-			captured, err := child.spec.SourceSandboxConfig.Clone()
-			if err != nil {
-				t.Fatal(err)
-			}
-			captured.Boot.Disks[0].PortableRootConfig = captured.Boot.Disks[1].PortableRootConfig
-			captured.Boot.Disks[0].PureBlock = true
-			captured.Boot.Disks[0].Binding = &rtconfig.SlotBinding{ID: "capture-binding", SourceID: "native-source", SizeBytes: int64(len(content))}
-			if err := child.acceptSelectedSlots(captured); err != nil {
 				t.Fatal(err)
 			}
 			ref, err := child.publishSandboxTarget()
@@ -864,7 +845,7 @@ func TestWorkspaceTemplateRetainsSeedAndDerivedSlot(t *testing.T) {
 			if len(declarations) != 2 {
 				t.Fatalf("declarations = %+v", declarations)
 			}
-			if len(cfg.Boot.Disks) != 2 || cfg.Boot.Disks[0].Name != "reserved" || cfg.Boot.Disks[0].Binding == nil || cfg.Boot.Disks[1].Name != "data" || cfg.Boot.Disks[1].Slot != nil {
+			if len(cfg.Boot.Disks) != 2 || cfg.Boot.Disks[0].Name != "reserved" || !cfg.Boot.Disks[0].Unbound() || cfg.Boot.Disks[1].Name != "data" || cfg.Boot.Disks[1].Binding == nil || cfg.Boot.Disks[1].Binding.ID != "original-binding" {
 				t.Fatalf("derived disk table: %+v", cfg.Boot.Disks)
 			}
 			// A Bundle may be the only carrier for its member manifests.
@@ -874,6 +855,9 @@ func TestWorkspaceTemplateRetainsSeedAndDerivedSlot(t *testing.T) {
 				t.Fatal(err)
 			}
 			for _, disk := range standalone.Boot.Disks {
+				if disk.Unbound() {
+					continue
+				}
 				layer, err := manifest.ParseRef(disk.Base)
 				if err != nil {
 					t.Fatal(err)
@@ -893,30 +877,69 @@ func TestWorkspaceTemplateRetainsSeedAndDerivedSlot(t *testing.T) {
 	}
 }
 
-func TestImageStepsProvisionPrivateWorkspaceDisk(t *testing.T) {
-	seedDir := t.TempDir()
-	seed := filepath.Join(seedDir, "data.ext4")
-	initial := bytes.Repeat([]byte{'A'}, 8192)
-	if err := os.WriteFile(seed, initial, 0600); err != nil {
+func installInheritedWorkspaceFixture(t *testing.T, p *buildPipeline, content []byte) {
+	t.Helper()
+	cfg, err := p.buildColdConfig()
+	if err != nil {
 		t.Fatal(err)
 	}
-	plan := []workspace.Prepared{
-		{Name: "data", Disk: &rtconfig.DiskV1{Kind: "disk", Version: 1, DiffTemplate: "file://data.ext4@location:seeds"}, RefLocations: rtconfig.RefLocations{"seeds": seedDir}, Mounts: []workspace.Mount{{Path: "/project", Subpath: "project"}, {Path: "/output", Subpath: "out"}}},
-		{Name: "reserved", Slot: &rtconfig.DiskSlotConfig{}, Mounts: []workspace.Mount{{Path: "/reserved"}}},
-	}
-	locations := map[string]string{}
-	if err := workspace.MergeLocations(locations, plan); err != nil {
+	ids, err := rtsandbox.ResolvePortableProjection(cfg)
+	if err != nil {
 		t.Fatal(err)
 	}
+	parent, err := rtconfig.NewPortableEROFS(cfg, ids)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	sink := snapshot.NewFileSink(dir, "inherited", nil, false, nil)
+	defer sink.Close()
+	disk, _, err := sink.AbsorbOverlay(p.ctx, bytes.NewReader(content), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent.Version = 2
+	parent.Boot.Disks = []rtconfig.PortableDiskConfig{
+		{Name: "reserved", Slot: &rtconfig.DiskSlotConfig{}},
+		{Name: "data", Slot: &rtconfig.DiskSlotConfig{}, PureBlock: true, Binding: &rtconfig.SlotBinding{ID: "original-binding", SourceID: "original-source", SizeBytes: int64(len(content))}, PortableRootConfig: rtconfig.PortableRootConfig{Base: disk}},
+	}
+	plan := []workspace.Prepared{{Name: "reserved", Slot: &rtconfig.DiskSlotConfig{}, Mounts: []workspace.Mount{{Path: "/project"}}}, {Name: "data", Slot: &rtconfig.DiskSlotConfig{}, Mounts: []workspace.Mount{{Path: "/data"}}}}
+	parent.Mounts = []rtconfig.MountConfig{{Type: "disk", Source: "reserved", Target: "/project"}, {Type: "disk", Source: "data", Target: "/data"}}
+	parent.Metadata = map[string]string{workspace.Namespace: workspace.Topology(plan)}
+	raw, err := rtconfig.MarshalPortableSandboxConfig(parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	image, err := p.openCurrentImage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer image.Close()
+	source, err := sandboxfile.BuildSourceContext(p.ctx, image.Payload, image.ImageConfig, raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref, path, err := sink.AbsorbSandbox(p.ctx, source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sink.CommitSandbox(p.ctx, ref, path); err != nil {
+		t.Fatal(err)
+	}
+	p.spec.SourceSandboxRef = path
+	p.spec.SourceSandboxConfig = parent
+}
+
+func TestBuildStagesDiscardWritesToInheritedWorkspace(t *testing.T) {
 	f := newPublicationFixture(t)
-	p := f.pipeline(t, "workspace-image-steps", f.localImageRef, locations, false)
+	p := f.pipeline(t, "workspace-b", f.localImageRef, nil, false)
 	p.target = types.BuildTarget{Kind: types.BuildTargetSandbox}
-	p.spec.SandboxSpec.WorkspacePlan = plan
+	initial := bytes.Repeat([]byte{'A'}, 8192)
+	installInheritedWorkspaceFixture(t, p, initial)
 	if err := p.prepareWorkspaces(); err != nil {
 		t.Fatal(err)
 	}
-	stepDoc := mustStepsYAML(t, p, plan)
-	raw, err := yaml.Marshal(stepDoc)
+	raw, err := yaml.Marshal(mustStepsYAML(t, p, p.spec.SandboxSpec.WorkspacePlan))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -924,63 +947,54 @@ func TestImageStepsProvisionPrivateWorkspaceDisk(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(cfg.Boot.Disks) != 2 || !cfg.Boot.Disks[1].Unbound() || cfg.Boot.Disks[0].Disk == nil || cfg.Boot.Disks[0].Disk.DiffTemplate != plan[0].Disk.DiffTemplate || cfg.Boot.Disks[0].Diff != "" {
-		t.Fatalf("steps boot.disks = %+v", cfg.Boot.Disks)
+	if len(cfg.Boot.Disks) != 2 || !cfg.Boot.Disks[0].Unbound() {
+		t.Fatalf("steps topology: %+v", cfg.Boot.Disks)
 	}
-	wantMounts := []rtconfig.MountConfig{{Type: "disk", Source: "data", Target: "/project", Subpath: "project"}, {Type: "disk", Source: "data", Target: "/output", Subpath: "out"}, {Type: "disk", Source: "reserved", Target: "/reserved"}}
-	if !slices.Equal(cfg.Mounts, wantMounts) {
-		t.Fatalf("steps mounts = %+v", cfg.Mounts)
-	}
-	args := phaseSandboxRunArgs(p.spec, "b", phaseSandboxID("b", p.spec.BuildID), "sandbox.yaml", nil, "", false)
-	if !argumentPair(args, "--ref-location", "seeds="+locations["seeds"]) {
-		t.Fatalf("steps argv = %q", args)
-	}
-	base, size, template, err := rtsandbox.OpenDiskV1Source(p.ctx, *cfg.Boot.Disks[0].Disk, p.artifacts.storage, p.artifacts.locations)
+	// A temporary B writer observes its own writes. The frozen source used by
+	// final publication remains byte-for-byte unchanged.
+	inherited := p.spec.SourceSandboxConfig.Boot.Disks[1]
+	ref, err := manifest.ParseRef(inherited.Base)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if template != "file://"+seed || size != int64(len(initial)) || base != nil {
-		t.Fatalf("steps source = (%v, %d, %q)", base, size, template)
-	}
-	writerPath := filepath.Join(t.TempDir(), "steps.diff")
-	init, err := rtsandbox.PrepareDiffWithStorage(p.ctx, writerPath, template, base, p.artifacts.storage, p.artifacts.locations)
+	base, err := workspacedisk.OpenLayer(p.ctx, p.artifacts.storage, ref, p.phaseRunDir("workspace"), p.artifacts.locations)
 	if err != nil {
 		t.Fatal(err)
 	}
-	writer, err := diffstore.OpenDisk(writerPath, base, init)
+	defer base.Close()
+	writer, err := diffstore.OpenDisk(filepath.Join(t.TempDir(), "steps.diff"), workspaceTestReader{base}, diffstore.DiffInit{CreateSize: 8192})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		if err := writer.Close(); err != nil {
-			t.Error(err)
+	defer writer.Close()
+	changed := bytes.Repeat([]byte{'B'}, 4096)
+	if _, err := writer.WriteAt(changed, 0); err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, 4096)
+	if _, err := writer.ReadAt(got, 0); err != nil || !bytes.Equal(got, changed) {
+		t.Fatalf("B write: %v", err)
+	}
+	if _, err := base.ReadAt(p.ctx, got, 0); err != nil || !bytes.Equal(got, initial[:4096]) {
+		t.Fatalf("B changed inherited source: %v", err)
+	}
+	for _, choice := range []workspace.Prepared{{Name: "new", Disk: &rtconfig.DiskV1{Kind: "disk", Version: 1, Size: new(int64(8192))}}, {Name: "data", DefaultFromSlot: true}} {
+		p.spec.SandboxSpec.WorkspacePlan = []workspace.Prepared{choice}
+		if err := p.prepareWorkspaces(); err == nil {
+			t.Fatal("new build media accepted")
 		}
-	})
-	written := bytes.Repeat([]byte{'B'}, 4096)
-	if _, err := writer.WriteAt(written, 0); err != nil {
-		t.Fatal(err)
 	}
-	got := make([]byte, len(written))
-	if _, err := writer.ReadAt(got, 0); err != nil || !bytes.Equal(got, written) {
-		t.Fatalf("steps writer lost earlier write: %v", err)
-	}
-	if got, err := os.ReadFile(seed); err != nil || !bytes.Equal(got, initial) {
-		t.Fatalf("steps writer changed seed: %v", err)
-	}
-	target, _, _, err := rtsandbox.OpenDiskV1Source(p.ctx, *p.spec.SandboxSpec.WorkspacePlan[0].Disk, p.artifacts.storage, p.artifacts.locations)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := target.Close(); err != nil {
-			t.Error(err)
-		}
-	})
-	if _, err := target.ReadAt(got, 0); err != nil || !bytes.Equal(got, initial[:len(got)]) {
-		t.Fatalf("target contains steps writes: %v", err)
-	}
-	plain := mustStepsYAML(t, p, nil)
-	if _, ok := plain["mounts"]; ok || plain["boot"].(map[string]any)["disks"] != nil {
-		t.Fatalf("workspace-free steps introduced disks: %v", plain)
+	p.spec.SandboxSpec.WorkspacePlan = []workspace.Prepared{{Name: "new-empty", Slot: &rtconfig.DiskSlotConfig{}, Mounts: []workspace.Mount{{Path: "/empty"}}}}
+	if err := p.prepareWorkspaces(); err != nil {
+		t.Fatalf("empty slot rejected: %v", err)
 	}
 }
+
+// workspaceTestReader adapts the immutable streaming view to the block backend.
+type workspaceTestReader struct{ fetch.Stream }
+
+func (r workspaceTestReader) ReadAt(b []byte, off int64) (int, error) {
+	return r.Stream.ReadAt(context.Background(), b, uint64(off))
+}
+
+func (r workspaceTestReader) Size() int64 { return int64(r.Stream.Size()) }

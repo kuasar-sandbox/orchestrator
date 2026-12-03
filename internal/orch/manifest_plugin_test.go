@@ -226,7 +226,7 @@ func TestManifestPluginOrchestratorBoundaries(t *testing.T) {
 		}
 		size := int64(8192)
 		disk := rtconfig.DiskV1{Kind: "disk", Version: 1, Size: &size, Base: "manifest://" + strings.Repeat("a", 64), BaseFromRefs: []string{"manifest://" + strings.Repeat("b", 64)}}
-		report := artifact.DiskReport{Refs: true, DiskRefs: []string{disk.Base, disk.BaseFromRefs[0]}, RemovedRefs: []string{"file://old.overlay"}}
+		report := artifact.DiskReport{Refs: true, DiskRefs: []string{disk.Base, disk.BaseFromRefs[0]}, RemovedRefs: []string{"file://old.overlay@digest:" + strings.Repeat("c", 64) + "@location:archive"}}
 		result := workspacedisk.Result{Disk: &disk, Report: &report}
 		file := installWorkspaceResult(t, o, result)
 		before := broker.Count("Tenant/Manifest_v1")

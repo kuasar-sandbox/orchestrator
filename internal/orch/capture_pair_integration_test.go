@@ -15,11 +15,9 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/chunker"
 	manifestcrypto "github.com/kuasar-sandbox/accelerator/pkg/manifest/crypto"
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
-	uploadstore "github.com/kuasar-sandbox/accelerator/pkg/store"
 	"github.com/kuasar-sandbox/orchestrator/internal/configresolve"
 	"github.com/kuasar-sandbox/orchestrator/internal/sandboxcfg"
 	"github.com/kuasar-sandbox/orchestrator/internal/types"
-	"github.com/kuasar-sandbox/sandboxer/pkg/artifact"
 	rtconfig "github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/ctl"
 	"github.com/kuasar-sandbox/sandboxer/pkg/sandboxfile"
@@ -73,10 +71,11 @@ func TestCapturePairCLIToPausedDatabase(t *testing.T) {
 							done <- err
 							return
 						}
-						if req.Mode != mode || req.Upload || req.ResumeAfter {
+						if req.Mode != mode || req.OutDir != "" || req.CheckpointID == "" || req.ResumeAfter {
 							done <- fmt.Errorf("capture request=%+v", req)
 							return
 						}
+						req.OutDir = filepath.Join(sb.BaseDir, "checkpoint")
 						response, err := capturePairResponse(context.Background(), req, kind)
 						if err != nil {
 							done <- err
@@ -123,17 +122,11 @@ func capturePairResponse(ctx context.Context, req ctl.Request, kind types.Captur
 }
 
 func capturePairResponseForOwner(ctx context.Context, req ctl.Request, kind types.CaptureKind, sid string, key [32]byte, value byte) (ctl.Response, error) {
+	if err := os.MkdirAll(req.OutDir, 0700); err != nil {
+		return ctl.Response{}, err
+	}
 	var sink snapshot.ArtifactSink
-	var upload *snapshot.IngestSink
-	if req.Upload {
-		cfg := &manifest.Config{Chunker: chunker.Config{Mode: "fixed", Fixed: chunker.FixedConfig{Size: "4KiB"}}, Crypto: manifestcrypto.Config{Chunk: "aes", Manifest: "aes"}}
-		writer, err := cfg.NewIngesterWithWriter(func() ([32]byte, error) { return key, nil }, nil, captureUploadWriter{})
-		if err != nil {
-			return ctl.Response{}, err
-		}
-		upload = snapshot.NewIngestSink(writer, nil)
-		sink = upload
-	} else if req.Mode == "bundle" {
+	if req.Mode == "bundle" {
 		cfg := &manifest.Config{Chunker: chunker.Config{Mode: "fixed", Fixed: chunker.FixedConfig{Size: "4KiB"}}, Crypto: manifestcrypto.Config{Chunk: "aes", Manifest: "aes"}}
 		var err error
 		sink, err = snapshot.NewBundleSink(ctx, req.OutDir, sid, cfg, func() ([32]byte, error) { return key, nil }, nil)
@@ -189,142 +182,21 @@ func capturePairResponseForOwner(ctx context.Context, req ctl.Request, kind type
 	if err := sink.Close(); err != nil {
 		return ctl.Response{}, err
 	}
-	if upload != nil {
-		result.SandboxManifestKey = snapshot.HexKey(upload.SandboxResult().ManifestKey)
-		if kind == types.CaptureSnapshot {
-			_, uploaded := upload.Results()
-			result.SnapshotManifestKey = snapshot.HexKey(uploaded.ManifestKey)
-		}
-	}
+
 	return result, nil
 }
 
-// An upload producer only needs StoreWriter. There is deliberately no readable
-// artifact store behind these successful writes.
-type captureUploadWriter struct{}
-
-func (captureUploadWriter) AdmitWrite(context.Context) (uploadstore.WriteAdmission, error) {
-	salt, err := uploadstore.SaltForGeneration("NONE")
-	return uploadstore.WriteAdmission{Generation: "NONE", Salt: salt}, err
-}
-func (captureUploadWriter) Put(context.Context, uploadstore.WriteAdmission, uploadstore.Partition, uploadstore.ContentKey, []byte) (bool, error) {
-	return true, nil
-}
-
-func TestUploadCaptureCLIToPausedDatabase(t *testing.T) {
+// Paired binaries reject the removed live-upload entry before any runtime I/O.
+func TestCompanionCLIRejectsLiveUpload(t *testing.T) {
 	binary := os.Getenv("KUASAR_TEST_SANDBOX_CTL")
 	if binary == "" {
 		t.Skip("KUASAR_TEST_SANDBOX_CTL is required for companion CLI integration")
 	}
-	for _, kind := range []types.CaptureKind{types.CaptureSnapshot, types.CaptureSandbox} {
-		for _, resume := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/resume=%t", kind, resume), func(t *testing.T) {
-				ctx := context.Background()
-				cfg := checkpointOrchestratorConfig(t, "local")
-				short := shortOrchestratorTestDir(t)
-				cfg.Paths.RunRoot, cfg.Paths.BaseRoot = filepath.Join(short, "run"), filepath.Join(short, "base")
-				o, sb, _, _, _, _ := newCheckpointPauseFixture(t, cfg, "")
-				if err := os.MkdirAll(sb.RunDir, 0700); err != nil {
-					t.Fatal(err)
-				}
-				listener, err := net.Listen("unix", filepath.Join(sb.RunDir, "ctl.sock"))
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer listener.Close()
-				done := make(chan error, 1)
-				produced := make(chan ctl.Response, 1)
-				requestType := ctl.TypeSnapshotRequest
-				if kind == types.CaptureSandbox {
-					requestType = ctl.TypeExportReportRequest
-				}
-				go func() {
-					conn, err := listener.Accept()
-					if err != nil {
-						done <- err
-						return
-					}
-					defer conn.Close()
-					var req ctl.Request
-					if err = ctl.ReadMessage(conn, &req); err != nil {
-						done <- err
-						return
-					}
-					if req.Type != requestType || !req.Upload || req.ResumeAfter != resume {
-						done <- fmt.Errorf("request=%+v", req)
-						return
-					}
-					response, err := capturePairResponse(ctx, req, kind)
-					if err != nil {
-						done <- err
-						return
-					}
-					if kind == types.CaptureSandbox {
-						// This fixture has one self-contained E and no old graph.
-						response.ExportReferences = &ctl.ExportReferences{
-							SandboxRefs: []string{response.SandboxRef}, RemovedRefs: []string{},
-						}
-					}
-					produced <- response
-					if kind == types.CaptureSandbox {
-						done <- ctl.WriteExportReportResponse(conn, response)
-					} else {
-						done <- ctl.WriteMessage(conn, &response)
-					}
-				}()
-				command, sourceKind := "snapshot", types.ResumeSourceSnapshot
-				if kind == types.CaptureSandbox {
-					command, sourceKind = "export", types.ResumeSourceSandbox
-				}
-				cmd := exec.CommandContext(ctx, binary, command, "--json", "--upload", "--path-id", sb.ID, "--run-root", filepath.Dir(sb.RunDir), fmt.Sprintf("--resume=%t", resume))
-				var stderr bytes.Buffer
-				cmd.Stderr = &stderr
-				out, err := cmd.Output()
-				if err != nil {
-					t.Fatalf("capture: %v: %s", err, &stderr)
-				}
-				if err := <-done; err != nil {
-					t.Fatal(err)
-				}
-				response := <-produced
-				var source types.ResumeSource
-				if kind == types.CaptureSandbox {
-					report, err := artifact.DecodePublishReport(out, artifact.RoleSandbox)
-					if err != nil {
-						t.Fatal(err)
-					}
-					if !report.Refs || len(report.SandboxRefs) != 1 || report.SandboxRefs[0] != report.SandboxRef || report.RemovedRefs == nil || len(report.RemovedRefs) != 0 {
-						t.Fatalf("incomplete E upload report: %+v", report)
-					}
-					if _, err := decodeCaptureSource(out, sourceKind); err == nil {
-						t.Fatal("E upload publication report was accepted as a capture report")
-					}
-					source = types.ResumeSource{Kind: sourceKind, Ref: report.SandboxRef}
-				} else {
-					source, err = decodeCaptureSource(out, sourceKind)
-					if err != nil {
-						t.Fatal(err)
-					}
-				}
-				want := types.ResumeSource{Kind: sourceKind, Ref: "manifest://" + response.SandboxManifestKey}
-				if kind == types.CaptureSnapshot {
-					want.Ref, want.SandboxRef = "manifest://"+response.SnapshotManifestKey, want.Ref
-				}
-				if source != want {
-					t.Fatalf("source=%+v want=%+v", source, want)
-				}
-				if changed, err := o.st.SetPausing(ctx, sb.ID, sb.RunID, true); err != nil || !changed {
-					t.Fatalf("gate=%t: %v", changed, err)
-				}
-				changed, err := o.st.CommitPaused(ctx, sb.ID, sb.RunID, source, "")
-				if err != nil || !changed {
-					t.Fatalf("pause=%t: %v", changed, err)
-				}
-				got, err := o.st.Get(ctx, sb.ID)
-				if err != nil || got.State != types.StatePaused || got.ResumeSource != want {
-					t.Fatalf("stored=%+v: %v", got, err)
-				}
-			})
+	for _, command := range []string{"snapshot", "export"} {
+		cmd := exec.Command(binary, command, "--path-id", "missing", "--output", t.TempDir(), "--upload=false")
+		out, err := cmd.CombinedOutput()
+		if err == nil || !strings.Contains(string(out), "flag provided but not defined") {
+			t.Fatalf("legacy %s accepted: %s %v", command, out, err)
 		}
 	}
 }

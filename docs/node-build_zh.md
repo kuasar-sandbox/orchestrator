@@ -458,7 +458,7 @@ Register-time `builder.target` 明确三种结果：`{kind:"image"}`、
 来源统一先收敛为 image 或 cold Sandbox E，再由 A/B 得到本次 Build 的顶层 image。
 Build 从不恢复来源 Snapshot S 的 memory/VMM 状态；S 只用于找到它的 E。RUN/COPY 输出扁平化的根镜像。最终 Sandbox 保留目标磁盘的初始内容，包括继承的原生数据盘。步骤对挂载盘的写入只存在于 B 的私有写层。最终 S 与本次构建的 E 配对。
 
-A/B/C 沙箱使用单层可写盘（明文 raw，加密 v1），不传 `--enable-checkpoint`。
+A/B/C 沙箱使用单层 v3 可写盘，不传 `--enable-checkpoint`。
 Build 不使用业务 pause/resume，因此导入、构建步骤及最终模板准备无需承担版本化后端的
 索引和写时复制成本。阶段 PathID 仍为 `a`、`b` 或 `c`，与阶段 SandboxID 分开。
 最终模板 snapshot 仍可捕获内存，在 `<BuildBaseDir>/checkpoint` 输出普通复制产物，
@@ -602,7 +602,7 @@ run-builder 对每阶段调用
 读取 `sandbox_ref` 定位 E，随后与 SBX 完全相同。不会向任何 phase 传 S，不读取/预取
 memory payload，不把 memory from-refs 纳入 closure，也不存在 `run --restore`。E 的完整
 `PortableSandboxConfig` 留在 run-builder，用于 B materialization 和 sandbox target 的
-非启动配置。来源含 Workspace 时，构建读取完整原生盘表，包括普通盘。为来源空位选盘时，B 在第一个构建步骤前调用原生接盘并捕获初始状态。
+非启动配置。来源含 Workspace 时，构建读取完整原生盘表，包括普通盘。Build 仅接受继承的冻结盘和新增空盘位；注册、trigger 和 worker 接纳均拒绝新盘介质、默认选盘和新增绑定。
 
 fromTemplate 与 fromImage 互斥；所有 SBX/SNP source 即使没有 steps 也必须跑 B。因此
 fromTemplate 只有“无 steps 的 IMG”可零 VM 复用原 image。E metadata 中
@@ -876,6 +876,10 @@ registration usage 只统计 status IN (registered, waiting, building) 且两个
 按现有版本协调一起升级 node/router/Registry writer. 回退到不理解意图的旧 writer 前,停止接受新的取消/删除,由当前版本收敛全部待处理操作. 有未完成意图时,加法 schema 本身不能保证安全回退. 不增加长期双 writer、新任务表或兼容服务. 记录删除后已发布 canonical img/sbx/snp 引用、已有 Sandbox、下游 fromTemplate 和共享产物的其他 Build 仍可用;绝不删除远端内容.
 
 托管沙箱的 checkpoint 选择性清理不在 Build 阶段之间执行。后续 phase 可能仍读取前一阶段的 S/E，因此阶段输入与任意 FileSink 输出继续由原 owner 持有。Build 终态收尾先 fence exact runner 并释放阶段资源，再由既有 BuildBaseDir finalizer 删除所属 checkpoint 目录。失败、取消和重启仍保留该 finalizer 的持久责任，不删除共享发布 ref。
+
+B 阶段对 Workspace 的写入在 B 结束后丢弃，根文件系统构建结果保留。memory=false 将最终根和初始冻结盘表直接发布为 E，不启动 C。memory=true 用相同初始盘表及最终根启动 C，普通 snapshot 生成 E+S，两者都保留 C 的磁盘写入。未绑定盘位、设备几何、挂载和既有 binding id/source id 均保留。Builder 不创建 checkpoint，不在 B 前导出整机来源。
+
+恢复旧持久 Build 时，合法的空盘位/继承计划继续运行；仍要求新介质的未完成任务单独失败并停止其 unit，不阻塞其他任务恢复。已接受的执行结果及已完成事实沿用既有幂等处理。
 
 <a id="checkpoint-publication-reports"></a>
 

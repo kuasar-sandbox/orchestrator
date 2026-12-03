@@ -366,7 +366,7 @@ func TestPressurePauseUsesExistingCaptureAndConfirmedRelease(t *testing.T) {
 	if stored.State != types.StatePaused || !stored.ResourceObligation || stored.PauseReason != types.PauseReasonResource || !stored.ResumeSource.Valid() || pausedCleanupPending(stored) {
 		t.Fatal("current Pause did not commit resource source and clean ownership")
 	}
-	if lc.stops.Load() != 1 || vs.detaches.Load() != 1 || readCheckpointArgs(t, args)[0] != "snapshot" {
+	if lc.stops.Load() != 1 || vs.detaches.Load() != 1 || !containsString(readCheckpointArgs(t, args), "--snapshot=true") {
 		t.Fatal("resource pause bypassed full snapshot/stop/detach")
 	}
 	if p := s.PressureSnapshot(); p.Paused != 1 || p.Cleanup != 1 || p.ReservedMemory != 512<<20 {

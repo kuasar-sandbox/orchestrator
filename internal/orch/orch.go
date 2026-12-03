@@ -3287,7 +3287,6 @@ func (o *Orchestrator) snapshotLocalWithCheckpointID(ctx context.Context, sb *ty
 	if err != nil {
 		return types.ResumeSource{}, fmt.Errorf("orch: create disk Checkpoint ID: %w", err)
 	}
-	dir := filepath.Join(sb.BaseDir, "checkpoint")
 	command := "snapshot"
 	kind := types.ResumeSourceSnapshot
 	if request.Kind == types.CaptureSandbox {
@@ -3306,9 +3305,8 @@ func (o *Orchestrator) snapshotLocalWithCheckpointID(ctx context.Context, sb *ty
 		}
 	}
 	run := func(checkpointID string) (types.ResumeSource, error) {
-		// Each attempt owns its argv and buffers. An unsupported old runtime may
-		// have emitted output before returning; it is not part of the copy report.
-		args := []string{command, "--json", "--path-id", sb.ID, "--output", dir, "--mode", o.cfg.Checkpoint.Mode, "--run-root", nodepath.SandboxRunRoot(o.cfg.Paths.RunRoot)}
+		// Managed capture always creates a checkpoint; Checkpoint controls registration.
+		args := []string{"checkpoint", "create", "--json", "--path-id", sb.ID, "--mode", o.cfg.Checkpoint.Mode, "--run-root", nodepath.SandboxRunRoot(o.cfg.Paths.RunRoot), fmt.Sprintf("--snapshot=%t", request.Kind == types.CaptureSnapshot)}
 		if checkpointID != "" {
 			args = append(args, "--checkpoint", checkpointID)
 		}
@@ -3332,23 +3330,10 @@ func (o *Orchestrator) snapshotLocalWithCheckpointID(ctx context.Context, sb *ty
 		return decodeCaptureSource(out.Bytes(), kind)
 	}
 	source, err := run(id.String())
-	var exitErr *exec.ExitError
-	// 78 is sandbox-ctl's explicit checkpoint_unsupported result, including
-	// old running instances. I/O errors and incomplete reports never downgrade.
-	if errors.As(err, &exitErr) && exitErr.ExitCode() == 78 {
-		if permit != nil {
-			if abortErr := o.abortCheckpointRetirement(ctx, sb, *permit); abortErr != nil {
-				return types.ResumeSource{}, errors.Join(errCaptureOutcomePending, err, abortErr)
-			}
-			permit = nil
-		}
-		return run("")
-	}
 	return o.recoverCaptureOutcome(ctx, sb, permit, source, err)
 }
 
-// decodeCaptureSource consumes the capture contract used by local export and
-// snapshot, including snapshot uploads. Export uploads use publication reports.
+// decodeCaptureSource consumes the local E/S pair returned by checkpoint create.
 func decodeCaptureSource(data []byte, kind types.ResumeSourceKind) (types.ResumeSource, error) {
 	report, err := artifact.DecodeCaptureReport(data, artifactRole(kind))
 	if err != nil {

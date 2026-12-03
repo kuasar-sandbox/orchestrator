@@ -19,8 +19,9 @@ func TestExportSandboxJSONClient(t *testing.T) {
 	t.Setenv("E2B_API_KEY", "test-owner")
 	root := "manifest://" + strings.Repeat("a", 64)
 	e := "manifest://" + strings.Repeat("b", 64)
+	removed := "file://old.snapshot@digest:" + strings.Repeat("c", 64) + "@location:source"
 	report := types.ExportResult{Result: "kmt1.test", PublishReport: artifact.PublishReport{
-		Refs: true, SnapshotRef: root, SnapshotRefs: []string{root}, SandboxRef: e, SandboxRefs: []string{e}, RemovedRefs: []string{"file://old.snapshot"},
+		Refs: true, SnapshotRef: root, SnapshotRefs: []string{root}, SandboxRef: e, SandboxRefs: []string{e}, RemovedRefs: []string{removed},
 	}}
 	valid, _ := json.Marshal(report)
 	tests := []struct {
@@ -36,7 +37,8 @@ func TestExportSandboxJSONClient(t *testing.T) {
 		{"no result", `{"sandboxRef":"` + e + `","removedRefs":[]}`, false, true},
 		{"no root", `{"result":"kmt1.test","removedRefs":[]}`, false, true},
 		{"null removals", `{"result":"kmt1.test","sandboxRef":"` + e + `","removedRefs":null}`, false, true},
-		{"path leak", strings.Replace(string(valid), "file://old.snapshot", "file:///private/mount/old.snapshot", 1), false, true},
+		{"local basename removal", strings.Replace(string(valid), removed, "file://old.snapshot", 1), false, true},
+		{"path leak", strings.Replace(string(valid), removed, "file:///private/mount/old.snapshot", 1), false, true},
 		{"duplicate", strings.Replace(string(valid), `"result":`, `"result":"pollution","result":`, 1), false, true},
 		{"role mismatch", `{"result":"` + types.TemplateID{Profile: types.ProfileBare, Kind: types.KindSbx, Ref: e}.String() + `","snapshotRef":"` + root + `","sandboxRef":"` + e + `","removedRefs":[]}`, true, true},
 	}

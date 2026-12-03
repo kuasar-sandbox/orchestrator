@@ -461,7 +461,7 @@ class DiskCheckpoint(unittest.TestCase):
     def test_exact_capture_gate_checks_uuid_and_every_remaining_argument(self):
         log = self.root / "capture.jsonl"
         for command in ("snapshot", "export"):
-            expected = [command, "--json", "--path-id", "fixture", "--mode", "local"]
+            expected = ["checkpoint", "create", "--json", "--path-id", "fixture", "--mode", "local", "--snapshot=" + str(command == "snapshot").lower()]
             env = {**os.environ, "SNAPSHOT_ARGV_LOG": str(log), "EXPORT_ARGV_LOG": str(log)}
             def check(args):
                 log.write_text(json.dumps(args) + "\n")
