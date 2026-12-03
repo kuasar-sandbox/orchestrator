@@ -15,7 +15,7 @@ require (
 	github.com/google/uuid v1.6.0
 	github.com/hashicorp/memberlist v0.5.4
 	github.com/jackc/pgx/v5 v5.13.0
-	github.com/kuasar-sandbox/accelerator v0.2.0
+	github.com/kuasar-sandbox/accelerator v0.3.0
 	github.com/kuasar-sandbox/connector v0.2.0
 	github.com/kuasar-sandbox/sandboxer v0.3.0
 	github.com/oklog/ulid/v2 v2.1.1
@@ -163,7 +163,7 @@ require (
 	github.com/knadh/koanf/providers/confmap v1.0.0 // indirect
 	github.com/knadh/koanf/v2 v2.3.3 // indirect
 	github.com/kuasar-sandbox/go-erofs v0.0.0-20261014160540-827da6f90114 // indirect
-	github.com/kuasar-sandbox/guest-runtime v0.2.0 // indirect
+	github.com/kuasar-sandbox/guest-runtime v0.3.0 // indirect
 	github.com/kylelemons/godebug v1.1.0 // indirect
 	github.com/lightstep/go-expohisto v1.0.0 // indirect
 	github.com/lufia/plan9stats v0.0.0-20251013123823-9fd1530e3ec3 // indirect
