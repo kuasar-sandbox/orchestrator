@@ -79,6 +79,10 @@ func (p BuildColdParams) BuildColdConfig() (*rtconfig.SandboxConfig, error) {
 		projected.Boot.Cmdline = p.Source.Boot.Cmdline
 	}
 	captured := workspace.Captured(p.Source)
+	capturedNames := make(map[string]bool, len(captured))
+	for _, entry := range captured {
+		capturedNames[entry.Name] = true
+	}
 	if len(p.Source.Boot.Disks) > 0 && len(captured) == 0 || len(p.Spec.WorkspacePlan) < len(captured) {
 		return nil, fmt.Errorf("sandboxcfg: build source E data disks are not supported")
 	}
@@ -111,6 +115,9 @@ func (p BuildColdParams) BuildColdConfig() (*rtconfig.SandboxConfig, error) {
 	merged.Boot.Disks = sourceDisks
 	for _, disk := range projected.Boot.Disks {
 		if inheritedNames[disk.Name] {
+			if !capturedNames[disk.Name] {
+				return nil, fmt.Errorf("sandboxcfg: workspace %q collides with source disk", disk.Name)
+			}
 			continue
 		}
 		if !disk.Unbound() {

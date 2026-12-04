@@ -59,6 +59,11 @@ func (p *buildPipeline) prepareWorkspaces() error {
 			if _, ok := inputs[entry.Name]; !ok {
 				continue
 			}
+			for _, disk := range source.Boot.Disks {
+				if disk.Name == entry.Name {
+					return fmt.Errorf("workspace %q: new declaration collides with source disk", entry.Name)
+				}
+			}
 			if entry.Slot == nil {
 				return fmt.Errorf("workspace %q: new declaration requires an empty slot", entry.Name)
 			}
