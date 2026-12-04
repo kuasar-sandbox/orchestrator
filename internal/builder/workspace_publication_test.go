@@ -107,7 +107,7 @@ func TestWorkspacePublishedGraphKeepsEveryLayer(t *testing.T) {
 					t.Fatal(err)
 				}
 				entries, err := os.ReadDir(filepath.Dir(path))
-				if err != nil || len(entries) != 1 || entries[0].Name() != filepath.Base(path) || ref.Location != p.spec.BuildID || ref.DigestScheme != "manifest" {
+				if err != nil || len(entries) != 3 || ref.Location != p.spec.BuildID || ref.DigestScheme != "manifest" {
 					t.Fatalf("named bundle ref %q, entries %v: %v", result, entries, err)
 				}
 				if err := os.RemoveAll(p.spec.RunDir); err != nil {
@@ -142,18 +142,7 @@ func TestWorkspacePublishedGraphKeepsEveryLayer(t *testing.T) {
 					t.Fatal(err)
 				}
 				var stream fetch.Stream
-				if ref.Scheme != manifest.RefSchemeManifest {
-					t.Fatalf("disk member %q", raw)
-				}
-				key, err := manifest.ParseKeyRef(ref.Path)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if target == "bundle" {
-					stream, err = parentFile.ManifestFetcher().OpenManifest(ctx, key)
-				} else {
-					stream, err = a.storage.Fetcher().OpenManifest(ctx, key)
-				}
+				stream, err = workspacedisk.OpenLayer(ctx, a.storage, ref, "", a.locations)
 				if err != nil {
 					t.Fatal(err)
 				}

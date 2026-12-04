@@ -101,6 +101,11 @@ for path in sys.argv[3:]:
         builder = args[args.index('--path-id') + 1] in ('a', 'b', 'c')
         expected = mode == 'checkpoint' and not builder
         assert args.count('--checkpoint') == int(expected), args
+        if mode == 'checkpoint' and not builder:
+            assert args[:2] == ['checkpoint', 'create'], args
+            assert ('--snapshot=true' in args) != ('--snapshot=false' in args), args
+        elif builder:
+            assert args[0] == 'snapshot', args
         if expected:
             raw = args[args.index('--checkpoint') + 1]
             identity = uuid.UUID(raw)

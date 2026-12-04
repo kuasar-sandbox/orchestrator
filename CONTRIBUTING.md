@@ -134,9 +134,11 @@ race runs or duplicate the required standalone vet gate during test compilation.
 
 Capture CLI/DB fixture contracts are source integration, not product E2E. The
 required source gate builds the exact sibling sandboxer's `sandbox-ctl` and runs
-`TestCapturePairCLIToPausedDatabase`, `TestUploadCaptureCLIToPausedDatabase`
-and `TestExportPublicationCLIAPI` from this exact orchestrator source. Every
-selected group must run at least one subcase and every started subcase must pass;
+`TestCapturePairCLIToPausedDatabase`, `TestCompanionCLIRejectsLiveUpload`
+and `TestExportPublicationCLIAPI` from this exact orchestrator source. They cover
+managed capture pairs, rejection of removed live-upload flags, and frozen
+publication reports. Every selected group must run at least one subcase and every
+started subcase must pass;
 Skip, failure, parent-only output, or missing exact sibling source fails the gate.
 
 Product E2E follows **prebuilt products → prepare → `<suite>.<case>.sh` → the

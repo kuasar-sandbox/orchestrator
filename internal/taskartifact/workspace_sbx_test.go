@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"errors"
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/chunker"
 	manifestcrypto "github.com/kuasar-sandbox/accelerator/pkg/manifest/crypto"
 	"gopkg.in/yaml.v3"
@@ -350,7 +351,10 @@ func checkAppendedSavedArtifacts(t *testing.T, childRef string, child *rtconfig.
 				t.Fatalf("incorrect paused E: %s", got.Summary.RootSource.SandboxRef)
 			}
 		}
-		d, e := storage.ExportDisk(ctx, artifact.ExportDiskRequest{SourceRef: c.ref, SourceDir: dir, DiskName: "project", OutputDir: t.TempDir()})
+		output := t.TempDir()
+		result, e := storage.PublishDisk(ctx, artifact.PublishDiskRequest{Source: artifact.FrozenPublishSource{Reference: c.ref, Directory: dir, DiskName: "project"}, Target: artifact.PublicationTarget{Kind: artifact.PublicationDirectory, Directory: output}})
+		d, resolveErr := result.Disk.ResolveCaptured(output)
+		e = errors.Join(e, resolveErr)
 		if e != nil {
 			t.Fatal(e)
 		}

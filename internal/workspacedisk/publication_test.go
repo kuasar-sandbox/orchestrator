@@ -89,7 +89,7 @@ func TestWorkspaceExportRetainsPublishedLayersWithoutReadingThem(t *testing.T) {
 			}
 			oldTop, err := artifact.PublicRef(top)
 			requireWorkspaceIO(t, err)
-			if !slices.Contains(result.Report.DiskRefs, original) || !slices.Contains(result.Report.RemovedRefs, oldTop) || slices.Contains(result.Report.RemovedRefs, original) {
+			if !slices.Contains(result.Report.DiskRefs, original) || slices.Contains(result.Report.RemovedRefs, oldTop) || slices.Contains(result.Report.RemovedRefs, original) {
 				t.Fatalf("upload report lost retained parent or known delta: %+v", result.Report)
 			}
 			published, err := manifest.ParseRef(result.Disk.Base)

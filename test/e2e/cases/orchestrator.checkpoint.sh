@@ -50,12 +50,16 @@ checkpoint_same_disks "$WORK/checkpoint-original.disks" "$WORK/checkpoint-resume
 
 pause_checkpoint_guest sandbox 8
 checkpoint_local_metadata "$SID" "$WORK/checkpoint-second.json"
-python3 - "$WORK/checkpoint-first.json" "$WORK/checkpoint-second.json" <<'PY'
+# Runtime cleanup may finish while the prior memory holder still pins the old E.
+# Observe automatic physical collection; do not invoke GC or remove the file.
+PYTHONPATH="$SCRIPT_DIR" python3 - "$WORK/checkpoint-first.json" "$WORK/checkpoint-second.json" \
+    "$WORK/lib/node-ctl.db" "$SID" >"$CASE_OUT/checkpoint-artifact-gc.json" <<'PY'
 import json, sys
-before, after = (json.load(open(path)) for path in sys.argv[1:])
+import disk_checkpoint
+before, after = (json.load(open(path)) for path in sys.argv[1:3])
 assert before['checkpoint_id'] != after['checkpoint_id'], (before, after)
 assert before['root'] == after['root'] and (before.get('disks') or []) == (after.get('disks') or []), (before, after)
-assert not __import__('os').path.exists(before['artifact']), 'obsolete E was not selectively cleaned'
+print(json.dumps(disk_checkpoint.wait_artifact_collected(sys.argv[3], sys.argv[4], after, before['artifact']), sort_keys=True))
 PY
 
 # Hold an admitted real publisher before it reads the source. Resume and guest
@@ -101,8 +105,8 @@ FENCE_STARTED=$(checkpoint_clock)
 FENCE_ID=$(python3 "$SCRIPT_DIR/disk_checkpoint.py" new-id)
 python3 "$SCRIPT_DIR/disk_checkpoint.py" fence-state "$WORK/lib/node-ctl.db" "$SID" "$WORK/checkpoint-second.json" \
     >"$WORK/checkpoint-fence.before.json"
-timeout -k 5s 120 "$ORCH_BIN_DIR/sandbox-ctl" export --json --resume --checkpoint "$FENCE_ID" \
-    --path-id "$SID" --output "$CHECKPOINT_ROOT/$SID/checkpoint" --mode local \
+timeout -k 5s 120 "$ORCH_BIN_DIR/sandbox-ctl" checkpoint create --snapshot=false --json --resume --checkpoint "$FENCE_ID" \
+    --path-id "$SID" --mode local \
     --run-root "$EXECUTE_RUN_ROOT/sandboxes" >"$WORK/checkpoint-fence.export.json"
 checkpoint_guest /bin/true
 checkpoint_list "$SID" "$WORK/checkpoint-fence.held.json"

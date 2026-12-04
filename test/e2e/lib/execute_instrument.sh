@@ -21,7 +21,16 @@ cat > "$ORCH_BIN_DIR/sandbox-ctl" <<EOF
 set -euo pipefail
 # Exercise the normal runtime with all temporary memory diagnostics disabled.
 unset SANDBOX_UFFD_TRACE_MEMFD_PAGE SANDBOX_UFFD_GUARD_BACKEND_PAGE SANDBOX_UFFD_TRACE_SHMEM_PAGE
-if [ "\${1:-}" = "snapshot" ]; then
+capture_role=""
+if [ "\${1:-}" = "checkpoint" ] && [ "\${2:-}" = "create" ]; then
+    capture_role=export
+    for arg in "\$@"; do
+        [ "\$arg" != "--snapshot=true" ] || capture_role=snapshot
+    done
+elif [ "\${1:-}" = "snapshot" ]; then
+    capture_role=snapshot
+fi
+if [ "\$capture_role" = "snapshot" ]; then
     python3 - "$SNAPSHOT_ARGV_LOG" "\$@" <<'PY'
 import json, sys
 with open(sys.argv[1], "a", encoding="utf-8") as output:
@@ -41,7 +50,7 @@ if [ "\${1:-}" = "publish" ] && [ -f "$PUBLISH_BARRIER_TARGET" ]; then
         esac
     done
 fi
-if [ "\${1:-}" = "snapshot" ] && [ -f "$PAUSE_BARRIER_TARGET" ]; then
+if [ "\$capture_role" = "snapshot" ] && [ -f "$PAUSE_BARRIER_TARGET" ]; then
     previous=""
     for arg in "\$@"; do
         if [ "\$previous" = "--path-id" ]; then path_id="\$arg"; break; fi
@@ -58,7 +67,7 @@ if [ "\${1:-}" = "snapshot" ] && [ -f "$PAUSE_BARRIER_TARGET" ]; then
         while [ ! -e "$PAUSE_BARRIER_RELEASE" ]; do sleep 0.02; done
     fi
 fi
-if [ "\${1:-}" = "export" ]; then
+if [ "\$capture_role" = "export" ]; then
     python3 - "$EXPORT_ARGV_LOG" "\$@" <<'PY'
 import json, sys
 with open(sys.argv[1], "a", encoding="utf-8") as output:

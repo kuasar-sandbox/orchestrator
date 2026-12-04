@@ -12,6 +12,7 @@ import (
 	"github.com/kuasar-sandbox/orchestrator/internal/sandboxcfg"
 	"github.com/kuasar-sandbox/orchestrator/internal/store"
 	"github.com/kuasar-sandbox/orchestrator/internal/types"
+	"github.com/kuasar-sandbox/orchestrator/internal/workspace"
 	rtconfig "github.com/kuasar-sandbox/sandboxer/pkg/config"
 )
 
@@ -177,6 +178,10 @@ type liveBuildPreparation struct {
 
 func (o *Orchestrator) prepareLiveBuild(ctx context.Context, build *types.Build) (*liveBuildPreparation, error) {
 	prep := &liveBuildPreparation{}
+	if err := workspace.ValidateBuildPlan(build.WorkspacePlan); err != nil {
+		prep.failureReason = err.Error()
+		return prep, nil
+	}
 	if build.RunID == "" {
 		prep.failureReason = "live build has no durable run ownership"
 		return prep, nil

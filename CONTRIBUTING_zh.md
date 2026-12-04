@@ -118,8 +118,9 @@ Race 检查按用例显式选择：将需要检查的用例命名为 `TestRace..
 
 Capture CLI/DB fixture 合同属于源码集成。必需 source gate 编译 exact sibling
 sandboxer 的 `sandbox-ctl`，从当前 orchestrator 源码执行
-`TestCapturePairCLIToPausedDatabase`、`TestUploadCaptureCLIToPausedDatabase`
-和 `TestExportPublicationCLIAPI`。每个组选中后必须执行子用例，所有已开始的子用例
+`TestCapturePairCLIToPausedDatabase`、`TestCompanionCLIRejectsLiveUpload`
+和 `TestExportPublicationCLIAPI`，覆盖托管捕获配对、已移除实时上传参数的拒绝行为及
+冻结源发布报告。每个组选中后必须执行子用例，所有已开始的子用例
 必须通过；Skip、失败、仅父测试结果、缺 exact sibling 源码均失败。
 
 产品 E2E 遵循 **预构建产品 → prepare → `<suite>.<case>.sh` → 统一公开 runner**。

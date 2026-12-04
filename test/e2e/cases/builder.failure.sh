@@ -187,6 +187,10 @@ PY_CONFIG
 start_conductor
 run_interruption_contract 0 build-actions
 # Normal timeout is exercised separately from cancellation at the 1200-second deadline.
+# The same total budget covers the queued waiter's guest startup, RUN, EROFS
+# export and publication. Leave headroom for that successful build on small
+# native hosts while still checking the hung build against its configured
+# short deadline and requiring complete ownership/capacity recovery.
 stop_conductor
 python3 - "$WORK/config.yaml" <<'PY_CONFIG'
 from pathlib import Path
@@ -194,17 +198,17 @@ import sys
 p = Path(sys.argv[1])
 s = p.read_text()
 assert "total_timeout_sec: 1200" in s
-p.write_text(s.replace("total_timeout_sec: 1200", "total_timeout_sec: 30"))
+p.write_text(s.replace("total_timeout_sec: 1200", "total_timeout_sec: 60"))
 PY_CONFIG
 start_conductor
-run_interruption_contract 30 build-timeout
+run_interruption_contract 60 build-timeout
 stop_conductor
 python3 - "$WORK/config.yaml" <<'PY_CONFIG'
 from pathlib import Path
 import sys
 p = Path(sys.argv[1])
 s = p.read_text()
-p.write_text(s.replace("max_builds: 1\n", "max_builds: 2\n").replace("terminal_ttl: 1h", "terminal_ttl: 5s").replace("total_timeout_sec: 30", "total_timeout_sec: 1200"))
+p.write_text(s.replace("max_builds: 1\n", "max_builds: 2\n").replace("terminal_ttl: 1h", "terminal_ttl: 5s").replace("total_timeout_sec: 60", "total_timeout_sec: 1200"))
 PY_CONFIG
 start_conductor
 

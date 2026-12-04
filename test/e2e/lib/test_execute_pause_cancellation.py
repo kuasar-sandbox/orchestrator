@@ -229,7 +229,7 @@ trap pause_fixture_exit EXIT
 
     def test_exact_target_snapshot_waits_for_release(self):
         self.target.write_text("pause-target\n")
-        args = ["snapshot", "--output", "a path with spaces", "--path-id", "pause-target"]
+        args = ["checkpoint", "create", "--snapshot=true", "--checkpoint", "cp", "--path-id", "pause-target"]
         wrapper = self.wrapper(*args)
         self.arrival(wrapper)
         self.assertEqual(json.loads((self.root / "snapshot-argv.jsonl").read_text()), args)
@@ -241,20 +241,20 @@ trap pause_fixture_exit EXIT
         self.target.write_text("pause-target\n")
         for sid in ("pause-target-other", "other-pause-target"):
             with self.subTest(sid=sid):
-                args = ["snapshot", "--path-id", sid]
+                args = ["checkpoint", "create", "--snapshot=true", "--path-id", sid]
                 self.completed(self.wrapper(*args))
                 self.assertFalse(self.reached.exists())
                 self.assertEqual(json.loads(self.forwarded.read_text()), args)
 
     def test_other_command_for_target_does_not_wait(self):
         self.target.write_text("pause-target\n")
-        args = ["export", "--path-id", "pause-target"]
+        args = ["checkpoint", "create", "--snapshot=false", "--path-id", "pause-target"]
         self.completed(self.wrapper(*args))
         self.assertFalse(self.reached.exists())
         self.assertEqual(json.loads(self.forwarded.read_text()), args)
 
     def test_unarmed_snapshot_does_not_wait(self):
-        self.completed(self.wrapper("snapshot", "--path-id", "pause-target"))
+        self.completed(self.wrapper("checkpoint", "create", "--snapshot=true", "--path-id", "pause-target"))
         self.assertFalse(self.reached.exists())
 
     def test_publish_source_waits_for_release_and_forwards_exact_arguments(self):
@@ -287,7 +287,7 @@ trap pause_fixture_exit EXIT
         self.assertFalse(self.reached.exists())
         self.assertFalse(self.release.exists())
         self.assertIsNone(driver.poll())
-        wrapper = self.wrapper("snapshot", "--path-id", "pause-target")
+        wrapper = self.wrapper("checkpoint", "create", "--snapshot=true", "--path-id", "pause-target")
         self.event(b"T")
         self.assertEqual(json.loads((self.root / "term.json").read_text()), {
             "reached": True, "released": False, "signal": signal.SIGTERM,
@@ -325,7 +325,7 @@ read -r -u "$CONTROL_FD"
 ''')
         self.event(b"C")
         self.event(b"D")
-        wrapper = self.wrapper("snapshot", "--path-id", "pause-target")
+        wrapper = self.wrapper("checkpoint", "create", "--snapshot=true", "--path-id", "pause-target")
         self.arrival(wrapper)
         os.write(self.control_w, b"go\n")
         self.completed(driver, 1, "Pause HTTP client completed before deterministic cancellation")
@@ -335,7 +335,7 @@ read -r -u "$CONTROL_FD"
     def test_client_exit_between_probe_and_sigterm_is_forgotten(self):
         driver = self.driver("exit-before-term")
         self.event(b"C")
-        wrapper = self.wrapper("snapshot", "--path-id", "pause-target")
+        wrapper = self.wrapper("checkpoint", "create", "--snapshot=true", "--path-id", "pause-target")
         self.event(b"R")
         self.arrival(wrapper)
         os.write(self.control_w, b"go\n")
@@ -346,7 +346,7 @@ read -r -u "$CONTROL_FD"
     def test_non_sigterm_exit_rejects(self):
         driver = self.driver("wrong-exit")
         self.event(b"C")
-        wrapper = self.wrapper("snapshot", "--path-id", "pause-target")
+        wrapper = self.wrapper("checkpoint", "create", "--snapshot=true", "--path-id", "pause-target")
         self.event(b"T")
         self.assertFalse(self.release.exists())
         os.write(self.control_w, b"x")
@@ -362,14 +362,14 @@ read -r -u "$CONTROL_FD"
     def test_failure_cleanup_releases_waiting_owned_wrapper(self):
         driver = self.driver(between='read -r -u "$CONTROL_FD"\nfail "injected failure"')
         self.event(b"C")
-        wrapper = self.wrapper("snapshot", "--path-id", "pause-target")
+        wrapper = self.wrapper("checkpoint", "create", "--snapshot=true", "--path-id", "pause-target")
         self.arrival(wrapper)
         os.write(self.control_w, b"go\n")
         self.completed(driver, 1, "injected failure")
         self.completed(wrapper)
         self.assertTrue(self.release.exists())
         self.assertEqual(json.loads(self.forwarded.read_text()),
-                         ["snapshot", "--path-id", "pause-target"])
+                         ["checkpoint", "create", "--snapshot=true", "--path-id", "pause-target"])
         with self.assertRaises(ProcessLookupError):
             os.kill(int((self.root / "client.pid").read_text()), 0)
 

@@ -15,6 +15,19 @@ import (
 )
 
 func (o *Orchestrator) prepareBuildWorkspaces(ctx context.Context, b *types.Build, entries []workspace.Entry) error {
+	if err := workspace.ValidateBuildEntries(entries); err != nil {
+		return fmt.Errorf("%w: %v", api.ErrBadRequest, err)
+	}
+	if raw, ok := b.Metadata[workspace.Namespace]; ok {
+		saved, err := workspace.Parse(raw)
+		if err != nil {
+			return fmt.Errorf("%w: %v", api.ErrBadRequest, err)
+		}
+		if err := workspace.ValidateBuildEntries(saved); err != nil {
+			return fmt.Errorf("%w: %v", api.ErrBadRequest, err)
+		}
+	}
+
 	sb := &types.Sandbox{Metadata: b.Metadata, APISecret: b.APISecret, ManifestKey: b.ManifestKey, ManifestKeyFingerprint: b.ManifestKeyFingerprint}
 	if err := o.prepareCreateWorkspaces(ctx, sb, entries, false); err != nil {
 		return err

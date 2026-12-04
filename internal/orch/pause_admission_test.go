@@ -191,7 +191,7 @@ func TestCaptureMemoryWaitSkipsKnownLegacyParentOrRuntime(t *testing.T) {
 	}
 }
 
-func TestCaptureSynchronousFallbackPreservesPreviousMemoryWithoutNewIntent(t *testing.T) {
+func TestRejectedMemoryCheckpointPreservesPreviousMemoryWithoutFallback(t *testing.T) {
 	args := installCheckpointSandboxCtl(t)
 	f := pendingPauseFixture(t)
 	stopRetirementWorkers(t, f.o)
@@ -229,9 +229,10 @@ func TestCaptureSynchronousFallbackPreservesPreviousMemoryWithoutNewIntent(t *te
 	if pending, err := f.o.captureMemorySavePending(ctx, sb, request, true); err != nil || pending {
 		t.Fatalf("recheck blocked fallback: %t %v", pending, err)
 	}
+	t.Setenv("CHECKPOINT_FAIL", "1") // Paired Runtime refuses a missing holder before quiesce.
 	source, err := f.o.snapshotLocal(ctx, sb, request)
-	if err != nil || source.Kind != types.ResumeSourceSnapshot {
-		t.Fatalf("synchronous fallback: %+v %v", source, err)
+	if err == nil || source.Kind != "" {
+		t.Fatalf("unsupported memory checkpoint unexpectedly succeeded: %+v %v", source, err)
 	}
 	if calls != 1 {
 		t.Fatalf("runtime capability queried %d times under one lifecycle lock", calls)

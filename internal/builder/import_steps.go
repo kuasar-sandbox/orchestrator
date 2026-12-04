@@ -363,9 +363,6 @@ func (p *buildPipeline) phaseSteps(stepWorkspaces []workspace.Prepared) (retErr 
 	if err := sb.waitRuntimeReady(bootCtx); err != nil {
 		return err
 	}
-	if err := p.captureSelectedSlots(sb); err != nil {
-		return err
-	}
 	if err := p.waitEnvd(bootCtx, envdUDS); err != nil {
 		return err
 	}

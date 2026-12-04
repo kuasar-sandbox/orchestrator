@@ -21,76 +21,38 @@ import (
 // through the same sink. Located and remote parents keep the source selected by
 // the native dependency plan; staging paths never enter the published graph.
 func (p *buildPipeline) publishWorkspaceTarget(image *sandboxfile.FlattenedImage, cfg *rtconfig.SandboxConfig, portable *rtconfig.PortableSandboxConfig) (_ string, retErr error) {
-	stage := p.phaseRunDir("workspace")
-	if err := os.MkdirAll(stage, 0700); err != nil {
-		return "", err
-	}
 	a := p.artifacts
-	bundleTarget := p.publication.ImageClassTarget == ImageClassCheckpointBundleLocation
-	plan, err := p.workspaceDependencyPlan(cfg, portable, stage, bundleTarget)
-	if err != nil {
-		return "", err
-	}
-	defer func() { retErr = errors.Join(retErr, plan.Close()) }()
-	var sink snapshot.ArtifactSink
 	var destination *artifact.Publisher
+	var err error
 	switch p.publication.ImageClassTarget {
 	case ImageClassManifestStore:
-		ing, err := a.cfg.NewIngester(a.keyFn, nil)
-		if err != nil {
-			return "", err
-		}
-		sink = snapshot.NewIngestSink(ing, p.progress)
+		destination, err = artifact.NewManifestPublisher(a.storage, a.cfg, a.locations, p.progress)
 	case ImageClassCheckpointBundleLocation:
 		name := reflocation.PublicationName(p.spec.BuildID)
-		location, err := reflocation.Resolve(p.spec.CheckpointRefLocationParent, name)
-		if err != nil {
-			return "", err
+		location, e := reflocation.Resolve(p.spec.CheckpointRefLocationParent, name)
+		if e != nil {
+			return "", e
 		}
-		if err = p.addPublicationLocation(name, location); err != nil {
-			return "", err
+		if e = p.addPublicationLocation(name, location); e != nil {
+			return "", e
 		}
-		destination, err = artifact.NewLocationPublisher(a.storage, name, location.Path, a.locations, nil)
-		if err != nil {
-			return "", err
-		}
-		defer func() { retErr = errors.Join(retErr, destination.Close()) }()
-		// Assemble on the destination filesystem. The native Bundle sink's
-		// semantic alias is private to this operation. Publish verifies and
-		// atomically exposes only the content-addressed root and its closure.
-		bundleDir, err := os.MkdirTemp(location.Path, ".workspace-build-*")
-		if err != nil {
-			return "", err
-		}
-		defer func() { retErr = errors.Join(retErr, os.RemoveAll(bundleDir)) }()
-		sink, err = snapshot.NewPlannedBundleSink(bundleDir, p.spec.BuildID, a.cfg, a.keyFn, a.admission, plan.Refs(), p.progress)
-		if err != nil {
-			return "", err
-		}
+		destination, err = artifact.NewBundleGraphPublisher(a.storage, a.cfg, a.keyFn, a.admission, name, location.Path, a.locations, p.progress)
 	default:
 		return "", fmt.Errorf("unsupported image-class target %q", p.publication.ImageClassTarget)
 	}
-	defer func() { retErr = errors.Join(retErr, sink.Close()) }()
-	rewritten, err := p.emitWorkspaceDependencies(portable, plan, sink)
 	if err != nil {
 		return "", err
 	}
-	source, err := sandbox.AssembleSandboxE(p.ctx, image, rewritten)
+	defer func() { retErr = errors.Join(retErr, destination.Close()) }()
+	source, err := sandbox.AssembleSandboxE(p.ctx, image, portable)
 	if err != nil {
 		return "", err
 	}
-	ref, path, err := p.commitWorkspaceSandbox(source, sink)
+	bindings, err := rtconfig.PortableDiskSourcePaths(cfg, portable)
 	if err != nil {
 		return "", err
 	}
-	if destination == nil {
-		return validateImageClassPublicationResult(artifact.PublishResult{Role: artifact.RoleSandbox, Ref: ref}, artifact.RoleSandbox)
-	}
-	local, err := absoluteCommittedSandbox(sink, ref, path)
-	if err != nil {
-		return "", err
-	}
-	published, err := destination.Publish(p.ctx, local)
+	published, err := destination.PublishSandboxGraph(p.ctx, source, p.phaseRunDir("workspace"), bindings)
 	if err != nil {
 		return "", err
 	}

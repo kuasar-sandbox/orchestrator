@@ -41,7 +41,6 @@ import (
 	"errors"
 	"fmt"
 	"github.com/kuasar-sandbox/orchestrator/internal/workspace"
-	"github.com/kuasar-sandbox/sandboxer/pkg/ctl"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -76,14 +75,13 @@ type Result struct {
 }
 
 type buildPipeline struct {
-	workspaceBindings []ctl.BindDiskRequest
-	parent            context.Context
-	spec              *configsock.BuildSpec
-	vmmCgroup         *os.File
-	report            PhaseReporter
-	log               *slog.Logger
-	out               *buildJournal // curated build progress → journald SYSLOG_IDENTIFIER=build (SDK-visible)
-	profile           types.Profile
+	parent    context.Context
+	spec      *configsock.BuildSpec
+	vmmCgroup *os.File
+	report    PhaseReporter
+	log       *slog.Logger
+	out       *buildJournal // curated build progress → journald SYSLOG_IDENTIFIER=build (SDK-visible)
+	profile   types.Profile
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -183,8 +181,8 @@ func (p *buildPipeline) run() (res Result) {
 		}
 	}()
 
-	// Target publication can replace the workspace plan with immutable output refs.
-	// The steps sandbox provisions its own private disks from the original inputs.
+	// B inherits the frozen input disk table. Its private upper is discarded;
+	// the target still uses the original immutable Workspace bindings.
 	stepWorkspaces := s.SandboxSpec.WorkspacePlan
 	if err := p.prepareWorkspaces(); err != nil {
 		return fail(err)

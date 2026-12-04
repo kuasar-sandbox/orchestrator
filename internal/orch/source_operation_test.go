@@ -357,7 +357,11 @@ func TestSourceOperationCommandsSurviveConductorSIGKILL(t *testing.T) {
 			if command == "checkpoint-cleanup" {
 				toolName = "node-ctl"
 			}
-			tool := barrier.script(t, toolName, command, 3)
+			entry := command
+			if command == "snapshot" || command == "export" {
+				entry = "checkpoint"
+			}
+			tool := barrier.script(t, toolName, entry, 3)
 			input := sourceOperationConductorInput{
 				BaseRoot: f.o.cfg.Paths.BaseRoot, RunRoot: f.o.cfg.Paths.RunRoot, Sandbox: f.sb, DBPath: f.dbPath,
 				Tool: filepath.Join(filepath.Dir(tool), "node-ctl"), Command: command,

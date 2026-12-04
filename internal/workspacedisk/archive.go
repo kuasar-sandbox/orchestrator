@@ -169,7 +169,7 @@ func (a *workspaceArchive) inventory(ctx context.Context, plan []workspace.Entry
 }
 
 func (a *workspaceArchive) publish(guard context.Context, request Request, name string) (artifact.DiskExportResult, error) {
-	req := artifact.ExportDiskRequest{SourceRef: a.ref, SourceDir: a.dir, DiskName: name, RefLocations: a.locations, Upload: true}
+	req := artifact.PublishDiskRequest{Source: artifact.FrozenPublishSource{Reference: a.ref, Directory: a.dir, DiskName: name}, RefLocations: a.locations, Target: artifact.PublicationTarget{Kind: artifact.PublicationStore}}
 	parent := request.RefLocationParent
 	publication := reflocation.PublicationName(request.Publication)
 	if parent != "" {
@@ -177,7 +177,7 @@ func (a *workspaceArchive) publish(guard context.Context, request Request, name 
 		if err != nil {
 			return artifact.DiskExportResult{}, err
 		}
-		req.ToRefLocation = rtconfig.RefLocations{publication: output.Path}
+		req.Target = artifact.PublicationTarget{Kind: artifact.PublicationDirectory, Location: publication, Directory: output.Path}
 		// Path derivation does not open layers. Keep these optional mappings
 		// for legacy conversion or layer-limit compaction, which actually read
 		// selected parents. Retaining portable refs needs no configured parent.
@@ -193,7 +193,7 @@ func (a *workspaceArchive) publish(guard context.Context, request Request, name 
 			break
 		}
 	}
-	published, err := a.storage.ExportDiskWithReport(guard, req)
+	published, err := a.storage.PublishDisk(guard, req)
 	if errors.Is(err, artifact.ErrDiskUnbound) || errors.Is(err, artifact.ErrDiskLayout) {
 		return artifact.DiskExportResult{}, artifact.ErrDiskUnbound
 	}

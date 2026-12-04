@@ -58,36 +58,23 @@ func TestCaptureCheckpointUUIDFailureDoesNotStartCommand(t *testing.T) {
 	}
 }
 
-func TestCaptureUnsupportedRetriesCopyWithIndependentArgumentsAndOutput(t *testing.T) {
+func TestCaptureUnsupportedNeverRetriesOrdinaryCopy(t *testing.T) {
 	for _, mode := range []string{config.CheckpointLocal, config.CheckpointBundle} {
 		for _, kind := range []types.CaptureKind{types.CaptureSnapshot, types.CaptureSandbox} {
 			t.Run(mode+"/"+string(kind), func(t *testing.T) {
 				o, sb, trace := newCaptureCommandFixture(t, mode)
-				report, wantSource := captureTestReport(kind)
 				t.Setenv("CAPTURE_FIRST_EXIT", "78")
-				t.Setenv("CAPTURE_FIRST_STDOUT", "incomplete named capture output")
 				t.Setenv("CAPTURE_FIRST_STDERR", "checkpoint_unsupported")
-				t.Setenv("CAPTURE_NEXT_STDOUT", report)
-				request := sandboxcfg.CaptureRequest{Kind: kind}
-				command := "export"
-				if kind == types.CaptureSnapshot {
-					command = "snapshot"
-					request.SnapshotPolicy = sandboxcfg.SnapshotPolicy{MergeRef: orchCheckpointBool(false), DropCaches: orchCheckpointBool(true)}
+				_, err := o.snapshotLocal(context.Background(), sb, sandboxcfg.CaptureRequest{Kind: kind})
+				if err == nil {
+					t.Fatal("unsupported paired runtime accepted")
 				}
-				source, err := o.snapshotLocal(context.Background(), sb, request)
-				if err != nil || source != wantSource {
-					t.Fatalf("copy fallback = %+v, %v; want %+v", source, err, wantSource)
+				args, _ := splitNamedCheckpointArgs(t, readCheckpointArgs(t, trace+".1"))
+				want := []string{"checkpoint", "create", "--json", "--path-id", sb.ID, "--mode", mode, "--run-root", nodepath.SandboxRunRoot(o.cfg.Paths.RunRoot), fmt.Sprintf("--snapshot=%t", kind == types.CaptureSnapshot)}
+				if !reflect.DeepEqual(args, want) {
+					t.Fatalf("argv=%v want=%v", args, want)
 				}
-				first, _ := splitNamedCheckpointArgs(t, readCheckpointArgs(t, trace+".1"))
-				second := readCheckpointArgs(t, trace+".2")
-				want := []string{command, "--json", "--path-id", sb.ID, "--output", filepath.Join(sb.BaseDir, "checkpoint"), "--mode", mode, "--run-root", nodepath.SandboxRunRoot(o.cfg.Paths.RunRoot)}
-				if kind == types.CaptureSnapshot {
-					want = append(want, "--merge-ref=false", "--drop-caches=true")
-				}
-				if !reflect.DeepEqual(first, want) || !reflect.DeepEqual(second, want) {
-					t.Fatalf("named argv without ID = %#v; fallback argv = %#v; want %#v", first, second, want)
-				}
-				assertCaptureAttempts(t, trace, 2)
+				assertCaptureAttempts(t, trace, 1)
 			})
 		}
 	}
@@ -106,9 +93,9 @@ func TestCaptureFailuresDoNotDowngradeOrRetryIndefinitely(t *testing.T) {
 		{name: "malformed successful report", firstOut: "not JSON", wantAttempts: 1},
 		{name: "incomplete successful report", firstOut: `{"snapshotRef":"` + checkpointSnapshotRef + `"}`, wantAttempts: 1},
 		{name: "trailing report", firstOut: report + `{}`, wantAttempts: 1},
-		{name: "fallback is attempted once", firstExit: "78", nextExit: "78", wantAttempts: 2},
-		{name: "fallback validates full report", firstExit: "78", nextOut: `{"snapshotRef":"` + checkpointSnapshotRef + `"}`, wantAttempts: 2},
-		{name: "fallback stderr is independent", firstExit: "78", firstErr: "stale-unsupported-message", nextExit: "1", nextErr: "copy ENOSPC", wantAttempts: 2, wantError: "copy ENOSPC", absentError: "stale-unsupported-message"},
+		{name: "unsupported is not retried", firstExit: "78", nextExit: "78", wantAttempts: 1},
+		{name: "fallback validates full report", firstExit: "78", nextOut: `{"snapshotRef":"` + checkpointSnapshotRef + `"}`, wantAttempts: 1},
+		{name: "fallback stderr is independent", firstExit: "78", firstErr: "stale-unsupported-message", nextExit: "1", nextErr: "copy ENOSPC", wantAttempts: 1, wantError: "stale-unsupported-message", absentError: "copy ENOSPC"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			o, sb, trace := newCaptureCommandFixture(t, config.CheckpointLocal)

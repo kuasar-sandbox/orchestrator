@@ -25,6 +25,7 @@ import (
 	"github.com/kuasar-sandbox/orchestrator/internal/store"
 	"github.com/kuasar-sandbox/orchestrator/internal/types"
 	"github.com/kuasar-sandbox/orchestrator/internal/vswitch"
+	"github.com/kuasar-sandbox/orchestrator/internal/workspace"
 	rtconfig "github.com/kuasar-sandbox/sandboxer/pkg/config"
 )
 
@@ -1685,5 +1686,89 @@ func TestReconcileOrphanRequiresObservedInactiveAfterSuccessfulStop(t *testing.T
 	}
 	if o.runs.unit(runID) != "" {
 		t.Fatal("confirmed inactive orphan retained")
+	}
+}
+
+// Incompatible persisted media plans fail only their own workers. Durable
+// accepted results remain authoritative, and an unrelated valid worker is adopted.
+func TestReconcileLegacyWorkspacePlansAreIsolatedFromValidAndAcceptedBuilds(t *testing.T) {
+	box, err := secretbox.NewFromColonHex(strings.Repeat("6", 64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(filepath.Join(t.TempDir(), "node.db"), box)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	cfg := buildReconcileConfig(filepath.Join(t.TempDir(), "run"))
+	var builds []*types.Build
+	lc := &reconcileLauncher{}
+	for i := range 4 {
+		runID := fmt.Sprintf("br-00000000-0000-7000-8000-%012d", 650+i)
+		build := buildReconcileRow(t, runID)
+		build.BuildID = fmt.Sprintf("00000000-0000-7000-8000-%012d", 650+i)
+		build.TemplateID = "transient-" + build.BuildID
+		if i == 0 || i == 2 {
+			build.WorkspacePlan = []workspace.Prepared{{Name: "old-media", Disk: &rtconfig.DiskV1{
+				Kind: "disk", Version: 1, Size: new(int64(16 << 20)),
+			}}}
+		} else if i == 1 {
+			build.WorkspacePlan = []workspace.Prepared{{Name: "old-slot", DefaultFromSlot: true}}
+		}
+		if i < 3 {
+			build.Builder.Target = &types.BuildTarget{Kind: types.BuildTargetSandbox}
+		}
+		if err := st.PutBuild(context.Background(), build); err != nil {
+			t.Fatal(err)
+		}
+		builds = append(builds, build)
+		lc.units = append(lc.units, launcher.Unit{Name: "sandbox-builder@" + runID + ".service", ActiveState: "active"})
+	}
+	result := configsock.BuildResult{Target: types.BuildTarget{Kind: types.BuildTargetImage}, ImageRef: "manifest://" + strings.Repeat("9", 64)}
+	acceptedResult := configsock.BuildResult{Target: types.BuildTarget{Kind: types.BuildTargetSandbox}, SandboxRef: "manifest://" + strings.Repeat("8", 64)}
+	if ok, err := st.AcceptBuildResult(context.Background(), builds[2].BuildID, builds[2].RunID, acceptedResult); err != nil || !ok {
+		t.Fatalf("accept prior result: %t %v", ok, err)
+	}
+	o := New(cfg, st, lc, &reconcileVS{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := o.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for i, build := range builds {
+		current, err := st.GetBuild(ctx, build.BuildID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch i {
+		case 0, 1:
+			if current.Status != types.BuildError || current.ExecutionClaimed || !strings.Contains(current.Reason, "new disk media") {
+				t.Fatalf("legacy plan not individually failed: %+v", current)
+			}
+		case 2:
+			if current.Status != types.BuildReady || current.PersistID == "" || current.ExecutionClaimed {
+				t.Fatalf("accepted result was revalidated: %+v", current)
+			}
+		case 3:
+			if current.Status != types.BuildBuilding || !current.ExecutionClaimed {
+				t.Fatalf("valid worker was not retained: %+v", current)
+			}
+		}
+		unit := "sandbox-builder@" + build.RunID + ".service"
+		if containsString(lc.stopped, unit) != (i < 3) {
+			t.Fatalf("wrong worker fenced: %v", lc.stopped)
+		}
+	}
+	valid := builds[3]
+	if _, _, ok, err := o.BuildSpecFor(ctx, "build:"+valid.BuildID); err != nil || !ok {
+		t.Fatalf("valid old build not adopted: %t %v", ok, err)
+	}
+	lc.setUnitState("sandbox-builder@"+valid.RunID+".service", "inactive")
+	if err := o.PostBuildResult(ctx, valid.RunID, valid.BuildID, result); err != nil {
+		t.Fatal(err)
+	}
+	if err := o.DrainBuilds(context.Background()); err != nil {
+		t.Fatal(err)
 	}
 }
