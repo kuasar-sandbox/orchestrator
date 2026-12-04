@@ -507,12 +507,17 @@ E_BUNDLE_EXPORT_CALL=$(export_argv_count)
 code=$(req POST "/sandboxes/$SID/pause" "$AK" '{"memory":false}')
 [ "$code" = "204" ] || { cat "$WORK/resp.body"; fail "Bundle Sandbox E pause=$code"; }
 assert_export_argv "$E_BUNDLE_EXPORT_CALL" \
-    checkpoint create --json --path-id "$SID" --mode bundle --run-root "$EXECUTE_RUN_ROOT/sandboxes" --snapshot=false \
-    || fail "Pause(memory=false) did not execute Bundle export"
+    checkpoint create --json --path-id "$SID" --run-root "$EXECUTE_RUN_ROOT/sandboxes" --snapshot=false \
+    || fail "Pause(memory=false) did not create a disk checkpoint"
 E_BUNDLE_LOCAL="$CHECKPOINT_ROOT/$SID/checkpoint/$SID.sandbox"
 [ -L "$E_BUNDLE_LOCAL" ] || fail "Bundle Sandbox E did not retain $E_BUNDLE_LOCAL symlink"
 E_BUNDLE_TARGET=$(readlink -f "$E_BUNDLE_LOCAL")
-case "$E_BUNDLE_TARGET" in *.bundle) ;; *) fail "Bundle Sandbox E target is not .bundle: $E_BUNDLE_TARGET" ;; esac
+# Disk capture retains a metadata-only descriptor even when checkpoint.mode is
+# bundle; the mode applies to new payload created during publication.
+case "$E_BUNDLE_TARGET" in *.sandbox) ;; *) fail "disk checkpoint target is not .sandbox: $E_BUNDLE_TARGET" ;; esac
+python3 "$SCRIPT_DIR/disk_checkpoint.py" metadata "$WORK/lib/node-ctl.db" "$SID" \
+    >"$WORK/bundle-e-checkpoint.json" \
+    || fail "bundle-mode disk checkpoint did not retain a metadata-only descriptor"
 E_BUNDLE_PAIR=$(checkpoint_pair "$SID" sandbox "$E_BUNDLE_LOCAL") || fail "invalid E-only Bundle capture"
 E_BUNDLE_RUNTIME_REF=$(checkpoint_runtime_ref "$E_BUNDLE_PAIR" "$CHECKPOINT_ROOT/$SID/checkpoint")
 E2B_API_KEY="$AK" "$ORCH_BIN_DIR/node-ctl" export-sandbox "$SID" \
@@ -520,14 +525,14 @@ E2B_API_KEY="$AK" "$ORCH_BIN_DIR/node-ctl" export-sandbox "$SID" \
     || fail "Bundle Sandbox E publish failed"
 E_BUNDLE_TOKEN=$(json_field "$WORK/bundle-e-publish.json" result)
 case "$E_BUNDLE_TOKEN" in kmt1.*) ;; *) fail "Bundle Sandbox E export returned a non-KMT result" ;; esac
-# keep-source leaves the paused Bundle E row pointing at its retained local
-# checkpoint (#336); the public report identifies the ordinary portable E.
+# keep-source leaves the paused E row pointing at its retained disk checkpoint
+# (#336); the public report identifies the ordinary portable E.
 [ "$(checkpoint_pair "$SID" sandbox "$E_BUNDLE_LOCAL")" = "$E_BUNDLE_PAIR" ] \
     || fail "Bundle Sandbox E keep-source export rewrote the source"
 [ -L "$E_BUNDLE_LOCAL" ] || fail "Bundle Sandbox E keep-source export removed the retained local symlink"
 [ -e "$CHECKPOINT_ROOT/$SID/checkpoint" ] || fail "Bundle Sandbox E keep-source export removed the retained local directory"
 E_BUNDLE_REMOTE_REF=$(json_field "$WORK/bundle-e-publish.json" sandboxRef)
-[[ "$E_BUNDLE_REMOTE_REF" == manifest://* && "$E_BUNDLE_REMOTE_REF" != "manifest://$(basename "$E_BUNDLE_TARGET" .bundle)" ]] \
+[[ "$E_BUNDLE_REMOTE_REF" == manifest://* && "$E_BUNDLE_REMOTE_REF" != "manifest://$(basename "$E_BUNDLE_TARGET" .sandbox)" ]] \
     || fail "Bundle publication did not return a new portable Sandbox identity"
 MANIFEST_KEY="$MK" "$BIN/sandbox-ctl" info --json --manifest-config "$WORK/manifest.yaml" \
     "$E_BUNDLE_REMOTE_REF" >"$WORK/bundle-e-remote.json" \
