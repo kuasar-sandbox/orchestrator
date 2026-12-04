@@ -2,6 +2,7 @@ package builder
 
 import (
 	"bytes"
+	"os"
 	"reflect"
 	"testing"
 
@@ -81,6 +82,17 @@ func TestWorkspaceBuildPublishesAddedEmptySlots(t *testing.T) {
 					if err := child.prepareWorkspaces(); err != nil {
 						t.Fatal(err)
 					}
+					stageB := mustSourceStepsYAML(t, child)
+					wantMounts := []rtconfig.MountConfig{}
+					for _, m := range child.spec.SourceSandboxConfig.Mounts {
+						if m.Type == "disk" {
+							wantMounts = append(wantMounts, m)
+						}
+					}
+					wantMounts = append(wantMounts, rtconfig.MountConfig{Type: "tmpfs", Target: "/auto"}, rtconfig.MountConfig{Type: "tmpfs", Target: "/fixed"})
+					if !reflect.DeepEqual(stageB["mounts"], wantMounts) {
+						t.Fatalf("B mounts = %+v, want %+v", stageB["mounts"], wantMounts)
+					}
 					verify := func(cfg *rtconfig.PortableSandboxConfig) {
 						t.Helper()
 						if override {
@@ -149,5 +161,28 @@ func TestWorkspaceBuildPublishesAddedEmptySlots(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+func TestBuildDoesNotStageSourceWithOnlyEmptySlots(t *testing.T) {
+	f := newPublicationFixture(t)
+	p := f.pipeline(t, "empty-slot", f.localImageRef, nil, false)
+	p.target = types.BuildTarget{Kind: types.BuildTargetSandbox}
+	slot := workspace.Prepared{Name: "empty", Slot: &rtconfig.DiskSlotConfig{}, Mounts: []workspace.Mount{{Path: "/empty"}}}
+	cfg := &rtconfig.PortableSandboxConfig{
+		Version:  2,
+		Mounts:   []rtconfig.MountConfig{{Type: "disk", Source: "empty", Target: "/empty"}},
+		Metadata: workspace.SetTopology(nil, []workspace.Prepared{slot}),
+	}
+	cfg.Boot.Disks = []rtconfig.PortableDiskConfig{{Name: slot.Name, Slot: slot.Slot}}
+	p.spec.SourceSandboxConfig = cfg
+	if err := p.prepareWorkspaces(); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(p.spec.SandboxSpec.WorkspacePlan, []workspace.Prepared{slot}) || p.spec.SourceSandboxConfig != cfg {
+		t.Fatal("inheritance changed the empty slot or reopened its source")
+	}
+	if _, err := os.Stat(p.phaseRunDir("workspace")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected disk staging directory: %v", err)
 	}
 }

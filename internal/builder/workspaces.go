@@ -70,7 +70,9 @@ func (p *buildPipeline) prepareWorkspaces() error {
 			inherited = append(inherited, entry)
 		}
 		plan = inherited
-		if len(entries) > 0 {
+		// Empty slots have no layer or binding to relocate. Ordinary data
+		// disks sharing the source with a Workspace still need their graph.
+		if len(entries) > 0 && slices.ContainsFunc(source.Boot.Disks, func(d rtconfig.PortableDiskConfig) bool { return !d.Unbound() }) {
 			staged, err := p.stageDiskTable(s.SourceSandboxRef)
 			if err != nil {
 				return err
