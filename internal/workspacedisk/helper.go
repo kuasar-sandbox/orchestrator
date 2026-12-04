@@ -33,6 +33,7 @@ type Request struct {
 	Operation                            string
 	Source, SourceDir, Name, Publication string
 	ManifestConfig, RefLocationParent    string
+	Mode                                 string
 	Disk                                 *rtconfig.DiskV1      `json:",omitempty"`
 	Locations                            rtconfig.RefLocations `json:",omitempty"`
 }

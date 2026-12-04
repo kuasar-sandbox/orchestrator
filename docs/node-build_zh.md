@@ -659,8 +659,7 @@ COPY)。三段:
 
 `checkpoint.remote.manifest=true` **不表示上传 Manifest store**；它表示把 manifest-backed
 image 类逻辑制品直接物化为 checkpoint named location 中的 single-root Manifest Bundle。
-`checkpoint.mode=local|bundle` 只选择 checkpoint 类的 role-specific tarstream 或 Snapshot
-Bundle carrier，对 image 类始终是 Bundle。`ref_location_parent` 在 `manifest=false` 时不改变
+`checkpoint.mode=local|bundle` 仅为 checkpoint 类新生成的 payload 选择 tarstream 或 Manifest Bundle；复制或仅改引用时继承实际载体，E/S 独立。Builder 将 mode 转交给 publish，由 artifact 层判断是否需要使用。对 image 类始终是 Bundle。`ref_location_parent` 在 `manifest=false` 时不改变
 Image target 或顶层 E 的 Manifest-store destination。
 
 - **Image**：当前 final image logical source 直接进入 sandboxer typed publisher。

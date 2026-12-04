@@ -277,6 +277,17 @@ def assert_published_parents(template, parent, source_ids):
     info = json.loads(subprocess.check_output([*args, ref], timeout=90))
     disk = next(d for d in info["Boot"]["Disks"] if d["Name"] == "project")
     refs = [disk["Base"], *(disk.get("BaseFromRefs") or [])]
+    expected_mode = os.environ.get("WORKSPACE_EXPECT_MODE")
+    if expected_mode:
+        import zipfile
+        for raw in refs:
+            match = re.search(r"@location:([^@]+)", raw)
+            assert match, raw
+            sid = match.group(1)
+            digest = hashlib.sha256(sid.encode()).hexdigest()
+            name = raw.removeprefix("file://").split("@", 1)[0]
+            path = Path(parent, digest[:2], digest[2:4], sid, name)
+            assert path.is_file() and zipfile.is_zipfile(path) == (expected_mode == "bundle"), (expected_mode, raw)
     locations = {match.group(1) for raw in refs if (match := re.search(r"@location:([^@]+)", raw))}
     assert set(source_ids[:-1]) <= locations, "workspace export copied or lost an already published parent"
     Path(out_dir, "workspace-publication.json").write_text(json.dumps({

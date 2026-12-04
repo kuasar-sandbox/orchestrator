@@ -8,7 +8,7 @@ rm -f -- "$OVL" "$BLD"
 OVL='mkfs://ext4?size=1GiB'
 BLD='mkfs://ext4?size=2GiB'
 write_workspace_config() {
-write_orchestrator_config unset static
+write_orchestrator_config unset static "${1:-local}"
 python3 - "$WORK/config.yaml" <<'PY'
 from pathlib import Path
 import sys
@@ -35,20 +35,23 @@ start_orchestrator "$WORK/orch-fixed-slot.log"
 wait_mmds_listener
 WORKSPACE_DEFAULT_TEST=fixed-slot python3 "$SCRIPT_DIR/workspace_handoff.py" "$PORT" "$DOMAIN" "$BIN" "$PROXY_PORT" "$CASE_OUT"
 stop_orchestrator
-write_workspace_config
-WORKSPACE_PUBLISHED="$WORK/workspace-published"
-if [ -n "${WORKSPACE_SHARED_PARENT:-}" ]; then
-    [ "$(stat -f -c %T "$WORKSPACE_SHARED_PARENT")" = nfs ] || fail "Workspace shared target must be an actual NFS mount"
-    WORKSPACE_PUBLISHED="$WORKSPACE_SHARED_PARENT/$RUN_KEY"
-fi
-cat >> "$WORK/config.yaml" <<EOF
+for mode in local bundle; do
+    write_workspace_config "$mode"
+    WORKSPACE_PUBLISHED="$WORK/workspace-published-$mode"
+    if [ -n "${WORKSPACE_SHARED_PARENT:-}" ]; then
+        [ "$(stat -f -c %T "$WORKSPACE_SHARED_PARENT")" = nfs ] || fail "Workspace shared target must be an actual NFS mount"
+        WORKSPACE_PUBLISHED="$WORKSPACE_SHARED_PARENT/$RUN_KEY-$mode"
+    fi
+    cat >> "$WORK/config.yaml" <<EOF
   remote: { ref_location_parent: "file://$WORKSPACE_PUBLISHED" }
 EOF
-start_orchestrator "$WORK/orch-workspace-location.log"
-wait_mmds_listener
-# Repeat only handoff against named publication, including a second export that
-# must retain the first sandbox's published parent instead of copying it again.
-WORKSPACE_DEFAULT_TEST=named-handoff WORKSPACE_NAMED_PARENT="$WORKSPACE_PUBLISHED" \
-    WORKSPACE_MANIFEST_CONFIG="$WORK/manifest.yaml" MANIFEST_KEY="$MK" \
-    python3 "$SCRIPT_DIR/workspace_handoff.py" "$PORT" "$DOMAIN" "$BIN" "$PROXY_PORT" "$CASE_OUT"
+    start_orchestrator "$WORK/orch-workspace-$mode.log"
+    wait_mmds_listener
+    # Both new checkpoint disk encodings must preserve the first publication's
+    # parents across a second handoff and actual guest reads after source deletion.
+    WORKSPACE_DEFAULT_TEST=named-handoff WORKSPACE_NAMED_PARENT="$WORKSPACE_PUBLISHED" \
+        WORKSPACE_EXPECT_MODE="$mode" WORKSPACE_MANIFEST_CONFIG="$WORK/manifest.yaml" MANIFEST_KEY="$MK" \
+        python3 "$SCRIPT_DIR/workspace_handoff.py" "$PORT" "$DOMAIN" "$BIN" "$PROXY_PORT" "$CASE_OUT"
+    stop_orchestrator
+done
 echo "PASS orchestrator.workspace.sh"

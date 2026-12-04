@@ -147,7 +147,7 @@ func TestPauseSandboxCaptureAndTTLAutoPauseSelection(t *testing.T) {
 			if _, err := o.Pause(context.Background(), sb.ID, apiKey, sandboxcfg.CaptureRequest{Kind: types.CaptureSandbox}); err != nil {
 				t.Fatal(err)
 			}
-			want := []string{"checkpoint", "create", "--json", "--path-id", sb.ID, "--mode", mode, "--run-root", nodepath.SandboxRunRoot(cfg.Paths.RunRoot), "--snapshot=false"}
+			want := []string{"checkpoint", "create", "--json", "--path-id", sb.ID, "--run-root", nodepath.SandboxRunRoot(cfg.Paths.RunRoot), "--snapshot=false"}
 			if got, _ := splitNamedCheckpointArgs(t, readCheckpointArgs(t, argsPath)); !reflect.DeepEqual(got, want) {
 				t.Fatalf("export argv = %#v, want %#v", got, want)
 			}

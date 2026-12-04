@@ -3306,7 +3306,11 @@ func (o *Orchestrator) snapshotLocalWithCheckpointID(ctx context.Context, sb *ty
 	}
 	run := func(checkpointID string) (types.ResumeSource, error) {
 		// Managed capture always creates a checkpoint; Checkpoint controls registration.
-		args := []string{"checkpoint", "create", "--json", "--path-id", sb.ID, "--mode", o.cfg.Checkpoint.Mode, "--run-root", nodepath.SandboxRunRoot(o.cfg.Paths.RunRoot), fmt.Sprintf("--snapshot=%t", request.Kind == types.CaptureSnapshot)}
+		args := []string{"checkpoint", "create", "--json", "--path-id", sb.ID}
+		if request.Kind == types.CaptureSnapshot {
+			args = append(args, "--mode", o.cfg.Checkpoint.Mode)
+		}
+		args = append(args, "--run-root", nodepath.SandboxRunRoot(o.cfg.Paths.RunRoot), fmt.Sprintf("--snapshot=%t", request.Kind == types.CaptureSnapshot))
 		if checkpointID != "" {
 			args = append(args, "--checkpoint", checkpointID)
 		}
@@ -3362,7 +3366,7 @@ func (o *Orchestrator) promote(ctx context.Context, sb *types.Sandbox, source ty
 	if !source.Valid() {
 		return artifact.PublishReport{}, fmt.Errorf("orch: promote %s: invalid resume source", sb.ID)
 	}
-	args := []string{"publish", "--json", "--quiet", "--manifest-config", o.cfg.ManifestConfig}
+	args := []string{"publish", "--json", "--quiet", "--manifest-config", o.cfg.ManifestConfig, "--mode", o.cfg.Checkpoint.Mode}
 	if o.cfg.Checkpoint.Remote.RefLocationParent != "" {
 		// Publication location name: the sandbox's stable identity. The name
 		// is the directory key, so every publication of one logical entity —

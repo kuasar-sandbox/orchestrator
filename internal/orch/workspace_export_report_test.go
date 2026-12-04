@@ -20,7 +20,13 @@ import (
 )
 
 func TestWorkspaceExportTokenAndReportUseSameDisk(t *testing.T) {
+	for _, mode := range []string{"local", "bundle"} {
+		t.Run(mode, func(t *testing.T) { testWorkspaceExportTokenAndReport(t, mode) })
+	}
+}
+func testWorkspaceExportTokenAndReport(t *testing.T, mode string) {
 	o, sb, apiKey := runningWorkspaceFixture(t)
+	o.cfg.Checkpoint.Mode = mode
 	sb.State = types.StatePaused
 	sb.ResumeSource = types.ResumeSource{Kind: types.ResumeSourceSandbox, Ref: "manifest://" + strings.Repeat("e", 64)}
 	if err := o.st.Put(t.Context(), sb); err != nil {
@@ -34,6 +40,17 @@ func TestWorkspaceExportTokenAndReportUseSameDisk(t *testing.T) {
 	out, err := o.ExportWorkspace(t.Context(), sb.ID, apiKey, "project")
 	if err != nil {
 		t.Fatal(err)
+	}
+	var request workspacedisk.Request
+	rawRequest, err := os.ReadFile(file + ".request")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(rawRequest, &request); err != nil {
+		t.Fatal(err)
+	}
+	if request.Operation != "export" || request.Mode != mode {
+		t.Fatalf("workspace publication request: %+v", request)
 	}
 	decoded, err := migrationtoken.OpenWorkspace(migrationtoken.KeyMaterial{APISecret: sb.APISecret, ManifestKey: sb.ManifestKey}, out.Result)
 	if err != nil || decoded.Base != disk.Base || !slices.Equal(decoded.BaseFromRefs, disk.BaseFromRefs) || !slices.Equal(out.DiskRefs, report.DiskRefs) || !slices.Equal(out.RemovedRefs, report.RemovedRefs) || !out.Refs {
@@ -104,7 +121,7 @@ func installWorkspaceResult(t *testing.T, o *Orchestrator, result workspacedisk.
 	}
 	t.Setenv("KS_TEST_WORKSPACE_RESULT", file)
 	nodeCtl := filepath.Join(dir, "node-ctl")
-	if err := os.WriteFile(nodeCtl, []byte("#!/bin/sh\ncat \"$KS_TEST_WORKSPACE_RESULT\"\n"), 0700); err != nil {
+	if err := os.WriteFile(nodeCtl, []byte("#!/bin/sh\ncat > \"$KS_TEST_WORKSPACE_RESULT.request\"\ncat \"$KS_TEST_WORKSPACE_RESULT\"\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
 	o.SetExecutables(configresolve.ExecutablesForNodeCtl(nodeCtl))
