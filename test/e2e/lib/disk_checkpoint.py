@@ -44,7 +44,8 @@ def fence_refs(metadata, report_path, held_path, directory, identity, baseline_p
     checkpoint_id(identity)
     original, report, held = (json.loads(Path(path).read_text()) for path in (metadata, report_path, held_path))
     assert identity != original["checkpoint_id"]
-    assert isinstance(report, dict) and set(report) == {"sandboxRef", "removedRefs"} and report["removedRefs"] == [], report
+    assert isinstance(report, dict) and set(report) == {"checkpointId", "sandboxRef", "removedRefs"}, report
+    assert report["checkpointId"] == identity and report["removedRefs"] == [], report
     match = re.fullmatch(r"file://([0-9a-f]{64}\.sandbox)@digest:([0-9a-f]{64})", report["sandboxRef"])
     assert match, report
     path = Path(directory) / match.group(1)

@@ -579,8 +579,8 @@ CaptureSandbox:
 ```
 
 checkpoint create 返回生产者的实际身份：`--snapshot=true --json` 返回
-`{snapshotRef,sandboxRef,removedRefs}`, `--snapshot=false --json` 返回
-`{sandboxRef,removedRefs}`. capture 的差集为 `[]`. Snapshot Bundle 在同一物理文件
+`{checkpointId,snapshotRef,sandboxRef,removedRefs}`, `--snapshot=false --json` 返回
+`{checkpointId,sandboxRef,removedRefs}`. 节点核对返回的 ID 与请求 UUID 一致。capture 的差集为 `[]`. Snapshot Bundle 在同一物理文件
 中携带 S 和 E 两个 selector. 本地引用保留身份限定符, 只公开 basename; checkpoint
 目录由 owner 派生，属于执行上下文。 适配器先验证完整
 结构化结果, 再原子提交 pausing→paused; Snapshot 保存实际 S/E 对, E-only capture
@@ -912,7 +912,7 @@ conductor 与 task reader 共用 `internal/reflocation` 的 deterministic 解析
 完整的 Snapshot 报告还包含内存引用集合：
 
 ```json
-{"result":"kmt1.…","refs":true,"snapshotRef":"manifest://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","snapshotRefs":["manifest://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],"sandboxRef":"manifest://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","sandboxRefs":["manifest://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],"removedRefs":["file://old.snapshot"]}
+{"result":"kmt1.…","refs":true,"snapshotRef":"manifest://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","snapshotRefs":["manifest://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],"sandboxRef":"manifest://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","sandboxRefs":["manifest://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],"removedRefs":["manifest://cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"]}
 ```
 
 `toTemplate:true` 仅把 `result` 的含义改为对应 `sbx`/`snp` TemplateID。Snapshot 始终

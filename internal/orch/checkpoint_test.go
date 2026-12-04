@@ -597,12 +597,13 @@ if [ -n "${CHECKPOINT_STARTED_FILE:-}" ]; then
     sleep 0.01
   done
 fi
+id=$(sed -n '/^--checkpoint$/{n;p;}' "$CHECKPOINT_ARGS_FILE")
 if [ -n "${CHECKPOINT_STDOUT:-}" ]; then
   printf '%s\n' "$CHECKPOINT_STDOUT"
 elif printf '%s\n' "$@" | grep -qx -- "--snapshot=true"; then
-  printf '%s\n' '{"snapshotRef":"file://produced.snapshot@digest:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","sandboxRef":"file://associated.sandbox@digest:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","removedRefs":[]}'
+  printf '{"checkpointId":"%s","snapshotRef":"file://produced.snapshot@digest:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","sandboxRef":"file://associated.sandbox@digest:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","removedRefs":[]}\n' "$id"
 else
-  printf '%s\n' '{"sandboxRef":"file://associated.sandbox@digest:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","removedRefs":[]}'
+  printf '{"checkpointId":"%s","sandboxRef":"file://associated.sandbox@digest:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","removedRefs":[]}\n' "$id"
 fi
 `
 	if err := os.WriteFile(filepath.Join(dir, config.BinSandboxCtl), []byte(script), 0o755); err != nil {
