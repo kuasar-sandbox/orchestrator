@@ -386,7 +386,7 @@ class DiskCheckpoint(unittest.TestCase):
         metadata.write_text(json.dumps(original))
         identity = disk_checkpoint.fresh_checkpoint_id()
         new_path = self.checkpoint / ("c" * 64 + ".sandbox")
-        report = {"sandboxRef": "file://" + new_path.name + "@digest:" + "d" * 64, "removedRefs": []}
+        report = {"checkpointId": identity, "sandboxRef": "file://" + new_path.name + "@digest:" + "d" * 64, "removedRefs": []}
         fresh = [{"diff_id": diff_id, "id": identity} for diff_id in ("root", "data")]
         held = [{"diff_id": diff_id, "id": IDENTITY} for diff_id in ("root", "data")] + fresh
 
@@ -427,7 +427,8 @@ class DiskCheckpoint(unittest.TestCase):
             held_path.write_text(json.dumps(changed))
             with self.subTest(held=changed), self.assertRaises(AssertionError):
                 validate()
-        for changed in ({**report, "removedRefs": [self.reference]},
+        for changed in ({**report, "checkpointId": original["checkpoint_id"]},
+                        {**report, "removedRefs": [self.reference]},
                         {**report, "sandboxRef": self.reference},
                         {**report, "unexpected": True}):
             prepare()

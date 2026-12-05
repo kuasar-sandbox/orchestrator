@@ -3287,10 +3287,9 @@ func (o *Orchestrator) snapshotLocalWithCheckpointID(ctx context.Context, sb *ty
 	if err != nil {
 		return types.ResumeSource{}, fmt.Errorf("orch: create disk Checkpoint ID: %w", err)
 	}
-	command := "snapshot"
 	kind := types.ResumeSourceSnapshot
 	if request.Kind == types.CaptureSandbox {
-		command, kind = "export", types.ResumeSourceSandbox
+		kind = types.ResumeSourceSandbox
 	}
 	var permit *ctl.HostRetirementPermit
 	if request.Kind == types.CaptureSnapshot {
@@ -3326,20 +3325,20 @@ func (o *Orchestrator) snapshotLocalWithCheckpointID(ctx context.Context, sb *ty
 		cmd.Stdout, cmd.Stderr = &out, &errb
 		inheritSourceOperation(ctx, cmd)
 		if err := cmd.Start(); err != nil {
-			return types.ResumeSource{}, errors.Join(errCaptureNotStarted, fmt.Errorf("orch: start %s %s: %w", command, sb.ID, err))
+			return types.ResumeSource{}, errors.Join(errCaptureNotStarted, fmt.Errorf("orch: start checkpoint create for %s: %w", sb.ID, err))
 		}
 		if err := cmd.Wait(); err != nil {
-			return types.ResumeSource{}, fmt.Errorf("orch: %s %s (mode %s): %w: %s", command, sb.ID, o.cfg.Checkpoint.Mode, err, errb.String())
+			return types.ResumeSource{}, fmt.Errorf("orch: checkpoint create for %s (%s, mode %s): %w: %s", sb.ID, kind, o.cfg.Checkpoint.Mode, err, errb.String())
 		}
-		return decodeCaptureSource(out.Bytes(), kind)
+		return decodeCaptureSource(out.Bytes(), kind, checkpointID)
 	}
 	source, err := run(id.String())
 	return o.recoverCaptureOutcome(ctx, sb, permit, source, err)
 }
 
 // decodeCaptureSource consumes the local E/S pair returned by checkpoint create.
-func decodeCaptureSource(data []byte, kind types.ResumeSourceKind) (types.ResumeSource, error) {
-	report, err := artifact.DecodeCaptureReport(data, artifactRole(kind))
+func decodeCaptureSource(data []byte, kind types.ResumeSourceKind, checkpointID string) (types.ResumeSource, error) {
+	report, err := artifact.DecodeCheckpointCaptureReport(data, artifactRole(kind), checkpointID)
 	if err != nil {
 		return types.ResumeSource{}, fmt.Errorf("orch: %s capture result: %w", kind, err)
 	}

@@ -256,14 +256,27 @@ func (p *buildPipeline) sourceStepsYAML() (map[string]any, error) {
 	if s.SourceSandboxConfig != nil {
 		// --from protects disk projections. flatten --skip-mounts excludes
 		// these private data files from the derived root image.
-		var diskMounts []rtconfig.MountConfig
+		var mounts []rtconfig.MountConfig
+		inherited := make(map[string]bool, len(s.SourceSandboxConfig.Boot.Disks))
 		for _, m := range s.SourceSandboxConfig.Mounts {
 			if m.Type == "disk" {
-				diskMounts = append(diskMounts, m)
+				inherited[m.Source] = true
+				mounts = append(mounts, m)
 			}
 		}
-		if len(diskMounts) > 0 {
-			doc["mounts"] = diskMounts
+		// run --from owns the source E's disk topology. A newly declared
+		// slot has no source device in B. Mask each of its paths for RUN/COPY
+		// so flatten --skip-mounts excludes writes from the derived rootfs.
+		for _, entry := range s.SandboxSpec.WorkspacePlan {
+			if inherited[entry.Name] {
+				continue
+			}
+			for _, mount := range entry.Mounts {
+				mounts = append(mounts, rtconfig.MountConfig{Type: "tmpfs", Target: mount.Path})
+			}
+		}
+		if len(mounts) > 0 {
+			doc["mounts"] = mounts
 		}
 	}
 	if s.SourceSandboxConfig != nil && s.SourceSandboxConfig.Network.Enabled {

@@ -622,8 +622,8 @@ CaptureSandbox:
 ```
 
 Checkpoint creation returns the producer's actual identities: `--snapshot=true --json` returns
-`{snapshotRef,sandboxRef,removedRefs}` and `--snapshot=false --json` returns
-`{sandboxRef,removedRefs}`. Capture removals are `[]`. A Snapshot Bundle carries
+`{checkpointId,snapshotRef,sandboxRef,removedRefs}` and `--snapshot=false --json` returns
+`{checkpointId,sandboxRef,removedRefs}`. The node verifies the returned ID against the requested UUID. Capture removals are `[]`. A Snapshot Bundle carries
 the S and E selectors in the same physical file. Local refs retain their identity
 qualifiers but expose only basenames; the checkpoint directory is execution
 context derived from its owner. The adapter
@@ -1002,7 +1002,7 @@ A complete Sandbox report is:
 A complete Snapshot report also includes its memory reference set:
 
 ```json
-{"result":"kmt1.…","refs":true,"snapshotRef":"manifest://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","snapshotRefs":["manifest://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],"sandboxRef":"manifest://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","sandboxRefs":["manifest://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],"removedRefs":["file://old.snapshot"]}
+{"result":"kmt1.…","refs":true,"snapshotRef":"manifest://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","snapshotRefs":["manifest://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],"sandboxRef":"manifest://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","sandboxRefs":["manifest://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],"removedRefs":["manifest://cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"]}
 ```
 
 For `toTemplate:true`, only the meaning of `result` changes to the corresponding

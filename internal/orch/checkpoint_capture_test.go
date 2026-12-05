@@ -96,6 +96,8 @@ func TestCaptureFailuresDoNotDowngradeOrRetryIndefinitely(t *testing.T) {
 		{name: "unsupported text is not a protocol", firstExit: "1", firstErr: "checkpoint_unsupported", wantAttempts: 1},
 		{name: "malformed successful report", firstOut: "not JSON", wantAttempts: 1},
 		{name: "incomplete successful report", firstOut: `{"snapshotRef":"` + checkpointSnapshotRef + `"}`, wantAttempts: 1},
+		{name: "wrong checkpoint ID", firstOut: strings.ReplaceAll(report, "__CHECKPOINT_ID__", "01900000-0000-7000-8000-000000000001"), wantAttempts: 1},
+		{name: "missing checkpoint ID", firstOut: strings.ReplaceAll(report, `"checkpointId":"__CHECKPOINT_ID__",`, ""), wantAttempts: 1},
 		{name: "trailing report", firstOut: report + `{}`, wantAttempts: 1},
 		{name: "unsupported is not retried", firstExit: "78", nextExit: "78", wantAttempts: 1},
 		{name: "fallback validates full report", firstExit: "78", nextOut: `{"snapshotRef":"` + checkpointSnapshotRef + `"}`, wantAttempts: 1},
@@ -159,12 +161,13 @@ if [ -f "$CAPTURE_TRACE.count" ]; then read -r count < "$CAPTURE_TRACE.count"; f
 count=$((count + 1))
 printf '%s\n' "$count" > "$CAPTURE_TRACE.count"
 printf '%s\n' "$@" > "$CAPTURE_TRACE.$count"
+id=$(sed -n '/^--checkpoint$/{n;p;}' "$CAPTURE_TRACE.$count")
 if [ "$count" = 1 ]; then
-  printf '%s\n' "$CAPTURE_FIRST_STDOUT"
+  printf '%s\n' "$CAPTURE_FIRST_STDOUT" | sed "s/__CHECKPOINT_ID__/$id/g"
   printf '%s\n' "$CAPTURE_FIRST_STDERR" >&2
   exit "${CAPTURE_FIRST_EXIT:-0}"
 fi
-printf '%s\n' "$CAPTURE_NEXT_STDOUT"
+printf '%s\n' "$CAPTURE_NEXT_STDOUT" | sed "s/__CHECKPOINT_ID__/$id/g"
 printf '%s\n' "$CAPTURE_NEXT_STDERR" >&2
 exit "${CAPTURE_NEXT_EXIT:-0}"
 `
@@ -185,7 +188,7 @@ func assertCaptureAttempts(t testing.TB, trace string, want int) {
 
 func captureTestReport(kind types.CaptureKind) (string, types.ResumeSource) {
 	if kind == types.CaptureSnapshot {
-		return fmt.Sprintf(`{"snapshotRef":%q,"sandboxRef":%q,"removedRefs":[]}`, checkpointSnapshotRef, checkpointSandboxRef), types.ResumeSource{Kind: types.ResumeSourceSnapshot, Ref: checkpointSnapshotRef, SandboxRef: checkpointSandboxRef}
+		return fmt.Sprintf(`{"checkpointId":"__CHECKPOINT_ID__","snapshotRef":%q,"sandboxRef":%q,"removedRefs":[]}`, checkpointSnapshotRef, checkpointSandboxRef), types.ResumeSource{Kind: types.ResumeSourceSnapshot, Ref: checkpointSnapshotRef, SandboxRef: checkpointSandboxRef}
 	}
-	return fmt.Sprintf(`{"sandboxRef":%q,"removedRefs":[]}`, checkpointSandboxRef), types.ResumeSource{Kind: types.ResumeSourceSandbox, Ref: checkpointSandboxRef}
+	return fmt.Sprintf(`{"checkpointId":"__CHECKPOINT_ID__","sandboxRef":%q,"removedRefs":[]}`, checkpointSandboxRef), types.ResumeSource{Kind: types.ResumeSourceSandbox, Ref: checkpointSandboxRef}
 }

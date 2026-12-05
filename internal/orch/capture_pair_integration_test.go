@@ -154,7 +154,7 @@ func capturePairResponseForOwner(ctx context.Context, req ctl.Request, kind type
 	if err != nil {
 		return ctl.Response{}, err
 	}
-	result := ctl.Response{Type: ctl.TypeExportDone}
+	result := ctl.Response{Type: ctl.TypeExportDone, CheckpointID: req.CheckpointID}
 	if kind == types.CaptureSnapshot {
 		scfg, err := snapshot.MarshalConfig(&snapshot.Config{Version: 1, SandboxRef: eRef})
 		if err != nil {
