@@ -515,7 +515,10 @@ class DiskCheckpoint(unittest.TestCase):
     def test_exact_capture_gate_checks_uuid_and_every_remaining_argument(self):
         log = self.root / "capture.jsonl"
         for command in ("snapshot", "export"):
-            expected = ["checkpoint", "create", "--json", "--path-id", "fixture", "--mode", "local", "--snapshot=" + str(command == "snapshot").lower()]
+            expected = ["checkpoint", "create", "--json", "--path-id", "fixture"]
+            if command == "snapshot":
+                expected += ["--mode", "local"]
+            expected.append("--snapshot=" + str(command == "snapshot").lower())
             env = {**os.environ, "SNAPSHOT_ARGV_LOG": str(log), "EXPORT_ARGV_LOG": str(log)}
             def check(args):
                 log.write_text(json.dumps(args) + "\n")
@@ -525,6 +528,8 @@ class DiskCheckpoint(unittest.TestCase):
             correct = [*expected, "--checkpoint", IDENTITY]
             passed = check(correct)
             self.assertEqual(passed.returncode, 0, passed.stderr)
+            if command == "export":
+                self.assertNotEqual(check(correct + ["--mode", "local"]).returncode, 0)
             for wrong in (expected, correct + ["--unexpected"], correct + ["--checkpoint", IDENTITY],
                           [*expected, "--checkpoint", IDENTITY.upper()],
                           [*expected, "--checkpoint", IDENTITY.replace("-7abc-", "-4abc-")]):

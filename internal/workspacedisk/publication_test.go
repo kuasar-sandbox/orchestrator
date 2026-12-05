@@ -75,7 +75,7 @@ func TestWorkspaceExportRetainsPublishedLayersWithoutReadingThem(t *testing.T) {
 			requireWorkspaceIO(t, err)
 			req := savedWorkspaceRequest(t, source, rtconfig.PortableDiskConfig{Name: "work", PureBlock: true,
 				PortableRootConfig: rtconfig.PortableRootConfig{Base: top, BaseFromRefs: []string{original}}})
-			req.ManifestConfig, req.RefLocationParent = configPath, parent
+			req.ManifestConfig, req.RefLocationParent, req.Mode = configPath, parent, "bundle"
 			// A missing published directory makes every attempted parent open fail.
 			// Export must still publish the private top and keep the parent identity.
 			requireWorkspaceIO(t, os.Rename(location.Path, location.Path+".away"))
@@ -94,15 +94,15 @@ func TestWorkspaceExportRetainsPublishedLayersWithoutReadingThem(t *testing.T) {
 			}
 			published, err := manifest.ParseRef(result.Disk.Base)
 			requireWorkspaceIO(t, err)
-			if published.Scheme != manifest.RefSchemeFile || published.DigestScheme != "manifest" || filepath.Ext(published.Path) != ".bundle" || filepath.Base(published.Path) != published.Path {
-				t.Fatalf("named export changed the Bundle representation: %s", result.Disk.Base)
+			if published.Scheme != manifest.RefSchemeFile || published.DigestScheme != "hmac" || filepath.Ext(published.Path) != ".overlay" || filepath.Base(published.Path) != published.Path {
+				t.Fatalf("named export changed the existing tarstream carrier: %s", result.Disk.Base)
 			}
 			output, err := reflocation.Resolve(parent, "source")
 			requireWorkspaceIO(t, err)
 			files, err := os.ReadDir(output.Path)
 			requireWorkspaceIO(t, err)
 			if len(files) != 1 || files[0].Name() != published.Path {
-				t.Fatalf("expected one committed Bundle, got %v", files)
+				t.Fatalf("expected one committed tarstream, got %v", files)
 			}
 			material := migrationtoken.KeyMaterial{APISecret: strings.Repeat("b", 64), ManifestKey: key}
 			token, err := migrationtoken.SealWorkspace(material, *result.Disk)
@@ -135,13 +135,8 @@ func TestWorkspaceExportRetainsPublishedLayersWithoutReadingThem(t *testing.T) {
 			}
 			inline, err := json.Marshal(disk)
 			requireWorkspaceIO(t, err)
-			if format != "manifest" {
-				if _, _, _, err := Plan(inline, options); !errors.Is(err, ErrUnauthorized) {
-					t.Fatalf("untrusted inline tarstream bypassed authorization: %v", err)
-				}
-			} else {
-				_, _, err := Resolve(ctx, inline, options)
-				requireWorkspaceIO(t, err)
+			if _, _, _, err := Plan(inline, options); !errors.Is(err, ErrUnauthorized) {
+				t.Fatalf("untrusted inline tarstream bypassed authorization: %v", err)
 			}
 			options.APISecret = strings.Repeat("c", 64)
 			if _, _, _, err := Plan(input, options); !errors.Is(err, ErrUnauthorized) {

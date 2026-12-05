@@ -169,7 +169,7 @@ func (a *workspaceArchive) inventory(ctx context.Context, plan []workspace.Entry
 }
 
 func (a *workspaceArchive) publish(guard context.Context, request Request, name string) (artifact.DiskExportResult, error) {
-	req := artifact.PublishDiskRequest{Source: artifact.FrozenPublishSource{Reference: a.ref, Directory: a.dir, DiskName: name}, RefLocations: a.locations, Target: artifact.PublicationTarget{Kind: artifact.PublicationStore}}
+	req := artifact.PublishDiskRequest{Mode: request.Mode, Source: artifact.FrozenPublishSource{Reference: a.ref, Directory: a.dir, DiskName: name}, RefLocations: a.locations, Target: artifact.PublicationTarget{Kind: artifact.PublicationStore}}
 	parent := request.RefLocationParent
 	publication := reflocation.PublicationName(request.Publication)
 	if parent != "" {
