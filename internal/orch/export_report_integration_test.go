@@ -46,6 +46,8 @@ func TestExportPublicationCLIAPI(t *testing.T) {
 						ctx := context.Background()
 						dir := t.TempDir()
 						o := migrationOrchestrator(t, dir, []byte("runtime"))
+						// This fixture bypasses the config loader; use its actual node default.
+						o.cfg.Checkpoint.Mode = "local"
 						// The source basename uses checkpoint context; relative node
 						// configuration must still use the conductor's original cwd.
 						configPath := filepath.Join(dir, "manifest.yaml")
@@ -192,8 +194,8 @@ func TestExportPublicationCLIAPI(t *testing.T) {
 						if portable && (result.Refs || result.RemovedRefs != nil || result.SnapshotRefs != nil || result.SandboxRefs != nil) {
 							t.Fatalf("portable removals=%v", result.RemovedRefs)
 						}
-						if !portable && (!result.Refs || len(result.RemovedRefs) == 0 || len(result.SandboxRefs) == 0) {
-							t.Fatal("local roots not reported")
+						if !portable && (!result.Refs || result.RemovedRefs == nil || len(result.RemovedRefs) != 0 || len(result.SandboxRefs) == 0) {
+							t.Fatal("publication roots missing or private sources reported as remote removals")
 						}
 						if strings.Contains(response.Body.String(), dir) {
 							t.Fatal("private directories in result")

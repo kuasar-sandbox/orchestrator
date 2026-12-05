@@ -149,7 +149,7 @@ func TestPauseSandboxCaptureAndTTLAutoPauseSelection(t *testing.T) {
 				t.Fatal(err)
 			}
 			checkpointDir := filepath.Join(sb.BaseDir, "checkpoint")
-			want := []string{"export", "--json", "--path-id", sb.ID, "--output", checkpointDir, "--mode", mode, "--run-root", nodepath.SandboxRunRoot(cfg.Paths.RunRoot)}
+			want := []string{"export", "--json", "--path-id", sb.ID, "--output", checkpointDir, "--run-root", nodepath.SandboxRunRoot(cfg.Paths.RunRoot)}
 			if got, _ := splitNamedCheckpointArgs(t, readCheckpointArgs(t, argsPath)); !reflect.DeepEqual(got, want) {
 				t.Fatalf("export argv = %#v, want %#v", got, want)
 			}

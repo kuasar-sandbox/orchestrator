@@ -73,7 +73,11 @@ func TestCapturePairCLIToPausedDatabase(t *testing.T) {
 							done <- err
 							return
 						}
-						if req.Mode != mode || req.Upload || req.ResumeAfter {
+						wantMode := ""
+						if kind == types.CaptureSnapshot {
+							wantMode = mode
+						}
+						if req.Mode != wantMode || req.Upload || req.ResumeAfter {
 							done <- fmt.Errorf("capture request=%+v", req)
 							return
 						}

@@ -72,9 +72,9 @@ assert_phase_history "$P2_BID" c - P2
 assert_build_finalized "$P2_BID" P2
 echo "==> PASS: P2 graph is located S → located EΔ → manifest://IMG; local mode emitted role-specific tarstreams"
 
-restart_conductor bundle true
+restart_conductor local true
 
-# Under remote.manifest=true, every image-class result is a single-root
+# Even with checkpoint.mode=local, remote.manifest=true keeps ImageClass as a single-root
 # Manifest Bundle in its actual publication location. None of these Builds may
 # add a Manifest-store root, including Phase A import and Phase-C boot setup.
 echo "==> P3: parent + remote.manifest=true, fromImage → IMG Bundle"
@@ -123,6 +123,8 @@ assert_phase_history "$P4_BID" - b P4
 assert_phase_history "$P4_BID" - c P4
 assert_build_finalized "$P4_BID" P4
 echo "==> PASS: P4 directly assembled and published a sandbox-root Bundle, with no IMG Manifest or complete E staging"
+
+restart_conductor bundle true
 
 echo "==> P5: parent + remote.manifest=true + bundle, fromImage → sandbox/memory"
 P5_MANIFESTS_BEFORE=$(manifest_count)

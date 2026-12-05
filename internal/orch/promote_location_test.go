@@ -330,3 +330,31 @@ func TestPromoteRepublishReusesName(t *testing.T) {
 		t.Fatalf("re-export changed the publication argv:\nfirst:  %q\nsecond: %q", first, second)
 	}
 }
+
+func TestPromoteForwardsConfiguredMode(t *testing.T) {
+	for _, mode := range []string{"local", "bundle"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			o, cfg, argsPath := promoteLocationOrchestrator(t, dir)
+			cfg.Checkpoint.Mode = mode
+			mk := strings.Repeat("7", 64)
+			_, apiKey := defaultTestCredentials(t, mk)
+			sid := "mode-publication"
+			sb := migrationSandbox(t, dir, sid, mk, makeLocalSnapshot(t, dir, sid))
+			if err := o.st.Put(t.Context(), sb); err != nil {
+				t.Fatal(err)
+			}
+			o.cache(sb)
+			if _, err := o.exportSandboxTokenForTest(t.Context(), apiKey, sid, true, true); err != nil {
+				t.Fatal(err)
+			}
+			args, err := os.ReadFile(argsPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(args), "--mode "+mode+" ") {
+				t.Fatalf("configured mode missing from promote: %s", args)
+			}
+		})
+	}
+}
