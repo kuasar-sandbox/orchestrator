@@ -456,7 +456,7 @@ Register-time `builder.target` 明确三种结果：`{kind:"image"}`、
 冷启动 C 并捕获 Snapshot。run-builder 读取来源 E 时，继承的 workspace 要求注册时已显式选择 Sandbox 目标。带 workspace 的构建省略目标会报错。无 workspace 的构建省略目标时，任一有效 start/ready 命令非空即生成内存 Sandbox，否则生成 Image。有效命令包括来源 E 的默认值。
 
 来源统一先收敛为 image 或 cold Sandbox E，再由 A/B 得到本次 Build 的顶层 image。
-Build 从不恢复来源 Snapshot S 的 memory/VMM 状态；S 只用于找到它的 E。RUN/COPY 输出扁平化的根镜像。最终 Sandbox 保留目标磁盘的初始内容，包括继承的原生数据盘。步骤对挂载盘的写入只存在于 B 的私有写层。最终 S 与本次构建的 E 配对。
+Build 从不恢复来源 Snapshot S 的 memory/VMM 状态；S 只用于找到它的 E。RUN/COPY 输出扁平化的根镜像。最终 Sandbox 保留目标磁盘的初始内容，包括继承的原生数据盘。步骤对挂载盘的写入只存在于 B 的私有写层。从 E 派生沙箱时，阶段 B 为新声明的空 slot 路径挂载临时文件系统。RUN 和 COPY 可以写入这些路径，扁平化根镜像时会排除其中的内容，发布的 slot 保持未绑定。最终 S 与本次构建的 E 配对。
 
 A/B/C 沙箱使用单层 v3 可写盘，不传 `--enable-checkpoint`。
 Build 不使用业务 pause/resume，因此导入、构建步骤及最终模板准备无需承担版本化后端的

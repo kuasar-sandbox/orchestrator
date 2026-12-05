@@ -163,6 +163,8 @@ def build_steps(source_template=image, pending_default=False, memory=False):
             "cpuCount": cpu, "memoryMB": 6144},
             headers={**headers, "X-Kuasar-Sandbox-Workspace": json.dumps(declared(1, {"disk": {}}))},
             status=400)
+    headers["X-Kuasar-Sandbox-Workspace"] = json.dumps([
+        {"name": "added", "mounts": [{"path": "/added-workspace"}], "slot": {}}])
     if memory:
         # /c-once is in the rootfs. A later cold launch must NOT recreate a
         # missing Workspace marker, so E independently proves C disk capture.
@@ -177,6 +179,8 @@ def build_steps(source_template=image, pending_default=False, memory=False):
     else:
         steps = [{"type": "RUN", "args": ["test $(cat /data/original) = inherited; echo first > /data/build-only; echo root > /workspace-step"]},
                  {"type": "RUN", "args": ['test "$(cat /data/build-only)" = first; echo second >> /workspace-step']}]
+    steps.append({"type": "RUN", "args": [
+        "mkdir -p /added-workspace && echo phase-b > /added-workspace/build-only"]})
     request("POST", f"/v2/templates/{tid}/builds/{bid}", {"fromTemplate": source_template, "steps": steps}, status=202)
     deadline = time.monotonic() + 480
     while time.monotonic() < deadline:
@@ -199,8 +203,15 @@ def build_steps(source_template=image, pending_default=False, memory=False):
         assert runtime, info
         templates.append("bare-sbx-" + base64.urlsafe_b64encode(runtime.encode()).decode().rstrip("="))
     for template in templates:
-        child = create(template, None, "workspace-build-" + ("S" if "-snp-" in template else "E"), 1)
+        child = create(template, None, "workspace-build-" + ("S" if "-snp-" in template else "E"), 2)
         guest(child, 'test "$(head -1 /workspace-step)" = root; test ! -e /data/build-only')
+        assert states(child)["added"]["state"] == "unattached"
+        # A non-recursive bind of / exposes the flattened root below the slot's
+        # mount. Checking the visible slot alone would mask a leaked B marker.
+        guest(child, 'view=$(mktemp -d); mount -o bind / "$view"; '
+                     "trap 'umount \"$view\"; rmdir \"$view\"' EXIT; "
+                     'test "$(head -1 "$view/workspace-step")" = root; '
+                     'test ! -e "$view/added-workspace/build-only"')
         if pending_default:
             assert states(child)["project"]["state"] == "unattached"
         else:
