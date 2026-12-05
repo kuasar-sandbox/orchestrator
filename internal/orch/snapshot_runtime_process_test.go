@@ -81,6 +81,13 @@ func TestSnapshotRuntimeHelperAllowsOutputDrainWithinDeadline(t *testing.T) {
 
 func TestImportAdmissionDeadlineClosesInheritedHelperPipes(t *testing.T) {
 	fixture := newClusterConnectFixture(t)
+	// The accepted E-only request starts a real async launch in this fixture.
+	// Keep it at a modeled network boundary until lifecycle cleanup cancels it.
+	blocker := &blockingClusterConnectVS{
+		started:  make(chan struct{}),
+		returned: make(chan struct{}),
+	}
+	fixture.o.vs = blocker
 	pidFile := filepath.Join(t.TempDir(), "pipe-holder.pid")
 	quote := "'" + strings.ReplaceAll(pidFile, "'", "'\"'\"'") + "'"
 	installSnapshotRuntimeHelperScript(t, fixture.o,
@@ -132,5 +139,10 @@ func TestImportAdmissionDeadlineClosesInheritedHelperPipes(t *testing.T) {
 	next.Memory = resumeMemoryOption(false)
 	if ack := fixture.o.HandleCommand(context.Background(), next); ack.Status != routesync.AckAccepted {
 		t.Fatalf("subsequent E-only command was blocked: %+v", ack)
+	}
+	select {
+	case <-blocker.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("accepted E-only command did not schedule asynchronous resume")
 	}
 }
