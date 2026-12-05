@@ -18,6 +18,7 @@ import (
 )
 
 type workspaceArchive struct {
+	mode       string
 	storage    *artifact.ProcessStorage
 	root       fetch.Stream
 	ref        string
@@ -35,7 +36,7 @@ func (a *workspaceArchive) close() error {
 // The row's E reference is committed together with its S. Select it directly
 // so listing and publishing never fetch guest memory, even from an S/E pair.
 func openArchive(ctx context.Context, req Request, key string) (_ *workspaceArchive, retErr error) {
-	a := &workspaceArchive{ref: req.Source, dir: req.SourceDir, parent: req.RefLocationParent, locations: rtconfig.RefLocations{}}
+	a := &workspaceArchive{mode: req.Mode, ref: req.Source, dir: req.SourceDir, parent: req.RefLocationParent, locations: rtconfig.RefLocations{}}
 	add := func(ref string) error {
 		return AddLocation(a.locations, req.RefLocationParent, ref)
 	}
@@ -169,7 +170,7 @@ func (a *workspaceArchive) inventory(ctx context.Context, plan []workspace.Entry
 }
 
 func (a *workspaceArchive) publish(guard context.Context, request Request, name string) (artifact.DiskExportResult, error) {
-	req := artifact.ExportDiskRequest{SourceRef: a.ref, SourceDir: a.dir, DiskName: name, RefLocations: a.locations, Upload: true}
+	req := artifact.ExportDiskRequest{Mode: a.mode, SourceRef: a.ref, SourceDir: a.dir, DiskName: name, RefLocations: a.locations, Upload: true}
 	parent := request.RefLocationParent
 	publication := reflocation.PublicationName(request.Publication)
 	if parent != "" {

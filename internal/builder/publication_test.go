@@ -134,7 +134,7 @@ func TestPublishCheckpointArtifactArgsManifestStore(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []string{
-		"publish", "--json", "--quiet", "--manifest-config", "/etc/flatten/manifest.yaml",
+		"publish", "--json", "--quiet", "--manifest-config", "/etc/flatten/manifest.yaml", "--mode", "local",
 		"--ref-location", "source-image=file:///mnt/source", "/work/build.snapshot",
 	}
 	if !reflect.DeepEqual(args, want) {
@@ -174,4 +174,21 @@ func indexOf(list []string, want string) int {
 		}
 	}
 	return -1
+}
+
+func TestCheckpointPublicationModeIsForwardedForBothTargets(t *testing.T) {
+	for _, mode := range []string{"local", "bundle"} {
+		for _, target := range []CheckpointClassPublicationTarget{CheckpointClassManifestStore, CheckpointClassRefLocation} {
+			spec := publicationSpec("file:///mnt/shared", true)
+			spec.CheckpointMode = mode
+			args, err := publishCheckpointArtifactArgs(spec, target, "/input/mixed.snapshot")
+			if err != nil {
+				t.Fatal(err)
+			}
+			i := indexOf(args, "--mode")
+			if i < 0 || args[i+1] != mode || args[len(args)-1] != "/input/mixed.snapshot" {
+				t.Fatalf("argv: %v", args)
+			}
+		}
+	}
 }

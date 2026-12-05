@@ -401,8 +401,8 @@ E_LOCAL_EXPORT_CALL=$(export_argv_count)
 code=$(req POST "/sandboxes/$SID/pause" "$AK" '{"memory":false}')
 [ "$code" = "204" ] || { cat "$WORK/resp.body"; fail "local Sandbox E pause=$code (want 204)"; }
 assert_export_argv "$E_LOCAL_EXPORT_CALL" \
-    export --json --path-id "$SID" --output "$CHECKPOINT_ROOT/$SID/checkpoint" --mode local --run-root "$EXECUTE_RUN_ROOT/sandboxes" \
-    || fail "Pause(memory=false) did not execute sandbox-ctl export in local mode"
+    export --json --path-id "$SID" --output "$CHECKPOINT_ROOT/$SID/checkpoint" --run-root "$EXECUTE_RUN_ROOT/sandboxes" \
+    || fail "Pause(memory=false) did not create a disk checkpoint"
 E_LOCAL="$CHECKPOINT_ROOT/$SID/checkpoint/$SID.sandbox"
 [ -e "$E_LOCAL" ] || fail "Pause(memory=false) did not create $E_LOCAL"
 checkpoint_pair "$SID" sandbox "$E_LOCAL" >/dev/null \
@@ -540,7 +540,7 @@ done
 [ -n "$AUTO_E_PAUSED" ] || fail "autoPauseMemory=false TTL did not pause"
 wait_paused_cleanup "$SID" || fail "TTL paused runtime ownership did not durably clear"
 assert_export_argv "$AUTO_E_TTL_CALL" \
-    export --json --path-id "$SID" --output "$CHECKPOINT_ROOT/$SID/checkpoint" --mode local --run-root "$EXECUTE_RUN_ROOT/sandboxes" \
+    export --json --path-id "$SID" --output "$CHECKPOINT_ROOT/$SID/checkpoint" --run-root "$EXECUTE_RUN_ROOT/sandboxes" \
     || fail "autoPauseMemory=false TTL did not capture Sandbox E"
 python3 - "$WORK/lib/node-ctl.db" "$SID" <<'PY' \
     || fail "autoPauseMemory=false TTL durable source is incorrect"

@@ -46,6 +46,8 @@ func TestExportPublicationCLIAPI(t *testing.T) {
 						ctx := context.Background()
 						dir := t.TempDir()
 						o := migrationOrchestrator(t, dir, []byte("runtime"))
+						// This fixture bypasses the config loader; use its actual node default.
+						o.cfg.Checkpoint.Mode = "local"
 						// The source basename uses checkpoint context; relative node
 						// configuration must still use the conductor's original cwd.
 						configPath := filepath.Join(dir, "manifest.yaml")

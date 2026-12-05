@@ -21,6 +21,12 @@ import (
 )
 
 func TestWorkspaceSavedDiskHandoff(t *testing.T) {
+	for _, mode := range []string{"local", "bundle"} {
+		t.Run(mode, func(t *testing.T) { testWorkspaceSavedDiskHandoff(t, mode) })
+	}
+}
+
+func testWorkspaceSavedDiskHandoff(t *testing.T, mode string) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	key := strings.Repeat("a", 64)
@@ -32,7 +38,14 @@ func TestWorkspaceSavedDiskHandoff(t *testing.T) {
 	if err := os.WriteFile(configPath, []byte("chunker: {mode: fixed, fixed: {size: 4KiB}}\ncrypto: {chunk: aes, manifest: aes}\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	sink := snapshot.NewFileSink(source, "owner", nil, false, nil)
+	var sink snapshot.ArtifactSink = snapshot.NewFileSink(source, "owner", nil, false, nil)
+	if mode == "bundle" {
+		storage, err := Storage(configPath, key)
+		requireWorkspaceIO(t, err)
+		defer storage.Close()
+		sink, err = snapshot.NewBundleSink(ctx, source, "owner", storage.ManifestConfig(), storage.CustomerKeyFunc(), nil)
+		requireWorkspaceIO(t, err)
+	}
 	defer sink.Close()
 	data := bytes.Repeat([]byte{0x31}, 8192)
 	base, _, err := sink.AbsorbOverlay(ctx, bytes.NewReader(data), nil)
@@ -61,6 +74,11 @@ func TestWorkspaceSavedDiskHandoff(t *testing.T) {
 	if err = sink.CommitSandbox(ctx, ref, path); err != nil {
 		t.Fatal(err)
 	}
+	if mode == "bundle" {
+		selected, err := manifest.ParseRef(ref)
+		requireWorkspaceIO(t, err)
+		ref = (manifest.Ref{Scheme: manifest.RefSchemeFile, Path: selected.Path + ".bundle", DigestScheme: "manifest", Digest: selected.Path}).String()
+	}
 	req := Request{Operation: "list", Source: ref, SourceDir: source, ManifestConfig: configPath, RefLocationParent: "file://" + filepath.Join(dir, "node-a"), Publication: "sandbox-a"}
 	t.Run("ordinary disk without a Workspace view", func(t *testing.T) {
 		ordinaryConfig := cfg
@@ -73,8 +91,10 @@ func TestWorkspaceSavedDiskHandoff(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		ordinarySink := snapshot.NewFileSink(source, "ordinary", nil, false, nil)
+		defer ordinarySink.Close()
 		r := req
-		r.Source, _, err = sink.AbsorbSandbox(ctx, e)
+		r.Source, _, err = ordinarySink.AbsorbSandbox(ctx, e)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -107,12 +127,20 @@ func TestWorkspaceSavedDiskHandoff(t *testing.T) {
 		t.Fatal(err)
 	}
 	req.Name = "work"
+	req.Mode = "bundle"
+	if mode == "bundle" {
+		req.Mode = "local"
+	}
 	result, err := execute(ctx, req, key)
 	if err != nil {
 		t.Fatal(err)
 	}
 	d := *result.Disk
-	if strings.Contains(d.Base, dir) || !strings.Contains(d.Base, ".bundle@manifest:") || !strings.HasSuffix(d.Base, "@location:sandbox-a") {
+	carrier := ".overlay@hmac:"
+	if mode == "bundle" {
+		carrier = ".bundle@manifest:"
+	}
+	if strings.Contains(d.Base, dir) || !strings.Contains(d.Base, carrier) || !strings.HasSuffix(d.Base, "@location:sandbox-a") {
 		t.Fatal(d)
 	}
 	m := migrationtoken.KeyMaterial{APISecret: strings.Repeat("b", 64), ManifestKey: key}
@@ -133,13 +161,13 @@ func TestWorkspaceSavedDiskHandoff(t *testing.T) {
 		t.Fatal(got, err)
 	}
 	inline, _ := json.Marshal(d)
-	if _, _, err := Resolve(ctx, inline, opt); err != nil {
-		t.Fatal(err)
+	if _, _, err := Resolve(ctx, inline, opt); (mode == "bundle" && err != nil) || (mode == "local" && !errors.Is(err, ErrUnauthorized)) {
+		t.Fatal("inline authorization changed", err)
 	}
 	invalid := opt
 	invalid.ManifestKey = strings.Repeat("c", 64)
 	if _, _, err := Resolve(ctx, inline, invalid); !errors.Is(err, ErrUnauthorized) {
-		t.Fatal("another tenant accessed bundle", err)
+		t.Fatal("another tenant accessed artifact", err)
 	}
 	for i := 0; i < 2; i++ {
 		st, err := Storage(configPath, key)

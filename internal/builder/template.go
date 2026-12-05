@@ -321,9 +321,8 @@ func udsHTTP(uds string) *http.Client {
 // --- finale: checkpoint publication -----------------------------------------
 
 func (p *buildPipeline) publishSnapshot(bundle string) (string, error) {
-	// Bundle mode preserves snapshot.cfg and any already-portable located image
-	// Bundle reference. Local mode rewrites only the checkpoint-class graph into
-	// role-specific tarstreams before applying the same checkpoint destination.
+	// Sandboxer applies mode only to new payloads and preserves each existing
+	// artifact carrier, including mixed E/S. ImageClass has its own publisher.
 	p.progress("publishing template checkpoint snapshot")
 	args, err := publishCheckpointArtifactArgs(p.spec, p.publication.CheckpointClassTarget, bundle)
 	if err != nil {
@@ -348,7 +347,11 @@ func (p *buildPipeline) publishSnapshot(bundle string) (string, error) {
 // one build converges on one directory where content-addressed files
 // accumulate as versions.
 func publishCheckpointArtifactArgs(spec *configsock.BuildSpec, target CheckpointClassPublicationTarget, artifact string) ([]string, error) {
-	args := []string{"publish", "--json", "--quiet", "--manifest-config", spec.Paths.ManifestConfig}
+	mode := spec.CheckpointMode
+	if mode == "" {
+		mode = "local"
+	}
+	args := []string{"publish", "--json", "--quiet", "--manifest-config", spec.Paths.ManifestConfig, "--mode", mode}
 	switch target {
 	case CheckpointClassManifestStore:
 	case CheckpointClassRefLocation:

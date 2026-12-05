@@ -16,7 +16,6 @@ import (
 	"github.com/kuasar-sandbox/orchestrator/internal/migrationtoken"
 	"github.com/kuasar-sandbox/orchestrator/internal/reflocation"
 	"github.com/kuasar-sandbox/orchestrator/internal/workspace"
-	"github.com/kuasar-sandbox/sandboxer/pkg/artifact"
 	rtconfig "github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/sandbox"
 	"github.com/kuasar-sandbox/sandboxer/pkg/sandboxfile"
@@ -75,7 +74,7 @@ func TestWorkspaceExportRetainsPublishedLayersWithoutReadingThem(t *testing.T) {
 			requireWorkspaceIO(t, err)
 			req := savedWorkspaceRequest(t, source, rtconfig.PortableDiskConfig{Name: "work", PureBlock: true,
 				PortableRootConfig: rtconfig.PortableRootConfig{Base: top, BaseFromRefs: []string{original}}})
-			req.ManifestConfig, req.RefLocationParent = configPath, parent
+			req.ManifestConfig, req.RefLocationParent, req.Mode = configPath, parent, "bundle"
 			// A missing published directory makes every attempted parent open fail.
 			// Export must still publish the private top and keep the parent identity.
 			requireWorkspaceIO(t, os.Rename(location.Path, location.Path+".away"))
@@ -87,22 +86,20 @@ func TestWorkspaceExportRetainsPublishedLayersWithoutReadingThem(t *testing.T) {
 			if err := result.ValidateExport(); err != nil {
 				t.Fatalf("incomplete upload report: %v", err)
 			}
-			oldTop, err := artifact.PublicRef(top)
-			requireWorkspaceIO(t, err)
-			if !slices.Contains(result.Report.DiskRefs, original) || !slices.Contains(result.Report.RemovedRefs, oldTop) || slices.Contains(result.Report.RemovedRefs, original) {
+			if !slices.Contains(result.Report.DiskRefs, original) || result.Report.RemovedRefs == nil || len(result.Report.RemovedRefs) != 0 {
 				t.Fatalf("upload report lost retained parent or known delta: %+v", result.Report)
 			}
 			published, err := manifest.ParseRef(result.Disk.Base)
 			requireWorkspaceIO(t, err)
-			if published.Scheme != manifest.RefSchemeFile || published.DigestScheme != "manifest" || filepath.Ext(published.Path) != ".bundle" || filepath.Base(published.Path) != published.Path {
-				t.Fatalf("named export changed the Bundle representation: %s", result.Disk.Base)
+			if published.Scheme != manifest.RefSchemeFile || published.DigestScheme != "hmac" || filepath.Ext(published.Path) != ".overlay" || filepath.Base(published.Path) != published.Path {
+				t.Fatalf("named export changed the existing tarstream carrier: %s", result.Disk.Base)
 			}
 			output, err := reflocation.Resolve(parent, "source")
 			requireWorkspaceIO(t, err)
 			files, err := os.ReadDir(output.Path)
 			requireWorkspaceIO(t, err)
 			if len(files) != 1 || files[0].Name() != published.Path {
-				t.Fatalf("expected one committed Bundle, got %v", files)
+				t.Fatalf("expected one committed tarstream, got %v", files)
 			}
 			material := migrationtoken.KeyMaterial{APISecret: strings.Repeat("b", 64), ManifestKey: key}
 			token, err := migrationtoken.SealWorkspace(material, *result.Disk)
@@ -135,13 +132,8 @@ func TestWorkspaceExportRetainsPublishedLayersWithoutReadingThem(t *testing.T) {
 			}
 			inline, err := json.Marshal(disk)
 			requireWorkspaceIO(t, err)
-			if format != "manifest" {
-				if _, _, _, err := Plan(inline, options); !errors.Is(err, ErrUnauthorized) {
-					t.Fatalf("untrusted inline tarstream bypassed authorization: %v", err)
-				}
-			} else {
-				_, _, err := Resolve(ctx, inline, options)
-				requireWorkspaceIO(t, err)
+			if _, _, _, err := Plan(inline, options); !errors.Is(err, ErrUnauthorized) {
+				t.Fatalf("untrusted inline tarstream bypassed authorization: %v", err)
 			}
 			options.APISecret = strings.Repeat("c", 64)
 			if _, _, _, err := Plan(input, options); !errors.Is(err, ErrUnauthorized) {

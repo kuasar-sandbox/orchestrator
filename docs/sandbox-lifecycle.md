@@ -609,7 +609,7 @@ and a positive-integer quota constraint, preserving rows, parents, foreign keys,
 indexes and triggers. Export/delete consumes only the selected ID, retaining it
 on failure. Name removal frees quota first; descendant dependencies retain backends.
 
-checkpoint.mode accepts local/bundle for both CaptureKinds:
+Checkpoint mode is local|bundle. Only memory checkpoint creation receives mode; disk checkpoint creation pins versions without generating a payload:
 
 ```text
 CaptureSnapshot:
@@ -618,7 +618,7 @@ CaptureSnapshot:
   -> ResumeSource{kind:snapshot, ref:<actual S basename + identity>, sandboxRef:<actual E basename + identity>}
 
 CaptureSandbox:
-  sandbox-ctl export --json --path-id <sid> --output <dir> --mode <local|bundle> \
+  sandbox-ctl export --json --path-id <sid> --output <dir> \
     --run-root <run-root> --checkpoint <UUID-v7>
   -> ResumeSource{kind:sandbox, ref:<actual E basename + identity>, sandboxRef:""}
 ```
@@ -654,6 +654,8 @@ outcome preserves the retirement intent. Ordinary synchronous failure keeps its
 existing exact-run rollback/result behavior. No failed capture publishes a partial
 S/E pair or silently changes a memory snapshot into a disk-only source.
 
+The node forwards mode uniformly to promote, Builder checkpoint publication and Workspace export. Sandboxer preserves existing E/S carriers independently and uses mode only for new file payloads. ImageClass keeps its explicit Store/Bundle policy.
+
 <a id="local-disk-checkpoints"></a>
 
 ### Local disk Checkpoints
@@ -667,8 +669,7 @@ tenant option. Build stages use single-layer writable disks without this flag ([
 Each actual named capture generates a fresh UUID v7 shared by the root and all
 writable data disks. UUID generation failure stops before starting the capture
 command. Repeated requests that do not capture again create no new version.
-`checkpoint.mode` still selects local or Bundle output, and `memory`, `merge_ref`
-and `drop_caches` retain their own meanings. E records fixed disk versions in
+`checkpoint.mode` selects the new memory carrier at capture and new disk payload carriers at publication; existing carriers are inherited. `memory`, `merge_ref` and `drop_caches` retain their own meanings. E records fixed disk versions in
 `checkpoint.json`; the ordinary disk payload is not copied during this capture.
 
 Old running instances are not converted in place. Only sandbox-ctl's explicit
@@ -1012,7 +1013,7 @@ A complete Sandbox report is:
 A complete Snapshot report also includes its memory reference set:
 
 ```json
-{"result":"kmt1.…","refs":true,"snapshotRef":"manifest://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","snapshotRefs":["manifest://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],"sandboxRef":"manifest://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","sandboxRefs":["manifest://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],"removedRefs":["file://old.snapshot"]}
+{"result":"kmt1.…","refs":true,"snapshotRef":"manifest://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","snapshotRefs":["manifest://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],"sandboxRef":"manifest://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","sandboxRefs":["manifest://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],"removedRefs":["file://old.snapshot@location:old"]}
 ```
 
 For `toTemplate:true`, only the meaning of `result` changes to the corresponding
@@ -1359,7 +1360,7 @@ These fields belong to Conductor configuration. Shared loading, path and environ
 | `sandbox.network.hostname` | `sandbox` | Guest sethostname and `/etc/hosts` entry ([Guest profiles: envd and the toolchain](node.md#guest-runtime)) |
 | `sandbox.network.dns` | `[169.254.169.253]` | Guest `/etc/resolv.conf` nameserver; deployment must route it to actual DNS |
 | `sandbox.network.e2b` / `.bare` | `169.254.0.21/30` + `169.254.0.22` / `169.254.1.1/31` + `169.254.1.0` | Per-profile `{inner_ip,nexthop}` reused inside guests; floating IP uniquely identifies a sandbox. e2b's /30 and gateway support envd port forwarding |
-| `checkpoint.mode` | `local` | Local paused capture: role tarstream or multi-Manifest ZIP Bundle; output stays in Sandbox BaseDir/checkpoint ([Node directories and identities](node.md#node-directories-and-identities), [Artifact capture, templates and migration](#capture-and-pause)) |
+| `checkpoint.mode` | `local` | File carrier for new payloads: tarstream or Manifest Bundle. Selected at memory capture and disk-checkpoint materialization during publication. Copies and reference-only changes inherit actual carriers; E/S are independent. Does not change Store or ImageClass policy. |
 | `checkpoint.merge_ref` / `.drop_caches` | Unset | Node tri-state Pause policy. Explicit true/false reaches sandbox-ctl snapshot; omitted/YAML null uses sandboxer's default |
 | `checkpoint.remote.ref_location_parent` | Empty | Optional absolute hostless file URI. Named-location parent for Build checkpoint graphs, export-sandbox and workspace export; also resolves located Build image Bundles and workspace layers. Does not change Pause mode |
 | `checkpoint.remote.manifest` | `false` | False sends image-class outputs to Manifest Store. True instead materializes single-root Manifest Bundles at the required named parent; it does not change checkpoint mode or checkpoint-class policy ([Target-aware execution and publication](node-build.md#execution-and-publication)) |

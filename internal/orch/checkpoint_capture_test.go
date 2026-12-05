@@ -84,8 +84,17 @@ func TestCaptureUnsupportedRetriesCopyWithIndependentArgumentsAndOutput(t *testi
 				if kind == types.CaptureSnapshot {
 					want = append(want, "--merge-ref=false", "--drop-caches=true")
 				}
-				if !reflect.DeepEqual(first, want) || !reflect.DeepEqual(second, want) {
-					t.Fatalf("named argv without ID = %#v; fallback argv = %#v; want %#v", first, second, want)
+				wantFirst := append([]string(nil), want...)
+				if kind == types.CaptureSandbox {
+					for i, value := range wantFirst {
+						if value == "--mode" {
+							wantFirst = append(wantFirst[:i], wantFirst[i+2:]...)
+							break
+						}
+					}
+				}
+				if !reflect.DeepEqual(first, wantFirst) || !reflect.DeepEqual(second, want) {
+					t.Fatalf("named argv without ID = %#v, want %#v; fallback argv = %#v, want %#v", first, wantFirst, second, want)
 				}
 				assertCaptureAttempts(t, trace, 2)
 			})
