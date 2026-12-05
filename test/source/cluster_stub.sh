@@ -747,6 +747,10 @@ router_port, node_port, group, admin, stable_sid, node_sid = sys.argv[1:]
 def observations():
     commands = json.load(urllib.request.urlopen(admin + "/v1/commands", timeout=2)) or []
     hits = json.load(urllib.request.urlopen(admin + "/v1/data-hits", timeout=2)) or []
+    # Periodic group reads run independently of the rejected exec requests.
+    # Keep every write, lifecycle command, sandbox-addressed read and data hit.
+    commands = [command for command in commands
+                if command.get("kind") != "group_get" or command.get("sid")]
     return len(commands), len(hits)
 
 def rejected_connect(port, sandbox_id, include_cluster):
@@ -1054,11 +1058,17 @@ if [ "$CLUSTER_STUB_CASE" = registry-owner-failover ] || [ "$CLUSTER_STUB_BACKEN
         PIDS+=("$!")
         wait_tcp "$CONTROL_PORT" "restarted SQLite Registry"
     fi
-    python3 - "$ADMIN" "$WORK/events-before-registry-loss.json" <<'PY' || fail "NodeLink did not reconnect after Registry loss"
+    # Reusing this physical execution requires its owner to reconnect; an
+    # unrelated node handshake does not establish readiness for this sandbox.
+    python3 - "$ADMIN" "$WORK/events-before-registry-loss.json" "$SESSION1_NODE_SID" <<'PY' || fail "Sandbox owner NodeLink did not reconnect after Registry loss"
 import json,sys,time,urllib.request
-admin,before=sys.argv[1:]
+admin,before,node_sid=sys.argv[1:]
+commands=json.load(urllib.request.urlopen(admin+'/v1/commands',timeout=2))
+creates=[command for command in commands if command.get('kind')=='create' and command.get('sid')==node_sid]
+assert len(creates)==1, 'expected exactly one original owner command'
+owner=creates[0]['node_id']
 def sessions(events):
-    return sum(event.get('type') == 'node_link_session' for event in events)
+    return sum(event.get('type') == 'node_link_session' and event.get('node_id') == owner for event in events)
 initial=sessions(json.load(open(before)))
 for _ in range(200):
     events=json.load(urllib.request.urlopen(admin+'/v1/events',timeout=2))
