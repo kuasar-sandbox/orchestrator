@@ -77,7 +77,7 @@ func (o *Orchestrator) ExportWorkspace(ctx context.Context, id, apiKey, name str
 }
 
 func (o *Orchestrator) workspaceArchiveOperation(ctx context.Context, sb *types.Sandbox, operation, name string) (workspacedisk.Result, error) {
-	req := workspacedisk.Request{Operation: operation, Name: name, ManifestConfig: o.cfg.ManifestConfig, RefLocationParent: o.cfg.Checkpoint.Remote.RefLocationParent, Publication: sb.StableID(), Source: sb.ResumeSource.Ref}
+	req := workspacedisk.Request{Mode: o.cfg.Checkpoint.Mode, Operation: operation, Name: name, ManifestConfig: o.cfg.ManifestConfig, RefLocationParent: o.cfg.Checkpoint.Remote.RefLocationParent, Publication: sb.StableID(), Source: sb.ResumeSource.Ref}
 	if !sb.ResumeSource.Valid() {
 		return workspacedisk.Result{}, api.ErrWorkspaceUnavailable
 	}

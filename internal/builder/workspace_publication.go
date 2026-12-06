@@ -71,7 +71,11 @@ func (p *buildPipeline) publishWorkspaceTarget(image *sandboxfile.FlattenedImage
 		return "", fmt.Errorf("unsupported image-class target %q", p.publication.ImageClassTarget)
 	}
 	defer func() { retErr = errors.Join(retErr, sink.Close()) }()
-	rewritten, err := p.emitWorkspaceDependencies(portable, plan, sink)
+	replacements, err := plan.EmitImageClass(p.ctx, sink, p.progress)
+	if err != nil {
+		return "", err
+	}
+	rewritten, err := portable.RewriteDiskArtifactRefs(replacements)
 	if err != nil {
 		return "", err
 	}

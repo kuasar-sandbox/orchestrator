@@ -8,7 +8,7 @@ rm -f -- "$OVL" "$BLD"
 OVL='mkfs://ext4?size=1GiB'
 BLD='mkfs://ext4?size=2GiB'
 write_workspace_config() {
-write_orchestrator_config unset static
+write_orchestrator_config unset static "${1:-local}"
 python3 - "$WORK/config.yaml" <<'PY'
 from pathlib import Path
 import sys
@@ -34,15 +34,18 @@ start_orchestrator "$WORK/orch-fixed-slot.log"
 wait_mmds_listener
 WORKSPACE_DEFAULT_TEST=fixed-slot python3 "$SCRIPT_DIR/workspace_handoff.py" "$PORT" "$DOMAIN" "$BIN" "$PROXY_PORT" "$CASE_OUT"
 stop_orchestrator
-write_workspace_config
-cat >> "$WORK/config.yaml" <<EOF
-  remote: { ref_location_parent: "file://$WORK/workspace-published" }
+for mode in local bundle; do
+    write_workspace_config "$mode"
+    WORKSPACE_PUBLISHED="$WORK/workspace-published-$mode"
+    cat >> "$WORK/config.yaml" <<EOF
+  remote: { ref_location_parent: "file://$WORKSPACE_PUBLISHED" }
 EOF
-start_orchestrator "$WORK/orch-workspace-location.log"
-wait_mmds_listener
-# Repeat only handoff against named publication, including a second export that
-# must retain the first sandbox's published parent instead of copying it again.
-WORKSPACE_DEFAULT_TEST=named-handoff WORKSPACE_NAMED_PARENT="$WORK/workspace-published" \
-    WORKSPACE_MANIFEST_CONFIG="$WORK/manifest.yaml" MANIFEST_KEY="$MK" \
-    python3 "$SCRIPT_DIR/workspace_handoff.py" "$PORT" "$DOMAIN" "$BIN" "$PROXY_PORT" "$CASE_OUT"
+    start_orchestrator "$WORK/orch-workspace-$mode.log"
+    wait_mmds_listener
+    # Both new disk formats retain published parents and survive source deletion.
+    WORKSPACE_DEFAULT_TEST=named-handoff WORKSPACE_NAMED_PARENT="$WORKSPACE_PUBLISHED" \
+        WORKSPACE_EXPECT_MODE="$mode" WORKSPACE_MANIFEST_CONFIG="$WORK/manifest.yaml" MANIFEST_KEY="$MK" \
+        python3 "$SCRIPT_DIR/workspace_handoff.py" "$PORT" "$DOMAIN" "$BIN" "$PROXY_PORT" "$CASE_OUT"
+    stop_orchestrator
+done
 echo "PASS orchestrator.workspace.sh"

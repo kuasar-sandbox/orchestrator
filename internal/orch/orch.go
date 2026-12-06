@@ -3308,7 +3308,13 @@ func (o *Orchestrator) snapshotLocalWithCheckpointID(ctx context.Context, sb *ty
 	run := func(checkpointID string) (types.ResumeSource, error) {
 		// Each attempt owns its argv and buffers. An unsupported old runtime may
 		// have emitted output before returning; it is not part of the copy report.
-		args := []string{command, "--json", "--path-id", sb.ID, "--output", dir, "--mode", o.cfg.Checkpoint.Mode, "--run-root", nodepath.SandboxRunRoot(o.cfg.Paths.RunRoot)}
+		args := []string{command, "--json", "--path-id", sb.ID, "--output", dir}
+		if request.Kind == types.CaptureSnapshot || checkpointID == "" {
+			// A disk checkpoint only fixes versions; the existing exit-78
+			// fallback captures new bytes and still receives the node mode.
+			args = append(args, "--mode", o.cfg.Checkpoint.Mode)
+		}
+		args = append(args, "--run-root", nodepath.SandboxRunRoot(o.cfg.Paths.RunRoot))
 		if checkpointID != "" {
 			args = append(args, "--checkpoint", checkpointID)
 		}
@@ -3377,7 +3383,7 @@ func (o *Orchestrator) promote(ctx context.Context, sb *types.Sandbox, source ty
 	if !source.Valid() {
 		return artifact.PublishReport{}, fmt.Errorf("orch: promote %s: invalid resume source", sb.ID)
 	}
-	args := []string{"publish", "--json", "--quiet", "--manifest-config", o.cfg.ManifestConfig}
+	args := []string{"publish", "--json", "--quiet", "--mode", o.cfg.Checkpoint.Mode, "--manifest-config", o.cfg.ManifestConfig}
 	if o.cfg.Checkpoint.Remote.RefLocationParent != "" {
 		// Publication location name: the sandbox's stable identity. The name
 		// is the directory key, so every publication of one logical entity —
