@@ -9,6 +9,7 @@ wait_mmds_listener
 "$BIN/node-ctl" manifest-key add --socket "$WORK/node-ctl.socket" "$MK" >/dev/null
 . "$SCRIPT_DIR/execute_template.sh"
 build_ready_template
+CHECKPOINT_COLD_RUN=$(run_argv_count)
 create_guest "$(python3 - "$TEMPLATE" <<'PY_BODY'
 import json,sys
 print(json.dumps({"templateID":sys.argv[1],"timeout":120,"metadata":{"kuasar-sandbox.restore":json.dumps({"prefetch":"memory"})}}))
@@ -17,6 +18,7 @@ PY_BODY
 EXEC_TOKEN="$(issue_exec_session "$SID" "$AK")"
 exec_through_connect "$SID" "$EXEC_TOKEN" "READY_$RANDOM"
 wait_sandbox_state "$SID" running 1200 || fail "sandbox did not reach running"
+assert_run_option_value "$CHECKPOINT_COLD_RUN" "$SID" --checkpoint-mode local || fail "cold run checkpoint mode"
 MARK="STATE_$RANDOM"
 . "$SCRIPT_DIR/guest_service.sh"
 start_freeze_service
@@ -52,7 +54,7 @@ code=$(req POST "/sandboxes/$SID/pause" "$AK" \
     '{"memory":true,"checkpoint_merge_ref":false,"checkpoint_drop_caches":false}')
 [ "$code" = "204" ] || { cat "$WORK/resp.body"; fail "portable W pause=$code (want 204)"; }
 assert_snapshot_argv "$PORTABLE_W_CALL" \
-    checkpoint create --json --path-id "$SID" --mode local --run-root "$EXECUTE_RUN_ROOT/sandboxes" --snapshot=true \
+    checkpoint create --json --path-id "$SID" --run-root "$EXECUTE_RUN_ROOT/sandboxes" --snapshot=true \
     --merge-ref=false --drop-caches=false \
     || fail "portable W Pause policy did not reach sandbox-ctl exactly"
 W_PORTABLE_LOCAL="$CHECKPOINT_ROOT/$SID/checkpoint/$SID.snapshot"
@@ -284,6 +286,7 @@ EOF
 start_orchestrator "$WORK/orch-bundle.log"
 wait_mmds_listener
 
+BUNDLE_COLD_RUN=$(run_argv_count)
 code=$(req POST /sandboxes "$AK" "{\"templateID\":\"$TEMPLATE\",\"timeout\":120}")
 [ "$code" = "201" ] || { cat "$WORK/resp.body"; fail "bundle create=$code"; }
 SID=$(json_field "$WORK/resp.body" sandboxID)
@@ -292,6 +295,7 @@ ENVD_SOCK="$EXECUTE_RUN_ROOT/sandboxes/$SID/envd.sock"
 EXEC_TOKEN="$(issue_exec_session "$SID" "$AK")" || fail "issue bundle sandbox exec capability"
 exec_through_connect "$SID" "$EXEC_TOKEN" "BUNDLE_START_$RANDOM"
 wait_sandbox_state "$SID" running 20 || fail "bundle sandbox did not reach running"
+assert_run_option_value "$BUNDLE_COLD_RUN" "$SID" --checkpoint-mode bundle || fail "bundle cold run checkpoint mode"
 BUNDLE_PERSIST="BUNDLE_PERSIST_$RANDOM"
 python3 "$WORK/envd_exec.py" "$ENVD_SOCK" "$ENVD_TOKEN" \
     "echo $BUNDLE_PERSIST > /home/user/bundle-persist.txt" >"$WORK/bundle-write.out" 2>&1 || true
@@ -302,9 +306,9 @@ BUNDLE_CALL=$(snapshot_argv_count)
 code=$(req POST "/sandboxes/$SID/pause" "$AK" '{}')
 [ "$code" = "204" ] || { cat "$WORK/resp.body"; fail "bundle pause=$code"; }
 assert_snapshot_argv "$BUNDLE_CALL" \
-    checkpoint create --json --path-id "$SID" --mode bundle --run-root "$EXECUTE_RUN_ROOT/sandboxes" --snapshot=true \
+    checkpoint create --json --path-id "$SID" --run-root "$EXECUTE_RUN_ROOT/sandboxes" --snapshot=true \
     --merge-ref=false \
-    || fail "bundle Pause did not pass --mode bundle exactly"
+    || fail "bundle Pause capture arguments changed"
 BUNDLE_LOCAL="$CHECKPOINT_ROOT/$SID/checkpoint/$SID.snapshot"
 [ -L "$BUNDLE_LOCAL" ] || fail "bundle Pause did not retain $BUNDLE_LOCAL symlink"
 BUNDLE_TARGET=$(readlink -f "$BUNDLE_LOCAL")
@@ -315,8 +319,10 @@ MANIFEST_KEY="$MK" "$BIN/sandbox-ctl" info --json --manifest-config "$WORK/manif
     "$BUNDLE_LOCAL" >"$WORK/bundle-local.json" \
     || fail "local Manifest Bundle is unreadable"
 
+BUNDLE_RESTORE_RUN=$(run_argv_count)
 exec_through_connect "$SID" "$EXEC_TOKEN" "BUNDLE_RESTORE_$RANDOM"
 wait_sandbox_state "$SID" running 20 || fail "local Manifest Bundle did not restore"
+assert_run_option_value "$BUNDLE_RESTORE_RUN" "$SID" --checkpoint-mode bundle || fail "bundle restore checkpoint mode"
 python3 "$WORK/envd_exec.py" "$ENVD_SOCK" "$ENVD_TOKEN" \
     "cat /home/user/bundle-persist.txt" >"$WORK/bundle-read.out" 2>&1 || true
 grep -q "$BUNDLE_PERSIST" "$WORK/bundle-read.out" \
@@ -326,9 +332,9 @@ BUNDLE_B_CALL=$(snapshot_argv_count)
 code=$(req POST "/sandboxes/$SID/pause" "$AK" '{}')
 [ "$code" = "204" ] || { cat "$WORK/resp.body"; fail "bundle B pause=$code"; }
 assert_snapshot_argv "$BUNDLE_B_CALL" \
-    checkpoint create --json --path-id "$SID" --mode bundle --run-root "$EXECUTE_RUN_ROOT/sandboxes" --snapshot=true \
+    checkpoint create --json --path-id "$SID" --run-root "$EXECUTE_RUN_ROOT/sandboxes" --snapshot=true \
     --merge-ref=false \
-    || fail "bundle B Pause did not pass --mode bundle exactly"
+    || fail "bundle B Pause capture arguments changed"
 BUNDLE_B_TARGET=$(readlink -f "$BUNDLE_LOCAL")
 BUNDLE_B_KEY=$(basename "$BUNDLE_B_TARGET" .bundle)
 [[ "$BUNDLE_B_TARGET" == *.bundle && "$BUNDLE_B_KEY" =~ ^[0-9a-f]{64}$ ]] \
@@ -416,9 +422,9 @@ BUNDLE_PROMOTE_CALL=$(snapshot_argv_count)
 code=$(req POST "/sandboxes/$SID/pause" "$AK" '{}')
 [ "$code" = "204" ] || { cat "$WORK/resp.body"; fail "bundle C promote pause=$code"; }
 assert_snapshot_argv "$BUNDLE_PROMOTE_CALL" \
-    checkpoint create --json --path-id "$SID" --mode bundle --run-root "$EXECUTE_RUN_ROOT/sandboxes" --snapshot=true \
+    checkpoint create --json --path-id "$SID" --run-root "$EXECUTE_RUN_ROOT/sandboxes" --snapshot=true \
     --merge-ref=false \
-    || fail "bundle C Pause did not pass --mode bundle exactly"
+    || fail "bundle C Pause capture arguments changed"
 BUNDLE_PROMOTE_TARGET=$(readlink -f "$BUNDLE_LOCAL")
 BUNDLE_ROOT_KEY=$(basename "$BUNDLE_PROMOTE_TARGET" .bundle)
 [[ "$BUNDLE_PROMOTE_TARGET" == *.bundle && "$BUNDLE_ROOT_KEY" =~ ^[0-9a-f]{64}$ ]] \
