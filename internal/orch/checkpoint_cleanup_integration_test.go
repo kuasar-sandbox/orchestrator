@@ -119,10 +119,12 @@ func TestCheckpointCleanupCLICommitAndRetry(t *testing.T) {
 							result.err = err
 							return
 						}
-						if req.Mode != mode || req.OutDir != "" || req.CheckpointID == "" || req.ResumeAfter {
+						if req.Mode != "" || req.OutDir != "" || req.CheckpointID == "" || req.ResumeAfter {
 							result.err = fmt.Errorf("capture request=%+v", req)
 							return
 						}
+						// Select the producer sink from the running instance's mode.
+						req.Mode = f.o.cfg.Checkpoint.Mode
 						req.OutDir = dir
 						result.response, err = capturePairResponseForOwner(ctx, req, kind, f.sb.ID, key, 7)
 						if err != nil {

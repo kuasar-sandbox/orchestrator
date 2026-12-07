@@ -71,14 +71,13 @@ func TestCapturePairCLIToPausedDatabase(t *testing.T) {
 							done <- err
 							return
 						}
-						wantMode := ""
-						if kind == types.CaptureSnapshot {
-							wantMode = mode
-						}
-						if req.Mode != wantMode || req.OutDir != "" || req.CheckpointID == "" || req.ResumeAfter {
+						if req.Mode != "" || req.OutDir != "" || req.CheckpointID == "" || req.ResumeAfter {
 							done <- fmt.Errorf("capture request=%+v", req)
 							return
 						}
+						// The fixture producer uses the carrier already selected
+						// on the instance, not a creation-time request override.
+						req.Mode = cfg.Checkpoint.Mode
 						req.OutDir = filepath.Join(sb.BaseDir, "checkpoint")
 						response, err := capturePairResponse(context.Background(), req, kind)
 						if err != nil {
