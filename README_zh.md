@@ -8,6 +8,8 @@
 
 从主项目[快速开始](https://github.com/kuasar-sandbox/kuasar-sandbox/blob/main/docs/quickstart_zh.md)进入：用 Docker 拉取 **node-infra** 镜像，挂载专用数据卷运行，然后执行首个 Guest 命令。镜像提供相互兼容的运行时、网络、存储和编排组件。接着配置持久站点 Node，再构建自己的应用模板。本仓指南负责下列具体操作与配置。
 
+[节点 HTTP API 清单](docs/node-api_zh.md) · [导出整个沙箱](docs/node-api_zh.md#sandbox-export) · [导出单个 Workspace](docs/node-api_zh.md#workspace-export)
+
 <a id="documentation"></a>
 
 ## 推荐使用顺序

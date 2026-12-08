@@ -4,6 +4,8 @@
 
 For a first installation, follow the [platform Quick Start](https://github.com/kuasar-sandbox/kuasar-sandbox/blob/main/docs/quickstart.md) through the first guest command. If a request has already failed, start with [the existing sandbox or Build](#diagnose-existing-work). For a service upgrade or database incident, go to [upgrade and recovery](#upgrade-and-recovery).
 
+[Node HTTP API reference](node-api.md) · [Export a sandbox](node-api.md#sandbox-export) · [Export one workspace](node-api.md#workspace-export)
+
 <a id="node-and-sandbox"></a>
 
 ## Run a node and its workloads

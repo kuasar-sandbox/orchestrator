@@ -147,6 +147,8 @@ transient templateID = transient-<registration-id>  保留以查询、取消和�
 
 ## Build API
 
+节点上全部 Build HTTP 操作及返回值见[节点 API 清单](node-api_zh.md#build-api)。
+
 Node 提供下列 e2b Build 端点，供 SDK `Template.build` 和 CLI 使用。集群 Router 支持注册、触发、状态查询、取消和删除。COPY 上传协商以及列出本节点的就绪模板需要直连相应 Node。参见[集群客户端接入](cluster_zh.md#client-access)与[按目标执行与发布](#execution-and-publication)。
 
 | 操作 | 方法 + 路径 | 要点 |

@@ -6,7 +6,7 @@
 
 Run and recover a compute node: service roles, shared configuration, systemd pools, trusted local channels and runtime dependencies. Start with the [project Quick Start](https://github.com/kuasar-sandbox/kuasar-sandbox/blob/main/docs/quickstart.md) for a complete platform deployment. [Sandbox lifecycle](sandbox-lifecycle.md), [Build](node-build.md), [access](node-proxy.md), [resources](node-resource.md), [observability](observability.md), [cluster](cluster.md) and [extensions](extensions.md) own their precise capability contracts.
 
-**Read by task:** [Start the service](#conductor-command) · [Configure](#conductor-configuration) · [Pools and units](#systemd-pools) · [Local channels](#local-control-channels) · [Recover](#recovery)
+**Read by task:** [Node HTTP API reference](node-api.md) · [Start the service](#conductor-command) · [Configure](#conductor-configuration) · [Pools and units](#systemd-pools) · [Local channels](#local-control-channels) · [Recover](#recovery)
 
 <a id="operate-a-node"></a>
 

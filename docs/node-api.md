@@ -1,0 +1,143 @@
+[English](node-api.md) | [简体中文](node-api_zh.md)
+
+# Node HTTP API reference
+
+Use a node's Conductor API address (`E2B_API_URL`) for these requests. Supply the tenant's `X-API-KEY` header. The health check is public. Group operations and exec-session creation require the explicit `X-API-KEY` header. Other authenticated routes also accept the same key as `Authorization: Bearer <key>`. Operations on an existing sandbox use its node-local Sandbox ID.
+
+[Sandbox lifecycle](#sandbox-api) · [Export a sandbox](#sandbox-export) · [Workspaces](#workspace-api) · [Export one workspace](#workspace-export) · [Template builds](#build-api) · [Groups](#groups) · [Stats and metrics](#observations) · [Traffic hold](#traffic-hold) · [Exec sessions](#exec-session) · [Health](#health)
+
+For guest commands and file transfers, use the [Proxy data endpoint](node-proxy.md#connect-a-client). For a deployment with a cluster Router, see its [supported inputs and routing rules](cluster.md#request-inputs).
+
+<a id="sandbox-api"></a>
+
+## Sandboxes and checkpoints
+
+| Operation | Method and path | Request and prerequisites | Success and effects |
+| --- | --- | --- | --- |
+| Create | `POST /sandboxes` | Specify `templateID` and use an admitted tenant credential. Optional inputs include `timeout`, `envVars`, `metadata` and [configuration headers](sandbox-lifecycle.md#request-configuration). | **201** with the Sandbox ID and profile-specific access tokens. The node has accepted the sandbox in `starting`. Guest startup continues asynchronously. |
+| Get | `GET /sandboxes/{id}` | Supply the node-local Sandbox ID. | **200** with the sandbox state, metadata, timestamps and available execution result. |
+| List | `GET /v2/sandboxes` | Optional query parameters are `state`, `limit` and `nextToken`. By default the node lists running, pausing and paused sandboxes owned by the tenant. | **200** with an array. Pass the `x-next-token` response header as `nextToken` to read the next page. |
+| Connect or resume | `POST /sandboxes/{id}/connect` | Optional `timeout` in seconds. Omit `memory` for automatic selection, use `true` to require a memory snapshot or `false` for a cold boot. | **200** with the sandbox connection details. For a paused sandbox the node commits the resume before responding. The guest may still be starting. |
+| Pause or retain a checkpoint | `POST /sandboxes/{id}/pause` | Memory is captured by default. Use `{"memory":false}` for disk only. Set `checkpoint:true` to retain a separately addressable capture. For conditional Pause use `ifIdle:true`, optionally with an RFC 3339 `ifIdleSince` timestamp. | **204** on ordinary Pause, **200** with `checkpointID` when a checkpoint is retained. Save the ID to export or delete that checkpoint. A busy sandbox returns **409** on conditional Pause. |
+| Set timeout | `POST /sandboxes/{id}/timeout` | Body `{"timeout":seconds}`, an integer from 0 to 9223372036. | **204** after updating the deadline. Zero sets it to the current time. |
+| Reset | `POST /sandboxes/{id}/reset` | Supply the ID of a dead sandbox with recoverable current disks. | **204** once the node commits a disk-only paused sandbox. Repeating Reset on that state also returns **204**. |
+| Delete sandbox | `DELETE /sandboxes/{id}` | Supply the ID of the sandbox to remove with its owned local data. | **204** when deletion is durably accepted. The ID becomes available after physical cleanup. |
+| Delete retained checkpoint | `DELETE /sandboxes/{id}/checkpoints/{checkpointID}` | Use the retained ID returned by Pause. | **204** releases that checkpoint’s quota. The parent sandbox remains. Physical cleanup accounts for files still in use. |
+| Import sandbox | `POST /sandboxes/import` | Supply `{"token":"kmt1.…"}` using admitted matching tenant credentials. Optional `sandboxID` selects an unused target ID. Optional `memory` selects the [import mode](sandbox-lifecycle.md#import-selection). | **200** with `sandboxID`. Import creates a paused sandbox. Use Connect when it should run. |
+
+<a id="sandbox-export"></a>
+
+### Export a whole sandbox
+
+| Operation | Method and path | Request and prerequisites | Success and effects |
+| --- | --- | --- | --- |
+| Export sandbox | `POST /sandboxes/{id}/export` | Export the current paused source or select a retained `checkpointID`. Optional `toTemplate` and `keepSource` default to `false`. | **200** with a publication report. Its `result` is a `kmt1.` migration token, or a persistent TemplateID when `toTemplate:true`. The report includes `sandboxRef` and, for a memory snapshot, `snapshotRef`. |
+
+To keep the current paused sandbox and obtain a migration token, use its owner’s API key and node-local ID:
+
+```sh
+curl --fail-with-body -X POST "${E2B_API_URL}/sandboxes/${SANDBOX_ID}/export" \
+  -H "X-API-KEY: ${E2B_API_KEY}" -H 'Content-Type: application/json' \
+  -d '{"keepSource":true}'
+```
+
+When export finishes on the current paused source with `keepSource:false`, the node accepts deletion of that sandbox. When `checkpointID` is supplied, success consumes only that checkpoint and preserves its parent, including a parent that has resumed. Combining `checkpointID` with `keepSource:true` returns **400**. See [source retention and concurrent Resume](sandbox-lifecycle.md#export-source-retention) and the [response fields](sandbox-lifecycle.md#publication-and-migration).
+
+<a id="workspace-api"></a>
+
+## Workspace disks
+
+| Operation | Method and path | Request and prerequisites | Success and effects |
+| --- | --- | --- | --- |
+| List workspaces | `GET /sandboxes/{id}/workspaces` | Supply the owner’s Sandbox ID. | **200** with a `workspaces` array containing each disk’s name, mounts, state and size when available. |
+| Attach a disk | `POST /sandboxes/{id}/workspaces/attach` | Supply one `name` query parameter identifying an empty slot on a running sandbox. Use `{"disk":{}}` for the default disk, a DiskV1 under `disk`, or `{"disk":{"migrationToken":"kwt1.…"}}`. | **204** once the disk is attached. The guest mounts it when the configured path is accessed. |
+
+<a id="workspace-export"></a>
+
+### Export one workspace disk
+
+| Operation | Method and path | Request and prerequisites | Success and effects |
+| --- | --- | --- | --- |
+| Export workspace | `POST /sandboxes/{id}/workspaces/export` | Supply one `name` query parameter for an enabled disk on a paused sandbox. Send the JSON object `{}`. | **200** with the `kwt1.` disk migration token in `result` and a complete reference report (`refs:true`, `diskRefs`, `removedRefs`). The export preserves the source sandbox and its checkpoint. |
+
+For a workspace named `project`, flush application writes and pause the source sandbox before exporting:
+
+```sh
+curl --fail-with-body -X POST "${E2B_API_URL}/sandboxes/${SANDBOX_ID}/workspaces/export?name=project" \
+  -H "X-API-KEY: ${E2B_API_KEY}" -H 'Content-Type: application/json' \
+  -d '{}'
+```
+
+A missing or repeated `name` returns **400**. Exporting a declared workspace while its sandbox is running returns **409**.
+
+The token covers the whole disk, including directories outside the guest mounts. Use it as `disk.migrationToken` to attach that disk to an empty slot on another sandbox of the same tenant. See [workspace declaration, attachment and export](sandbox-lifecycle.md#workspace-storage).
+
+<a id="build-api"></a>
+
+## Templates and Builds
+
+Keep the registration response. In these paths, `{tid}` is the **transient** registration TemplateID and `{bid}` is its BuildID. Use the **canonical** TemplateID reported at `ready` to create a sandbox. See [Build inputs and publication](node-build.md#build-api) and [cancellation and deletion](node-build.md#cancel-and-delete-a-build-record).
+
+| Operation | Method and path | Request and prerequisites | Success and effects |
+| --- | --- | --- | --- |
+| Register a Build | `POST /v3/templates` | Allowed tenant credentials. Supply template settings at registration, including any profile, resource requests, metadata, environment and Builder target. A workspace declaration requires an explicit Sandbox target. | **202** with `templateID` and `buildID`. Registration creates the record. Trigger it separately. |
+| Negotiate a COPY upload | `GET /templates/{tid}/files/{hash}` | Registered template, context hash and configured `builder.files_storage`. Call the owning node directly. | **201** with `present` and `url`. If absent, upload the context to the presigned PUT URL before triggering the Build. |
+| Trigger a Build | `POST /v2/templates/{tid}/builds/{bid}` | Both registration IDs. Supply the source (`fromImage` or `fromTemplate`), steps and any applicable start/ready commands. Upload required COPY contexts first. | **202**, empty body. Accepts the Build for execution. Poll status using the original IDs. |
+| Read status and logs | `GET /templates/{tid}/builds/{bid}/status` | Both registration IDs. Optional `logsOffset` is the number of entries already read. | **200** with `status`, `logs`, `logEntries` and execution details. At `ready`, `templateID` identifies the published artifact. |
+| Cancel execution | `POST /templates/{tid}/builds/{bid}/cancel` | Both registration IDs. Omit action options and the Builder header. No body required. | **202** while execution or cleanup remains, **204** when complete. The Build record remains available for diagnosis. |
+| Delete the Build record | `DELETE /templates/{tid}` | Optional query `cancel=true` requests cancellation and deletion together. The Builder header can override `cancel`. No body required. | **204** once the record is gone, **202** with a status `Location` while pending. An active owner with no prior delete intent yields **409** unless cancellation is requested. Published artifacts are retained. |
+| List ready templates | `GET /templates` | Tenant credentials. Call the owning node directly. | **200** array of tenant-visible ready templates with canonical IDs, Build IDs, profiles, targets and artifact kinds. |
+
+<a id="groups"></a>
+
+## Node Groups
+
+Send one `X-API-KEY` header. Group names go in the query string. See [Node Group ownership and revision rules](cluster.md#node-group-persistence).
+
+| Operation | Method and path | Request and prerequisites | Success and effects |
+| --- | --- | --- | --- |
+| List Groups or read one | `GET /groups` | Omit `group` to list, with optional `limit` (1–128) and `cursor`. Supply only `group` to read one. | **200**. Listing returns owner-visible names and versions in `groups`, with an optional `next_cursor`. Reading a name returns `group`, `version` and private `context`. |
+| Create or replace a Group | `PUT /groups` | Query `group`. Body contains the full `context` and `expected_version`. Use 0 for a new name, the observed revision for an update, or the tombstone revision for re-creation. Creation requires an allowed credential pair. | **200** with `group` and `version`. Subsequent admissions can use the committed context. |
+| Delete a Group | `DELETE /groups` | Query `group` and `expected_version`, using the owner's observed revision. | **200** with `group` and `version`. The node clears the private context and retains the tombstone revision. |
+
+<a id="observations"></a>
+
+## Statistics and historical metrics
+
+Use the original node-local SandboxID and owner credentials. These reads leave a paused sandbox paused. See [resource and traffic statistics](observability.md#native-stats-api), [native usage](observability.md#native-usage) and [historical metrics](observability.md#e2b-metrics-history).
+
+| Operation | Method and path | Request and prerequisites | Success and effects |
+| --- | --- | --- | --- |
+| Read current resources | `GET /sandboxes/{id}/stats/resource` | A sandbox in `starting`, `running` or `pausing` with a reachable runtime owner. A paused sandbox returns **409**. | **200** with effective resource settings, available host measurements and any observed reservation. Missing measurements are omitted. |
+| Read current ingress | `GET /sandboxes/{id}/stats/traffic` | Traffic observations from the node Proxy. | **200** with admission limits, parked and connected traffic, and idle evidence when available. |
+| Read cumulative usage | `GET /sandboxes/{id}/stats/usage` | Optional `view=current` (default), `saved` or `history`. Only history accepts `cursor` and `limit` (1–100). | **200** with native usage for the selected view. History pages include a continuation cursor when more data remains. |
+| Query historical metrics | `GET /sandboxes/{id}/metrics` | Registered Telemetry query service. The E2B handler accepts optional `start` and `end` as Unix seconds. | **200** with an array of E2B metric samples, possibly empty. An unavailable query service returns **503**. |
+
+<a id="traffic-hold"></a>
+
+## Sandbox traffic hold
+
+A workload can report outstanding work that should prevent idle pause. See [traffic hold and release](node-proxy.md#traffic-hold).
+
+| Operation | Method and path | Request and prerequisites | Success and effects |
+| --- | --- | --- | --- |
+| Read the hold count | `GET /sandboxes/{id}/traffic/hold` | Owner credentials. | **200** with `{"value":n}`, the stored count. Reading leaves the sandbox in its current state. |
+| Set the hold count | `PUT /sandboxes/{id}/traffic/hold` | Running sandbox. Body contains nonnegative integer `value` and optional `ifMatch`. Positive values require all registered traffic Proxies to be ready and support hold, with at least one present. | **200** with the resulting `value`. Releasing the last hold starts a new idle interval. A stale `ifMatch` returns **409** with the current count. |
+
+<a id="exec-session"></a>
+
+## Native exec session
+
+The Conductor issues the token. Send it in `X-Access-Token` on the subsequent Proxy CONNECT request. See [exec session and CONNECT](node-proxy.md#exec-session-api).
+
+| Operation | Method and path | Request and prerequisites | Success and effects |
+| --- | --- | --- | --- |
+| Authorize native exec | `POST /sandboxes/{id}/exec-sessions` | Owner's `X-API-KEY`. Optional JSON fields `ttlSeconds` and `conditions` constrain the token. For a missing target, `X-Kuasar-Migration-Token` can supply its migration token. | **201** with `execAccessToken`. A missing target can be imported and a paused target resumed. The guest command runs only after a separate data-plane request. |
+
+<a id="health"></a>
+
+## Node health
+
+| Operation | Method and path | Request and prerequisites | Success and effects |
+| --- | --- | --- | --- |
+| Check the API listener | `GET /health` | No credentials or body required. | **204**, empty body. The Conductor HTTP handler answered. To verify that clients can reach a guest, use the [deployment check](node-proxy.md#connect-a-client). |
