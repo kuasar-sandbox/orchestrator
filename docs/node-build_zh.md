@@ -4,9 +4,7 @@
 
 # 模板 Build
 
-本篇定义 Build 注册、目标选择、阶段执行及 canonical 制品发布。先提供完整 HTTP 客户端用例，再定义身份与 API；随后维护配置、worker 交接及恢复。
-
-本篇完整定义 Build 注册、目标选择、不可变执行资源、任务准备、顺序阶段执行、发布及恢复。[节点规范](node_zh.md) 维护共享进程、socket、凭据与节点恢复边界；[Registry 规范](cluster_zh.md) 维护集群构建意图和放置。
+从已有镜像构建并发布模板，按产物类型选择目标。节点进程和凭据由[节点指南](node_zh.md)说明，集群 Build 放置由 [Registry](cluster_zh.md) 负责。
 
 **阅读路径：** [运行 Build](#client-workflow) · [制品](#artifact-identity) · [API](#build-api) · [配置](#build-configuration) · [Worker 交接](#task-handoff) · [执行与发布](#execution-and-publication) · [恢复](#recovery)
 
@@ -22,9 +20,13 @@ Trigger 允许重发完全相同的 `X-Kuasar-Sandbox-Network`，以及仅含已
 配置头仅在 Register 接受；Trigger 拒绝非空 `metadata`。下面的分步 HTTP 配方只在 Register 发送
 配置，在 Trigger 提交来源及构建步骤。
 
-选择 `BUILD_KIND=img` 仅发布镜像，`sbx` 发布带 portable 默认值的冷 E，`snp`
-发布初始化内存 S。S 需设置实际服务 `APP_START` 和 `APP_READY`；显式 Image
-不能传入这些命令。构建声明或继承 workspace 时，将本例的 `BUILD_KIND` 设为 `sbx` 或 `snp`，注册请求就会包含显式的 Sandbox 目标。无 workspace 的构建可使用 auto，有有效 start 或 ready 命令时选内存 S，否则选 Image。本例申请 2 vCPU、6,144 MiB 执行内存；请按工作负载调整，并检查 Node 的准入预算。
+| 应用需要的产物 | `BUILD_KIND` | 本例的输入 |
+|---|---|---|
+| 仅镜像层，供后续冷启动 | `img` | 提供应用镜像，省略 start 和 ready 命令。 |
+| 保留磁盘及可移植配置的冷启动模板 E | `sbx` | 选择不带内存的 Sandbox 目标。声明或继承的 workspace 可随模板保留。 |
+| 恢复已初始化内存的快照 S | `snp` | 设置 `APP_START` 和 `APP_READY`，供构建阶段启动应用并等待就绪。 |
+
+本例在注册时显式指定目标。调用方省略目标且无 workspace 时，任一有效 start 或 ready 命令非空即生成 S，两者均为空则生成 Image。声明或继承 workspace 的构建需使用显式 Sandbox 目标。本例申请 2 vCPU 和 6,144 MiB 执行内存，请按工作负载调整并核对节点准入预算。
 
 原生 egress 或非默认 transit 路径需要在运行前将 `KUASAR_NETWORK_JSON` 设为
 部署的[网络对象](sandbox-lifecycle_zh.md#network-and-egress)。例如 Area 7 使用
@@ -400,11 +402,6 @@ drop-in 仍生效。更新项目生成的
 sandbox-builder.slice 会删除 CPUQuota/MemoryMax 行并 reload systemd;既有 live service
 仍可能保留旧进程写入的 runtime properties,daemon-reload 不会删除这些属性的来源文件.
 
-隔离用例 `test/source/builder_unit_upgrade.sh` 实际检查 reload 前后的 cgroup 文件:
-项目生成的 slice 解除旧策略,同一 live service 的 runtime 限额和 PID 保持. 该 exact fixture
-执行结束, 仅删除其两份已知属性文件后,新执行的 cpu.max 首字段为 max, memory.max=max.
-真实 Builder 套件另行检查相同父级值,同时保持 sandbox-ctl 的有限 VMM 叶子控制.
-
 一次性操作步骤:
 
 1. 安排维护窗口,暂缓新 Build 提交,让已有 Build 按正常生命周期完成. 核对 exact Build
@@ -436,8 +433,7 @@ systemctl daemon-reload
    instance 的值;残留设置只能按已确认来源处理,不覆盖运维策略或任意祖先 slice.
 
 Store.Open 独立处理受支持 schema:存在才删除 builds.enforcement_status 单列,保留业务行,
-凭据, 已接受结果, claim 和全部真实归属,迁移错误使启动失败. 重复 Open 安全,pre-#300
-拒绝边界不变. 新 schema/API/BuildView 不含 systemd enforcement 字段,独立的
+凭据, 已接受结果, claim 和全部真实归属,迁移错误使启动失败. 缺少 `builds.instance_config_enc` 的开发数据库须重建。新 schema/API/BuildView 不含 systemd enforcement 字段,独立的
 storageEnforcement: admission-only 语义保留. 旧 writer 仍引用已删除列,不支持混用或直接
 回退旧二进制;writer 版本协同和回退必须结合升级前的一致备份.
 
@@ -821,17 +817,14 @@ status/index/alias；它不是长期模板 catalog（[模板 ID 与工件权威]
 register `envVars`（sandbox target 的 portable launch env）以及只供 memory Phase C 的 credentials。
 历史 secure 值仍保留在该加密状态和原始注册重放身份中，不控制执行或限制输出目标，新的公开请求无法设置它。
 读取后 environment 与 credentials 仍在 target validation/portable projection 前分离。
-不为旧 Build row/schema 增加双 reader。启动时把 `instance_config_enc` 作为
-#300 Build schema 的 clean-break marker；缺少该列的开发数据库会被明确拒绝并要求重建，
-不会原地推导、回填明文或延迟到首次 Build 查询才失败。
 `execution_claimed` 及 runtime/phase 字段使重启后可重建
 用量并先收敛活单元再释放 claim。`runtime_prepare_json` 通过启动时的 additive SQLite migration
 加入既有数据库；它与 runtime port在同一 exact-run CAS 中提交，终态/cleanup一并清空。
 
 
-启动先幂等初始化 schema(包括 MMDS value 表),再以 `instance_config_enc` 检查 #300 clean-break marker。
-缺失 marker 的不兼容开发数据库在 Build row 查询与后续 additive column migration 前被拒绝,
-不得尝试明文回填或双读。已带 marker 的数据库独立增加 Build `runtime_prepare_json`、
+启动先幂等初始化 schema(包括 MMDS value 表),再检查 `builds.instance_config_enc` 是否存在。
+缺失该列的不兼容开发数据库在 Build row 查询与后续 additive column migration 前被拒绝,
+不得尝试明文回填或双读。已有该列的数据库独立增加 Build `runtime_prepare_json`、
 `registration_request_digest`、`finished_unix` 与 Sandbox `dead_unix`。
 已有终态时间为零的记录从迁移时刻获得完整 retention 窗口;不是要求每次启动都重建数据库。
 MMDS 每 owner 至多一行 secretbox ciphertext,共用 [Node 凭据模型](node_zh.md) 的 AAD/事务/CAS/清理契约。

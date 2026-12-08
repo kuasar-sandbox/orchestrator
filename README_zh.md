@@ -24,20 +24,9 @@
 
 模板 canonical ID 来自成功的 Build，不能用任意镜像名替代。Create 被接受表示生命周期操作已经开始，不表示 guest 已经就绪。对应指南说明等待条件和需要保留的身份。
 
-### 能力参考
+<a id="能力参考"></a>
 
-每篇文档拥有相应字段及行为定义。先提供用户流程，再介绍配置、恢复和实现契约。中英文版本覆盖相同能力。
-
-| 主题 | 范围 |
-|---|---|
-| [节点运维](docs/node_zh.md) | 服务、配置、systemd worker、本地通道与恢复 |
-| [Sandbox 生命周期](docs/sandbox-lifecycle_zh.md) | Create、Pause/Resume、workspace、Reset、Delete 和迁移 |
-| [模板构建](docs/node-build_zh.md) | 构建输入、目标选择、canonical artifact、取消与保留 |
-| [访问与代理](docs/node-proxy_zh.md) | SDK、凭据、native exec、转发、MMDS 与流量准入 |
-| [资源与准入](docs/node-resource_zh.md) | 容量、启动策略、资源池、drain 与压力恢复 |
-| [可观测性](docs/observability_zh.md) | 日志、即时统计、精确用量、OTLP 指标与历史查询 |
-| [集群控制](docs/cluster_zh.md) | Registry/Router、Group 发布、Node 选点、路由与恢复 |
-| [应用扩展](docs/extensions_zh.md) | 自定义 Conductor/Proxy/Telemetry 与公开 Go API |
+完整的[文档索引](docs/index_zh.md)按操作列出节点、Sandbox、集群存储和扩展指南，并提供故障排查入口。
 
 <a id="responsibilities"></a>
 

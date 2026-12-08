@@ -4,17 +4,14 @@
 
 # Cluster control
 
-This contract follows cluster capabilities and state ownership across Registry, Router and Placer. Use the public ingress section first, then define Groups and configure roles. Membership/state and link protocols are reference material for operators and implementers; failures and recovery close the contract. Node-local Sandbox/Build behavior remains in its capability document.
+`cluster-ctl` runs Registry, Router and the optional Placer as independent services. Registry authenticates requests, selects Nodes and records execution ownership. Router accepts E2B control and data traffic and forwards it to the selected Node. Placer imports Group definitions onto Nodes when an external source manages them.
 
-`cluster-ctl` is the cluster control plane for large deployments, with three independent roles:
-
-- `registry`: maintains durable execution ownership, authenticates requests, selects Nodes and owns node connections.
-- `router`: a unified e2b-compatible entry point that locates the route owner by sandbox group and forwards the hot path directly to the node.
-- `placer` (optional): imports complete Group records and maintains conditional Node updates from the `node_list` view.
-
-Registry accesses durable execution metadata through typed repositories backed by SQLite, PostgreSQL or FoundationDB 7.3.77. SQLite is limited to one Registry; shared deployments use PostgreSQL or FoundationDB. Transactions and storage recovery belong to the selected database; Registry retains lifecycle rules, node connection ownership and command dispatch. Router and Placer use the same business protocols without importing a database client.
-
-**Read by task:** [First cluster](#minimum-cluster) · [Public ingress](#client-access) · [Groups and placement](#groups-and-placement) · [Configure roles](#configuration) · [State ownership](#membership-and-state) · [Link protocols](#protocols) · [Failure and recovery](#failure-and-recovery)
+| Task | Guide |
+|---|---|
+| Bring up a cluster and use it from the SDK | [One Registry, one Router and two Nodes](#minimum-cluster) · [Run a Sandbox through Router](#client-onboarding) |
+| Choose storage and configure services | [Storage backends](cluster-storage.md#storage-backend-choice) · [Role configuration and Node attachment](#configuration) |
+| Manage Groups and diagnose placement | [Node Group API and import](#groups-and-placement) · [Publication and selection diagnostics](#cluster-selection-diagnostics) |
+| Trace a request or investigate a failure | [Public ingress and identity](#client-access) · [Role topology](#roles-and-topology) · [Membership and ownership](#membership-and-state) · [Link protocols](#protocols) · [Failure and recovery](#failure-and-recovery) |
 
 <a id="minimum-cluster"></a>
 
@@ -207,7 +204,7 @@ checks real resources and artifacts on the actual request.
 
 ### 5. Exercise the SDK and retain recovery inputs
 
-Run the [client acceptance recipe](#client-onboarding) below with the same
+Run the [SDK example](#client-onboarding) below with the same
 Group/API key and canonical TemplateID. It covers Create, exec, files, pause,
 connect and delete through Router. Run it once with `KUASAR_NODE=node-a` and once with `KUASAR_NODE=node-b` to
 exercise both Nodes. The optional Placement header uses the explicit `node`
@@ -233,11 +230,10 @@ The standalone `kuasar-sandbox.identity` / `X-Kuasar-Sandbox-Identity` extension
 
 <a id="client-onboarding"></a>
 
-### Minimal cluster client acceptance
+### Run a Sandbox through Router
 
 Complete the [first-cluster setup](#minimum-cluster), or use an existing Group
-maintained directly on Nodes or by the optional Placer. This is a one-group
-acceptance path, not an HA reference configuration.
+maintained directly on Nodes or by the optional Placer. Use the same Group for every step.
 
 1. Register eligible nodes with matching runtime/kernel/artifact access and the
    intended selector labels. Ensure node-link full sync and completed GroupSupport publication for
@@ -357,6 +353,8 @@ The Registry specification owns the exact query/header/body schemas and repeats 
 
 For connect/exec-session/data, `sid` is the customer's expected stable SandboxID. It prevents requests from crossing lineage when a route_key is deleted and recreated.
 
+<a id="cluster-list-pagination"></a>
+
 #### Sandbox list pagination
 
 **Compatibility change:** cluster `GET /v2/sandboxes` (and its `/sandboxes`
@@ -392,11 +390,7 @@ only after an authenticated listing needs a continuation. Registry caches only
 a successfully loaded key; pages create no durable cursor sessions. Include
 this immutable record in consistent metadata backups and restore it with its
 namespace, then restart cache consumers as required by the recovery contract.
-A new namespace has a different key, and existing continuations must be
-discarded. Corrupt or previously deleted key records fail closed and are never
-silently replaced.
-There is no public cursor-key deletion or rotation API. Preserve the namespace
-key in database backups so existing continuations can remain valid.
+Clients must restart listing without `nextToken` after switching namespaces or restoring a backup that predates the key's initialization. If an initialized key is corrupt or has a recorded deletion, restore the matching namespace backup with its original key. There is no public cursor-key deletion or rotation API.
 
 <a id="router-control-plane"></a>
 
@@ -425,7 +419,7 @@ A connect Node Ack projects only NodeSandboxID, TemplateID, Profile, and Envd/Tr
 
 The public exec-session endpoint is `POST /sandboxes/{stableSandboxID}/exec-sessions`. Requests require group, route-key, and the original `X-API-KEY`, with optional `X-Kuasar-Migration-Token`. The body permits only an empty body, `{}`, or strict `ttlSeconds` plus `conditions:[{"expr":"..."}]`. The entire original body, including trailing whitespace, is limited to 64 KiB. Missing conditions and `[]` are unrestricted and normalize to nil. Explicit `null`, unknown/duplicate fields, empty expr, a second JSON value, negative values, or exceeded TTL/condition bounds return 400.
 
-The router passes the API key to the registry verifier without writing it into the command. CmdExecSession explicitly carries APISecretFingerprint, expected Profile, TTLSeconds, ExecConditions, and optional MigrationToken/cluster context. The node is the sole signer: before any activation mutation, it authoritatively compiles conditions and signs. Ack returns only `ExecSessionResult`, followed by asynchronous resume under the existing eager contract. Conditions do not enter Route/record/event/metadata/log. Deferred activation in [#240](https://github.com/kuasar-sandbox/orchestrator/issues/240) remains separate work. The registry joins the result with the current stable-lineage Route; after checking consistency, the router returns:
+The router passes the API key to the registry verifier without writing it into the command. CmdExecSession explicitly carries APISecretFingerprint, expected Profile, TTLSeconds, ExecConditions, and optional MigrationToken/cluster context. The node is the sole signer: before any activation mutation, it authoritatively compiles conditions and signs. Ack returns only `ExecSessionResult`, followed by asynchronous resume under the existing eager contract. Conditions do not enter Route/record/event/metadata/log. The registry joins the result with the current stable-lineage Route; after checking consistency, the router returns:
 
 ```http
 HTTP/1.1 201 Created
@@ -446,7 +440,7 @@ The router first separates ordinary legacy targets from the native exec logical 
 - Ordinary HTTP uses only the legacy port from Host/`E2b-Sandbox-Id + E2b-Sandbox-Port`. Except for the exact value `exec`, it does not interpret `E2b-Sandbox-Service`; that header remains an application header in the inner request. Non-CONNECT requests selecting `exec` return **405** with `Allow: CONNECT` before route lookup or activation.
 - CONNECT without a service also uses a legacy raw port.
 - `E2b-Sandbox-Service: exec` is the integrated portless CONNECT target. A port may coexist but does not select the backend.
-- The complete cluster service-aware forwarding contract for `forward|e2b:envd|e2b:code-interpreter` is tracked in [#63](https://github.com/kuasar-sandbox/orchestrator/issues/63). Current cluster ingress does not advertise those three header values as supported backend selectors. The final node chooses its backend from its locally trusted profile.
+- Cluster ingress does not accept `forward`, `e2b:envd` or `e2b:code-interpreter` as backend selectors. The final node chooses its backend from its locally trusted profile.
 
 Legacy sid-host data-plane credential rules are:
 
@@ -547,6 +541,8 @@ Registry retains protected object credentials from authoritative Node facts; it 
 
 Node owns the Group definition and the context copied into each new Sandbox or Build. Registry selects eligible Nodes from their published Group support. Placer imports desired definitions and maintains conditional Node updates; Create, Build and API-key verification no longer call Placer.
 
+<a id="node-group-persistence"></a>
+
 ### Node Group authority
 
 The same business operation serves the Node HTTP/UDS API and trusted NodeLink commands. Public requests use `X-API-KEY`; the full MAC is verified before reading private context or exposing a revision. A fingerprint prefix is only a candidate filter. Current credential pairs authorize new Group creation; retained owner roots continue to authorize management of existing Groups and objects.
@@ -558,9 +554,11 @@ The same business operation serves the Node HTTP/UDS API and trusted NodeLink co
 | Create/update | `PUT /groups?group=...` with `{"expected_version":0,"context":{...}}` |
 | Delete | `DELETE /groups?group=...&expected_version=...` |
 
-Names are query parameters, so a Group containing `/` does not become a URL path. Updates require the observed revision; zero creates only a never-existing Group. Delete retains a tombstone. Re-creation requires its known revision and is an explicit operation. Listing is bounded to 128 entries. Bodies and NodeLink envelopes have a 1 MiB limit; the context budget reserves envelope space. Unknown fields, duplicate fields, invalid templates and credential or placement fields outside their defined interfaces are rejected.
+Names use UTF-8, allow slashes, reject control characters and have a 1,024-byte limit. Pass the name in the query string. A list returns up to 128 entries. Updates replace the entire context using the observed revision. Zero creates a name that has never existed.
 
-Context contains optional `templateID`, `sandbox_config`, `image_repo`, `registry_auth`, `target_port`, `project_id` and metadata. Private repository credentials remain at the Node. Registry receives only the support needed for authentication and selection, including Group revision, allowed full API fingerprints and an optional default template. Group snapshots/deltas are ordered and bounded, and tied to the original Node registration. Incomplete snapshots do not make a Node selectable; overflow or a sequence error forces a fresh connection/snapshot.
+The Node encrypts the root material and private context in its SQLite `node_groups` row. Deletion clears these encrypted values and leaves the name, revision and owner fingerprint. Re-creation requires the same owner, a currently allowed pair and the tombstone revision. A stale revision rolls back both the Group change and any key renewal in the same transaction. Trusted renewal can extend the existing pair to a later absolute expiry, preserving a permanent pair and the active Group's manifest-root binding. A standalone `AddKeyPair` operation replaces the expiry.
+
+Context supports `templateID`, `sandbox_config`, `image_repo`, `registry_auth`, `target_port`, `project_id` and `metadata`. Omit `templateID` or pass null for a Group without a default. A nonempty `sandbox_config` requires a default. A Build can use `image_repo` and resolved `registry_auth` without one. Node rejects an explicitly empty or invalid template, unknown or duplicate fields and request-only placement constraints. The HTTP PUT body is limited to 1 MiB. Private context leaves 8 KiB of the 1 MiB NodeLink frame for its envelope. The projected support must also fit the shared record budget before commit.
 
 Local business import is explicit:
 
@@ -569,6 +567,21 @@ node-ctl group apply --socket /run/sandbox/node-ctl.socket -f /etc/sandbox/group
 ```
 
 It reads `E2B_API_KEY` and submits a file, or regular `.json` files in lexical directory order, through the same UDS `/groups` API. Each file contains `group`, a `context` object and optional `expected_version`. Without a revision it reads once, then performs one CAS, including an authorized tombstone revision. A conflict is reported without re-reading or retrying. Files commit independently; errors identify the failed files and do not roll back successful ones. It installs no root keys, watches no files, and never prunes missing entries.
+
+<a id="group-support-publication"></a>
+
+### How Registry publishes Group support
+
+A committed Group change advances the Node-wide SQLite catalog sequence. When the normalized context and manifest-key carrier are unchanged, renewing the same pair alone preserves the Group revision. The Node reads the catalog boundary and its support rows in one snapshot. Each row projects the Group revision, optional default template and routing by authentication reference. Private Group context stays on the Node.
+
+Registry binds a full report to the original Node registration, sync ID, sequence and count. It checks batch offsets and limits each batch to 128 rows, 128 authentication entries and 256 KiB of encoded rows. A caller retrying a batch after an unknown outcome must supply the same identity, offset and contents. Registry rechecks the registration in every write transaction and removes prior support in bounded pages before publishing the directory. Reverse indexes, authentication references, support rows and progress commit together. A reconnect, sequence gap or subscriber overflow starts a fresh snapshot.
+
+Selection reads the Group row, stable publication marker and current Node registration together. Ordered deltas advance a separate sequence cursor, so a change to another Group leaves the selected row and marker intact. Registry retains separate authentication references for support rows and live Sandbox/Build ownership. Each lifecycle transaction retains or releases its object reference. Registry reclaims material only after a bounded serializable prefix check finds the last reference gone. Node reaping finishes after cleanup under the original claim, preserving newer registrations and credentials retained by existing objects.
+
+<a id="placement-responsibilities"></a>
+<a id="placer-placement"></a>
+<a id="placer-placesandbox"></a>
+<a id="placer-placebuild"></a>
 
 ### Registry selection and request inputs
 
@@ -579,6 +592,8 @@ The optional `X-Kuasar-Sandbox-Placement` JSON header has the same schema as `ku
 Registry scans bounded pages of normally published Group support, verifies the complete API-key MAC, then filters Node liveness, draining/zone state, caller selectors, runtime compatibility and Build admission capacity. It samples distinct candidates and chooses by load. The intent transaction rechecks the selected publication, original registration and relevant Node conditions. `placement.candidates` and `placement.zone_admit_max` configure this Registry decision.
 
 Valid unannotated legacy SNP templates remain usable. An annotated SNP additionally requires the same Node's runtime label to match both bundle basename and declared digest. Invalid annotations fail without stripping metadata or falling back. Selection performs no artifact I/O and does not infer identity from a host's default runtime. For an opaque migration token, the destination Node decrypts and validates the actual restored template; Registry does not substitute the Group default or historical initial template as its runtime requirement.
+
+<a id="cluster-selection-diagnostics"></a>
 
 ### Runtime inventory and selection diagnostics
 
@@ -651,11 +666,22 @@ without request selectors. `registration.fence` is an opaque comparison token,
 not a time or credential. Use per-object status and the native resource tools to
 investigate actual work; do not dump private Group reads into shared logs.
 
-### Acceptance, recovery and delivery order
+### Node command delivery and recovery
 
 An intent owns a stable logical ID and an exact Node-local generation. Timeout, lost ACK, generic 400/409/429, NotFound and absence from a report do not prove nonexecution. Cleanup responsibility remains until authoritative object facts or existing reclamation rules resolve it. Late failure cannot regress a newer fact. Only the structured `GroupVersionConflict` produced at initial Node admission, before input copy or core effects, can retire that exact fresh delivery through the atomic intent/registration guard. The client receives the conflict; Registry does not hide it by an implicit retry. No persistent command execution journal or exactly-once promise is introduced.
 
-Reader SDKs, tools and binaries must be published and available before the snapshot producer emits annotated references. RouteLink v2 separates control and data projections; incompatible old peers must not be treated as compatible. Deployment requires a coordinated consumer/protocol upgrade before enabling new writers.
+RouteLink v2 requires peers that support its separate control and data projections. During a rollout, upgrade readers before enabling writers that emit annotated references. See [snapshot runtime compatibility](sandbox-lifecycle.md#snapshot-runtime-compatibility) for reader requirements.
+
+<a id="placer-responsibilities"></a>
+<a id="placer-principles"></a>
+<a id="placer-provider--importer"></a>
+<a id="placer-import-reconciliation"></a>
+<a id="placer-source-owner-selection"></a>
+<a id="placer-page-processing"></a>
+<a id="placer-selector-patch-refresh"></a>
+<a id="placer-key-distribution"></a>
+<a id="provider-import-boundary"></a>
+<a id="importsource"></a>
 
 ### Placer import and explicit apply
 
@@ -669,20 +695,6 @@ Background import may create an absent Group or renew an unchanged context. A di
 
 After a lost reply, the pending operation keeps its original definition, revision and absolute key expiry. A read observing equal context proves only the context state, not that key renewal committed. Only the matching positive Node ACK confirms renewal; unknown writes are retried with the original conditional identity. A changed revision is reported as conflict, without automatic rebase. The bounded in-memory cache can evict confirmed optimization entries but never discards unresolved writes to make room for new ones. Source removal or target-set shrink does not implicitly delete Groups; deletion is an explicit Node operation.
 
-<a id="placement-responsibilities"></a>
-<a id="placer-responsibilities"></a>
-<a id="placer-principles"></a>
-<a id="placer-provider--importer"></a>
-<a id="placer-import-reconciliation"></a>
-<a id="placer-source-owner-selection"></a>
-<a id="placer-page-processing"></a>
-<a id="placer-selector-patch-refresh"></a>
-<a id="placer-placement"></a>
-<a id="placer-registry-selection-of-a-placer"></a>
-<a id="placer-placesandbox"></a>
-<a id="placer-placebuild"></a>
-<a id="placer-key-distribution"></a>
-<a id="provider-import-boundary"></a>
 <a id="configuration"></a>
 
 ## Role configuration and node attachment
@@ -1129,9 +1141,9 @@ Registry adapts this to the existing node_list protocol: reset, initial items, b
 
 #### Scale and latency boundaries
 
-The ten-million-sandbox design target does not allocate a watch, Registry copy or cache entry for every sandbox. Router's hot path uses its bounded cache and goes directly to the node. Metadata writes touch the affected identity, exact indexes and ownership; lists and reaping are paginated. High-frequency node usage does not feed the low-frequency directory.
+Router's hot path uses its bounded cache and goes directly to the node. Metadata writes touch the affected identity, exact indexes and ownership; lists and reaping are paginated. High-frequency node usage does not feed the low-frequency directory.
 
-Durable transaction latency remains part of the cold Reserve/registration path. Compare it with the old implementation using the same workload, concurrency, data size and durability assumptions. A former in-memory/no-WAL baseline is not a durability-equivalent latency promise. Passing interface, native ABI and correctness tests does not establish a ten-million-object capacity or p99 SLO; those require the delivery workload measurements.
+Cold Reserve and registration latency includes durable transaction time. For capacity planning, measure the deployed backend and durability settings with the expected concurrency and data volume.
 
 <a id="registry-gc"></a>
 
@@ -1500,6 +1512,8 @@ The nodelink owner and route owner jointly converge orphan cleanup. They first l
 
 <a id="placer-discovery"></a>
 
+<a id="placer-registry-selection-of-a-placer"></a>
+
 #### Placer discovery
 
 ```text
@@ -1513,8 +1527,6 @@ ready placer view from memberlist meta
 ```
 
 Memberlist supplies the ready importer contenders for each source lease. It is not a Create/Build request path. Source pages, lease fences and conditional Node commands follow [Group import](#groups-and-placement); no Place, verify-key or selector-patch endpoint is exposed.
-
-<a id="importsource"></a>
 
 <a id="router-boundary"></a>
 
@@ -1601,7 +1613,7 @@ This cache is protected state inside the router process. Root credentials and to
 
 `route_revision` is the Route record's complete 10-byte committed stamp, encoded as 20 hexadecimal characters. For the same database history and cache identity, compare all bytes: older versions cannot overwrite a resident entry, and an equal version with a different NodeSandboxID is rejected. Equal version plus equal target can refresh endpoints. Zero or incomplete versions cannot enter the cache. Eviction/TTL removes the resident guard; there is no unbounded history across eviction.
 
-Ports are not parsed from route_key. A legacy port comes from `E2b-Sandbox-Port`, the `<port>-<sandbox_id>` Host, CONNECT authority, or route_link's `target_port`. `target_port>0` enforces that port: use it when the request omits a port, and reject an explicitly conflicting port with 400. If all sources are missing, legacy requests return 400; the router does not default to 49983. `exec` is a portless logical service. A request may carry a port, but the router does not use it to select the backend and does not reject an omitted port. Port contracts for other explicit services remain within the [#63](https://github.com/kuasar-sandbox/orchestrator/issues/63) scope.
+Ports are not parsed from route_key. A legacy port comes from `E2b-Sandbox-Port`, the `<port>-<sandbox_id>` Host, CONNECT authority, or route_link's `target_port`. `target_port>0` enforces that port: use it when the request omits a port, and reject an explicitly conflicting port with 400. If all sources are missing, legacy requests return 400; the router does not default to 49983. `exec` is a portless logical service. A request may carry a port, but the router does not use it to select the backend and does not reject an omitted port.
 
 <a id="router-in-flight-requests"></a>
 
@@ -1727,45 +1739,11 @@ Group inputs and tenant roots must be retained by their administration/import so
 
 <a id="registry-cluster-stub-e2e"></a>
 
-### Cluster stub e2e
+### Verify cluster links and recovery
 
-`node-stub-ctl` is this repository's cluster e2e node stub. It connects to Registry using real node_link; one process can simulate multiple nodes without starting microVMs. Each process has distinct admin, API and Data listeners. Ready JSON returns `admin`, `api`, `data`, and each node registers APIEndpoint and DataEndpoint. It simulates node control behavior except microVM/application execution:
+In a matching source workspace, run `REQUIRE_CLUSTER_STUB=1 bash test/source/cluster_stub.sh` to exercise registration, command delivery and reconnect reports through real Registry and Router processes. Each `node-stub-ctl` process can simulate multiple Nodes and exposes separate admin, API and data listeners. Use `restart-link` to exercise reconnection. `reboot-empty` clears the simulated state. The fixture defaults to isolated FDB. Set `CLUSTER_STUB_BACKEND=sqlite` for a single Registry. PostgreSQL requires `CLUSTER_STUB_BACKEND=postgres` and `STORAGE_TEST_POSTGRES_DSN` pointing to an isolated test database.
 
-- Node registration, heartbeats, draining, usage and Build budgets.
-- Receiving `key_put/key_drop/create/connect/exec_session/delete/build_register` commands and returning ACKs.
-- Publishing READY/dead route events according to configured sandbox behavior.
-- Publishing full Build snapshots, BuildUpsert and BuildDelete; an empty reconnect snapshot can converge a lost Delete.
-- The admin listener offers only node-stub-ctl management queries; the API listener simulates conductor control APIs; the Data listener simulates ordinary data, CONNECT and exec.
-- Node actions including `restart-link`, `reboot-empty` and `crash/start`.
-
-Source stub integration runs with `REQUIRE_CLUSTER_STUB=1 bash test/source/cluster_stub.sh`
-or the required `make test-source` gate. It uses the selected source workspace
-and starts real control-plane processes without a MicroVM. The default uses an isolated FDB fixture; `CLUSTER_STUB_BACKEND=sqlite|postgres` selects the other real backends. The required source gate runs the supported topology matrix and explicitly provisions PostgreSQL before its transaction/repository contracts, so a missing DSN cannot silently drop that backend. Prepared product
-E2E uses the [shared public runner and focused cases](../CONTRIBUTING.md#node-validation).
-`test/source/cluster_stub.sh` covers N=1 and multi-member Registry, joint/old_grace membership cutover, group import, key distribution, explicit create/Reserve, stable-SandboxID CmdConnect, SandboxID↔NodeSandboxID translation, control/build reaching the API listener, data/exec reaching the Data listener, ExecSession Reserve/CmdExecSession issuance, `service=exec` KAT rejection/two-hop validation and the second-hop buffered tunnel, route cache, BuildRegister, orphan-route cleanup, reconnect full-sync convergence after a lost Build Delete, and emptied-node convergence. The stub's `reboot-empty` deliberately empties simulated state; it is not proof that real conductor startup deletes durable SQLite rows.
-
-The maintained prepared-product cases cover complementary paths:
-
-| Case | Real path |
-|---|---|
-| `orchestrator.cluster-lifecycle.sh` | FDB + Placer lifecycle/Build, Router restart and retained status |
-| `orchestrator.cluster-lifecycle-sqlite.sh` | One SQLite Registry + two Nodes; no Placer; direct root/Group apply, CRUD/CAS/tombstone/recreation, Registry restart and VM lifecycle |
-| `orchestrator.cluster-lifecycle-postgres.sh` | Three PostgreSQL-backed Registries + two Nodes with the same direct Group and VM acceptance |
-| `orchestrator.cluster-recovery.sh` | Three FDB Registries; actual redirected NodeLink owner restart, fresh publication, then one real Create/data/Delete |
-| `orchestrator.cluster-reset.sh` | Retained dead ownership, Reset/Wake and exact parent deletion |
-| `orchestrator.cluster-faults.sh` | Delivered NodeLink fault relay; ambiguous ACK and initial Group-version conflict behavior with real execution |
-| `orchestrator.cluster-migration.sh` | Real VM migration/KMT and late-source cleanup |
-| `orchestrator.cluster-legacy-runtime.sh` | A real current capture with an unannotated reference, plus a different valid runtime identity; runtime selection and final Node rejection. This is reference compatibility, not old-producer provenance. |
-
-Readiness compares the Node's committed Group revision with completed Registry
-support for that exact current registration. Key verification alone cannot open
-the gate. The owner-recovery case confirms the actual redirected owner before
-restarting it; recovery readiness must succeed before its one Create. Read-only
-guest health polling does not authorize replaying a mutating operation. Final
-cleanup follows Registry's stable identity to the actual node-local generation.
-Syntax/helper/source gates do not replace the required native KVM run. Prepared
-inputs must include the PostgreSQL image and fault relay for cases that declare
-them; missing helpers are failures, not a reason to silently skip coverage.
+To exercise a running Sandbox, persistent Node state or migration, run the corresponding [product case on real Nodes](../CONTRIBUTING.md#node-validation). When checking Group recovery, match the local revision to Registry's completed publication for the current registration before submitting Create.
 
 <a id="router-reliability"></a>
 
@@ -1803,7 +1781,7 @@ An importer outage stops new maintenance and renewal; Registry continues to auth
 
 ### Placer Performance
 
-Node views and source pages are bounded. Import visits static targets rather than scheduling each request. Confirmed lease bindings are a bounded optimization; unresolved writes consume capacity until reconciled. Registry performs P2C using sampled published support, without calling Placer or reading artifacts. Performance acceptance must report both Registry request latency and import/report overhead against the same workload before and after the change.
+Node views and source pages are bounded. Import visits static targets rather than scheduling each request. Confirmed lease bindings are a bounded optimization; unresolved writes consume capacity until reconciled. Registry performs P2C using sampled published support, without calling Placer or reading artifacts.
 
 <a id="related-contracts"></a>
 

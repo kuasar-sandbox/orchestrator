@@ -157,7 +157,7 @@ python3 /path/to/prepared/test/e2e/e2e run --workdir /path/to/prepared --include
 准备阶段必须提供所选产品、helper 可执行文件和本地镜像。KVM 用例还要求 Linux、
 root、systemd 与已准备的 Kernel/Runtime；缺少输入直接失败。共享 helper 只负责
 fixture、进程、网络、HTTP 和观测原语，每个 case 自己拥有测试场景。
-聚合与发布验收见项目 [E2E 合同](https://github.com/kuasar-sandbox/kuasar-sandbox/issues/172)。
+聚合与发布验收见项目 [E2E 合同](https://github.com/kuasar-sandbox/kuasar-sandbox/blob/main/test/README_zh.md)。
 
 [Owner 覆盖表](#node-validation) 将每个实质合同映射到维护的独立用例。
 
@@ -212,25 +212,7 @@ migrate,node-link(注册/事件/命令往返)等).
 Helper 回归直接执行资源用例使用的就绪、grow 事件和实时 reservation 判定，覆盖
 延迟、非法及被后续状态替代的观察值；同时验证 capture 结果完整性和先恢复再准备的顺序。
 
-产品 E2E 遵循 **预构建产品 → prepare → `<suite>.<case>.sh` → 统一公开 runner**。
-完整文件名是 case ID，第一段是 suite。项目只使用 `basic`、`storage`、`image`、
-`network`、`sandbox`、`snapshot`、`orchestrator`、`builder`、`telemetry` 九个 suite。
-用例消费 `BIN`、`WORK`、`OUT`、`E2E_LIB`、已准备的 helper 路径与本地镜像；
-不编译、不发现兄弟源码仓、不自动拉取后备镜像、不以主机产品替代缺失的准备输入。
-真实 guest build、flatten、snapshot 与 publish 是被测操作，继续真实执行。
-
-在已组装的项目平台目录中，使用唯一公开入口：
-
-```sh
-python3 test/e2e/e2e prepare --release-dir /path/to/platform --workdir /path/to/prepared
-python3 /path/to/prepared/test/e2e/e2e list --suite orchestrator
-python3 /path/to/prepared/test/e2e/e2e run --workdir /path/to/prepared --include orchestrator.lifecycle.sh
-```
-
-准备阶段必须提供所选产品、helper 可执行文件和本地镜像。KVM 用例还要求 Linux、
-root、systemd 与已准备的 Kernel/Runtime；缺少输入直接失败。共享 helper 只负责
-fixture、进程、网络、HTTP 和观测原语，每个 case 自己拥有测试场景。
-聚合与发布验收见项目 [E2E 合同](https://github.com/kuasar-sandbox/kuasar-sandbox/issues/172)。
+按[构建与测试](#build-and-test)准备制品并执行用例，根据下表选择要检查的行为。
 
 | 维护的用例 | 必需断言 |
 |---|---|
@@ -275,6 +257,8 @@ go test ./internal/orch -run '^$' -bench '^BenchmarkNativeUsageBatch$' -benchmem
 
 此 benchmark 在每批 1/16/64 个对象下读取真实 SQLite 对象和原生 saved 文件,
 报告分配量及保留 FD/goroutine 的变化; 不代表 guest 采样或远端导出吞吐.
+
+Checkpoint 性能实验使用[平台测量脚本](test/perf/run_checkpoint_platform.py)。从选定的源码工作区执行 `python3 test/perf/run_checkpoint_platform.py --help` 查看所需输入和输出选项。
 
 <a id="cardinality-benchmarks"></a>
 

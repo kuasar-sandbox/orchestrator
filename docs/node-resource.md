@@ -8,7 +8,7 @@
 
 Begin with units and configuration, then request patches. Capacity, allocatable memory, startup target and host reservations have different owners. The model, wire protocol and recovery sections preserve the implementation contract needed to extend or diagnose the controller.
 
-**Read by task:** [Terms](#units-and-terms) · [Configure](#resource-policy) · [Request resources](#request-resources) · [Resource pools](#resource-pools) · [Model](#resource-model) · [Protocol](#controller-protocol) · [Admission](#admission-and-pressure) · [Recover](#recovery)
+**Read by task:** [Terms](#units-and-terms) · [Configure](#resource-policy) · [Request resources](#request-resources) · [Resource pools](#resource-pools) · [Cache grants](#elastic-cache-memory) · [Model](#resource-model) · [Protocol](#controller-protocol) · [Admission](#admission-and-pressure) · [Recover](#recovery)
 
 <a id="operate-resources"></a>
 
@@ -482,6 +482,104 @@ and runner supply, then chooses the lowest runtime utilization, with random ties
 Create permits green/yellow; normal Resume also permits red; resource Recovery
 permits every level subject to its complete memory budget and startup checks.
 
+<a id="elastic-cache-memory"></a>
+
+### Elastic diff_cow cache memory
+
+A sandbox negotiating `cache_budget_v1` retains its configured
+`resources.diff_cow.cache_size` as its ceiling. The node atomically
+admits its Guest startup reservation and small initial cache grant.
+Later cache requests use an independent cache ledger. The optional
+`cache_capacity` limits total granted cache; omission leaves that quota unlimited.
+Cache grants do not consume `allocatable.memory`, Guest emergency or protected
+headroom, or Guest allocation tokens/history. An explicit cache cap may exceed
+the Guest memory capacity. These are separate accounting limits; actual physical
+allocation can still fail and is rolled back normally. The cache remains owned by `sandbox-ctl` in `ctl/` with no new
+cgroup hierarchy or Guest balloon changes.
+
+When a cache grant is denied, existing clean LRU eviction and dirty writeback
+continue. A node reclaim target is advisory until the sandbox has safely
+evicted clean pages, physically returned their memory, and acknowledged the
+smaller reservation. On node-controller restart, recovery provisionally charges
+the configured cache maximum until an authenticated StateSync confirms the
+current grant. Recovery retains already-held cache even above a lowered cap,
+then denies new cache growth until confirmed returns make room. StateSync checks
+Guest and cache grants separately; reducing one cannot authorize growth of the
+other. Older peers retain the original fixed cache behavior.
+
+Initial and runtime cache grants use 4 MiB units, with a page-aligned tail for
+smaller configured limits. `resources.diff_cow.cache_idle_after` (default `10s`)
+only determines when untouched Clean pages count as idle. Those pages remain
+valid; a hit removes them from idle statistics.
+
+#### Node-coordinated reclaim
+
+Clients and nodes negotiate `cache_reclaim_v1` at Admit and confirm it again at
+StateSync. An idle opportunity produces one finite intent. The sandbox waits for
+a node permit before using its existing gentle worker. The worker returns unused
+buffers first, then Clean pages in LRU order, preserving the minimum grant and
+Dirty/Loading/Writeback protections. It does not recheck per-page idle time while
+executing a permit. Ordinary cache replacement and lifecycle release are separate
+from this background policy.
+
+The node bounds **authorized bytes**, initially at 64 MiB/s, a 16 MiB burst, at
+most four outstanding tasks/16 MiB, and at most 4 MiB per task. These internal
+bounds do not promise that physical completion is uniform in every time window.
+Waiting does not accumulate an unlimited reclaim debt. Cache reclaim tokens are
+independent of Guest allocation tokens.
+
+An optional `resource_listen.pools[].cache_low_watermark` is an absolute byte
+threshold, separate from `watermarks.memory/cpu`. Omission disables the low-water
+pause, even when a finite `cache_capacity` is present. A threshold also works
+without a finite cache cap. A pool at or below its threshold retains valid idle
+intents but pauses new permits unless **that pool** has a valid cache request
+exceeding confirmed independent quota headroom. Other pools' shortages, Guest
+pressure and ordinary rate waiting do not reopen it. Already issued tasks finish.
+
+Autonomous reclaim is primary. An ordinary rate-waiting autonomous intent counts
+as schedulable supply. An unissued intent held by its own pool's low-water rule,
+or temporarily disconnected, remains retained but is not schedulable. Any issued
+unfinished autonomous task still suppresses supplemental yield across the node,
+including after disconnect. Only with no schedulable autonomous supply and no
+unfinished autonomous task may a cache-blocked pool ask its larger cache holders
+to yield. Both sources use the same finite executor and node bounds. If new
+schedulable autonomous supply arrives during yield, existing bounded yield tasks
+finish and no new yield is issued before autonomous work. Returns never credit a
+different resource pool.
+
+Task run identity, sequence, source, intent, maximum bytes and absolute target
+are immutable. The target is the issue-time reservation minus the permit bytes;
+it never enlarges the maximum. Each intent has a stable observation and finite
+remaining amount. Retransmission cannot refill it. Completion includes the actual
+capacity and the next intent (or explicit none), settled before the next scheduling
+decision. Partial/zero attempts finish; unchanged fruitless observations cannot
+perpetually block yield by changing ID or time. Low-frequency probes use ordinary
+permits and do not outrank an available yield task.
+
+Pure intent/completion updates use `cache_reclaim_update`, not a zero-growth
+budget request, and preserve outstanding cache-growth demand. A completion outbox
+is kept until its sequence is explicitly acknowledged. Duplicate completion
+cannot subtract a later cache grant. Granted cache and the worker's confirmed
+physical capacity are distinct: growth must be physically confirmed before a new
+reclaim task can use its baseline, including across StateSync or partial allocation
+rollback. Cache/coordination locks are not held during network or physical work.
+
+A timeout never cancels an issued task. On restart, inventory and authenticated
+StateSync recover all possible holders and their task/outbox before new permits.
+Known cache maxima are conservatively charged; unknown live cache ownership uses
+an independent recovery barrier, never a fabricated zero charge or a Guest-budget
+substitute. New cache allocation waits for that barrier to be resolved. Confirmed
+consumer exit can retire its authority through the existing lifecycle.
+
+Mixed versions remain compatible: a new client on an old node keeps its admitted
+legacy mode; a coordinated run cannot silently downgrade on reconnect. Old clients
+may still reclaim locally, so complete node-wide rate/source guarantees apply only
+after all participating elastic clients support coordination and unresolved legacy
+work is reconciled. `resource status` exposes rate, in-flight bytes/tasks, retained
+low-water intents, recovery-pending and legacy participant counts. Pool snapshots
+and `node.cache.*` telemetry keep cache capacity/allocation separate from Guest
+memory; an omitted cache cap is reported as unlimited rather than divided by zero.
+
 <a id="pool-growth-limits"></a>
 
 ### Growth limits and numeric validation
@@ -615,21 +713,9 @@ protocol and portable artifacts carry no host-specific pool IDs.
 
 <a id="pool-regression"></a>
 
-### Real-environment regression
+### Verify NUMA placement
 
-With the usual prepared E2E `BIN`, `E2E_LIB`, `WORK`, `OUT`, execute image and
-Zot inputs, run `test/e2e/manual/resource-pools.sh` with
-`RESOURCE_POOL_NUMA_NODES="0 1"` on two actual memory-bearing NUMA nodes. It uses
-the existing isolated E2E topology and checks Builder release, both pool ledgers,
-VMM CPU/memory masks, conductor restart, durable balancing intent, guest process
-and disk preservation, and ordinary cross-pool Resume. Use an isolated workbench
-with KVM, systemd, cgroup v2 and disk-backed temporary storage. This manual test
-requires two NUMA nodes; the source-gate systemd fixture also supports one node.
-
-`test/e2e/cases/orchestrator.static-startup.sh` exercises controller-omitted and
-disabled IMG, fresh SNP/SBX, memory Resume and cold Resume with explicit startup.
-Allocator tests use virtual time for byte-per-second rates, including the actual
-sandboxer reservation adapter and node wire server, without waiting days.
+Use the [two-NUMA-node case](../test/e2e/manual/resource-pools.sh) with `RESOURCE_POOL_NUMA_NODES="0 1"` naming two actual memory-bearing nodes. Run with prepared E2E products and helpers on an isolated host with KVM, systemd, cgroup v2 and disk-backed temporary storage. Inspect the VMM CPU and memory masks, both pool ledgers after a Conductor restart, and guest process and disk state after a cross-pool Resume. The [deployment procedure](node.md#numa-deployment-with-multiple-pools) gives the production configuration and inspection commands.
 
 <a id="controller-design"></a>
 
@@ -817,8 +903,7 @@ straight from green/yellow/red to critical. Request origin has no role:
 Eligibility still requires actual full initial memory, startup coordination,
 rate tokens, and the existing authentication/ownership checks. Direct API,
 Proxy, internal launch paths and node command execution use this same rule.
-Cluster placement preferences belong to #46; yellow is not a node-side
-cluster-create rejection mode. NodeList has no dynamic zone fields or aliases.
+Cluster Create is eligible on a yellow node under the same admission checks. NodeList has no dynamic zone fields or aliases.
 
 A failure round is a time-progressed recheck of the same valid demand and
 launch/token identity. Concurrent duplicates, credential/shape errors,
@@ -1183,100 +1268,3 @@ Lifecycle cumulative usage is read through [native stats/usage](observability.md
 - [sandboxer/pkg/resource](https://github.com/kuasar-sandbox/sandboxer/tree/main/pkg/resource).
 - [internal/nodectl](../internal/nodectl).
 - [internal/sandboxcfg/resource.go](../internal/sandboxcfg/resource.go).
-
-
-### Elastic diff_cow cache memory
-
-A sandbox negotiating `cache_budget_v1` retains its configured
-`resources.diff_cow.cache_size` as its ceiling. The node atomically
-admits its Guest startup reservation and small initial cache grant.
-Later cache requests use an independent cache ledger. The optional
-`cache_capacity` limits total granted cache; omission leaves that quota unlimited.
-Cache grants do not consume `allocatable.memory`, Guest emergency or protected
-headroom, or Guest allocation tokens/history. An explicit cache cap may exceed
-the Guest memory capacity. These are separate accounting limits; actual physical
-allocation can still fail and is rolled back normally. The cache remains owned by `sandbox-ctl` in `ctl/` with no new
-cgroup hierarchy or Guest balloon changes.
-
-When a cache grant is denied, existing clean LRU eviction and dirty writeback
-continue. A node reclaim target is advisory until the sandbox has safely
-evicted clean pages, physically returned their memory, and acknowledged the
-smaller reservation. On node-controller restart, recovery provisionally charges
-the configured cache maximum until an authenticated StateSync confirms the
-current grant. Recovery retains already-held cache even above a lowered cap,
-then denies new cache growth until confirmed returns make room. StateSync checks
-Guest and cache grants separately; reducing one cannot authorize growth of the
-other. Older peers retain the original fixed cache behavior.
-
-Initial and runtime cache grants use 4 MiB units, with a page-aligned tail for
-smaller configured limits. `resources.diff_cow.cache_idle_after` (default `10s`)
-only determines when untouched Clean pages count as idle. Those pages remain
-valid; a hit removes them from idle statistics.
-
-#### Node-coordinated reclaim
-
-Clients and nodes negotiate `cache_reclaim_v1` at Admit and confirm it again at
-StateSync. An idle opportunity produces one finite intent. The sandbox waits for
-a node permit before using its existing gentle worker. The worker returns unused
-buffers first, then Clean pages in LRU order, preserving the minimum grant and
-Dirty/Loading/Writeback protections. It does not recheck per-page idle time while
-executing a permit. Ordinary cache replacement and lifecycle release are separate
-from this background policy.
-
-The node bounds **authorized bytes**, initially at 64 MiB/s, a 16 MiB burst, at
-most four outstanding tasks/16 MiB, and at most 4 MiB per task. These internal
-bounds do not promise that physical completion is uniform in every time window.
-Waiting does not accumulate an unlimited reclaim debt. Cache reclaim tokens are
-independent of Guest allocation tokens.
-
-An optional `resource_listen.pools[].cache_low_watermark` is an absolute byte
-threshold, separate from `watermarks.memory/cpu`. Omission disables the low-water
-pause, even when a finite `cache_capacity` is present. A threshold also works
-without a finite cache cap. A pool at or below its threshold retains valid idle
-intents but pauses new permits unless **that pool** has a valid cache request
-exceeding confirmed independent quota headroom. Other pools' shortages, Guest
-pressure and ordinary rate waiting do not reopen it. Already issued tasks finish.
-
-Autonomous reclaim is primary. An ordinary rate-waiting autonomous intent counts
-as schedulable supply. An unissued intent held by its own pool's low-water rule,
-or temporarily disconnected, remains retained but is not schedulable. Any issued
-unfinished autonomous task still suppresses supplemental yield across the node,
-including after disconnect. Only with no schedulable autonomous supply and no
-unfinished autonomous task may a cache-blocked pool ask its larger cache holders
-to yield. Both sources use the same finite executor and node bounds. If new
-schedulable autonomous supply arrives during yield, existing bounded yield tasks
-finish and no new yield is issued before autonomous work. Returns never credit a
-different resource pool.
-
-Task run identity, sequence, source, intent, maximum bytes and absolute target
-are immutable. The target is the issue-time reservation minus the permit bytes;
-it never enlarges the maximum. Each intent has a stable observation and finite
-remaining amount. Retransmission cannot refill it. Completion includes the actual
-capacity and the next intent (or explicit none), settled before the next scheduling
-decision. Partial/zero attempts finish; unchanged fruitless observations cannot
-perpetually block yield by changing ID or time. Low-frequency probes use ordinary
-permits and do not outrank an available yield task.
-
-Pure intent/completion updates use `cache_reclaim_update`, not a zero-growth
-budget request, and preserve outstanding cache-growth demand. A completion outbox
-is kept until its sequence is explicitly acknowledged. Duplicate completion
-cannot subtract a later cache grant. Granted cache and the worker's confirmed
-physical capacity are distinct: growth must be physically confirmed before a new
-reclaim task can use its baseline, including across StateSync or partial allocation
-rollback. Cache/coordination locks are not held during network or physical work.
-
-A timeout never cancels an issued task. On restart, inventory and authenticated
-StateSync recover all possible holders and their task/outbox before new permits.
-Known cache maxima are conservatively charged; unknown live cache ownership uses
-an independent recovery barrier, never a fabricated zero charge or a Guest-budget
-substitute. New cache allocation waits for that barrier to be resolved. Confirmed
-consumer exit can retire its authority through the existing lifecycle.
-
-Mixed versions remain compatible: a new client on an old node keeps its admitted
-legacy mode; a coordinated run cannot silently downgrade on reconnect. Old clients
-may still reclaim locally, so complete node-wide rate/source guarantees apply only
-after all participating elastic clients support coordination and unresolved legacy
-work is reconciled. `resource status` exposes rate, in-flight bytes/tasks, retained
-low-water intents, recovery-pending and legacy participant counts. Pool snapshots
-and `node.cache.*` telemetry keep cache capacity/allocation separate from Guest
-memory; an omitted cache cap is reported as unlimited rather than divided by zero.

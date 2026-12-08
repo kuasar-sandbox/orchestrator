@@ -733,7 +733,9 @@ Production uses operator-provided wildcard DNS/TLS for *.<domain> and api.<domai
 
 ### SQLite state
 
-One SQLite file at paths.db_path uses WAL, mode 0600 and a pure-Go driver. Core tables:
+The node uses a pure-Go SQLite driver with WAL at `paths.db_path` (file mode 0600). On first upgrade of an older database, `Store.Open` builds missing indexes for Sandbox listing and credential expiry. Allow disk space and startup time for the index build according to the number of existing rows. The migration preserves business records and authentication roots.
+
+The core tables are listed below.
 
 ```
 sandboxes      id(node-local SandboxID,1..57 bytes DNS-label subset) PK,
