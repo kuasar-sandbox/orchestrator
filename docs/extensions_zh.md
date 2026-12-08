@@ -36,12 +36,17 @@ Conductor、独立 Proxy 和 Telemetry 支持静态链接的运行期扩展，�
 
 ### 公共配置入口
 
-公共 `config` 包提供 `LoadConductor(path string) (*Conductor, error)`、
-`DecodeConductor(io.Reader) (*Conductor, error)`,以及返回 `*Proxy` 的
-`LoadProxy`/`DecodeProxy`。Load 打开文件;Decode 接受最多 4 MiB 的单个严格 YAML document,
-应用默认值并检查显式字段,不解析 provider、不检查 executable/material 文件、不要求所有最终运行声明。
-`ValidateConductorFinal(*Conductor) error` 与 `ValidateProxyFinal(*Proxy) error`
-执行最终声明校验,不重新默认化或调用 provider。
+公共 `config` 包为三个角色提供对应的加载、解码和最终校验入口。
+
+| 角色 | 按序加载文件 | 解码输入流 | 校验最终声明 |
+| --- | --- | --- | --- |
+| Conductor | `LoadConductor` | `DecodeConductor` | `ValidateConductorFinal` |
+| Proxy | `LoadProxy` | `DecodeProxy` | `ValidateProxyFinal` |
+| Telemetry | `LoadTelemetry` | `DecodeTelemetry` | `ValidateTelemetryFinal` |
+
+向相应的 `Load` 函数传入 `PATH[:OVERLAY...]`。单个路径直接进入解码器。多个路径各提供一个 YAML 文档，先解析各文件内部的 merge key，再按顺序覆盖；后续层的映射值为 null 时删除该键。合并结果只经过一次角色解码器。直接调用 `Decode(io.Reader)` 时，输入为单个严格解码的文档。直接输入、多文件的输入总量和合并后输出分别受 4 MiB 上限约束。详见[配置文件加载规则](node_zh.md#configuration-files)。
+
+初次解码应用默认值并校验已提供的声明。自定义 App 可以在 `Configure` 中补全允许的字段。最终校验检查完整声明，不再应用默认值，也不调用材料 provider。可执行文件与材料的解析由下文各角色的启动流程负责。
 
 `(*Conductor).Clone() *Conductor`、`(*Proxy).Clone() *Proxy` 深拷贝声明并保持 nil;
 两者都有 `ParkTimeoutDur() time.Duration`。`(*ResourceAllocatable).SetMemory(string)`
@@ -58,7 +63,7 @@ Conductor、独立 Proxy 和 Telemetry 支持静态链接的运行期扩展，�
 
 <a id="conductor-bootstrap"></a>
 
-### Conductor bootstrap
+## Conductor bootstrap
 
 运维入口保持不变：`node-ctl conductor serve --config ...` 先做环境无关的严格解析、默认化和
 declarative validation。`paths.conductor_executable` 为空时 node-ctl 显式 final validate 并在
@@ -159,9 +164,170 @@ key 集支持解密此前记录;进程加密 key 集与租户凭据分发表更�
 刷新可以阻塞该操作或使其失败。实现须考虑请求延迟,不能假定回调只在启动时执行。
 错误不得回退 YAML 或环境默认凭据链。参见拥有该行为的 [filestore adapter](../internal/filestore/filestore.go)。
 
+<a id="conductor-object-sources"></a>
+
+### Conductor 对象源
+
+单点读取与 Watch 的精确签名为:
+
+```go
+type SandboxSource interface {
+    Get(context.Context, string) (SandboxView, bool, error)
+    Watch(context.Context, func(SandboxEvent) error) error
+}
+type BuildSource interface {
+    Get(context.Context, string) (BuildView, bool, error)
+    Watch(context.Context, func(BuildEvent) error) error
+}
+```
+
+对象不存在时返回 `false, nil`;nil Watch callback 非法。Event 含 `Generation uint64`、
+typed `Kind`、`SandboxID`/`BuildID string` 与 `View *SandboxView`/`*BuildView`;
+`BuildEvent` 另含 `Reason string`。Sandbox Delete 可缺少 View,Build Upsert/Remove 均携带 View。
+完整非秘密字段定义见 [SandboxView 与枚举](../app/conductor/extension/sandbox.go) 和
+[BuildView、BuildResources、BuildOptions](../app/conductor/extension/build.go)。BuildView 包含
+不可变 resources、requested Builder target、source/steps/commands、注册/排队/执行时间、
+当前 RunID/claim/phase/network, cluster group 和凭据指纹. 两类 source 都不暴露
+原始凭据、MMDS secret value 或可变 core 对象;下述快照/收敛规则适用于每个字段。
+
+在启动期 `Configure` hook 中设置 `conductor.Runtime.Extension`。该对象实现稳定的基本契约：
+
+```go
+type Extension interface {
+    Start(context.Context, Host) error
+}
+
+type Host interface {
+    Sandboxes() SandboxSource
+    Builds() BuildSource
+    Stats() StatsReader
+}
+```
+
+`Start` 在 store、launcher 和 conductor core 已创建后精确调用一次，但先于安装 systemd unit、持久状态对账、启动 pool/node-link 以及暴露外部 listener。返回错误会终止启动，并关闭已创建的资源。传入 context 的取消通知扩展自行启动的 goroutine 退出；`Start` 不应等待这些长期运行的 goroutine。
+
+`Start` 成功后，Conductor 对同一对象仅检查一次可选 `SandboxHook`、`BuildHook` 和 `APIWrapper` 能力，结果在进程生命期内冻结。这些接口不是注册机制，不能在运行中安装、替换或重排。
+
+`SandboxSource`、`BuildSource` 各提供单点 `Get` 和回调式 `Watch`。返回视图是独立深拷贝，包含丰富的持久和运行状态以及不可逆凭据指纹，省略原始凭据、access token、沙箱环境变量值、MMDS secret 值和 Build cleanup/runtime-prepare 内部数据。这是在日常事件中减少敏感数据及误日志，不限制受信进程内代码原本能访问的内容。
+
+`SandboxView` 直接暴露 typed lifecycle 投影：`ResumeSourceKind`、`ResumeSourceRef`、`ResumeSandboxRef`、`ArtifactLocation`、`AutoPauseMemory`、`LaunchMode`。`ArtifactLocation` 与 E/S 类型正交；running 行也可能保留 source 以持有节点本地工件。`LaunchMode` 仅在 starting 时非空，它是已持久化、已解析的启动决定，不是请求该行为的 trigger。内部 `deleting` 表示持久 cleanup ownership，绝不是路由或激活状态；core finalizer 完成前，它保留 exact runner、RunDir、BaseDir。网络 tuple 在 allocation fence 下 connector Detach 和持久清除均成功前保持原值；清除操作原子移除全部四个网络字段。
+
+`SandboxSource.Watch` 覆盖全部持久 Sandbox 行。`BuildSource.Watch` 覆盖当前 registered、waiting、building、ready 集合；live 转入 error 时发出包含最终视图与原因的 `BuildRemove`。这个 removal 不是持久事件：重同步后，失败 Build 只是缺席于当前集合，`BuildSource.Get` 仍能读取其持久 error 行。
+
+`SandboxView` 保留 `IdleTimeout *int64` 的 nil（关闭）/0（立即）区别，并投影 `AutoReset`、`DeadUnix`、`AutoResetError` 与 pause/resource obligation 信息；每次读取和回调仍独立 deep-copy。
+
+<a id="watch-generations"></a>
+
+#### Watch 代际
+
+Watch 是最终收敛的状态流，不是持久事件日志：
+
+1. `sync_begin` 开启一代。
+2. 快照 `upsert` 按稳定顺序枚举持久行。
+3. `sync_end` 标记这一代完整快照。
+4. 后续 live 对象事件按发布顺序交付。
+
+Core 先订阅，再查询 SQLite 快照，避免修改永久落入 snapshot/live 边界空隙。每个订阅者有自己的有界队列；滞后、溢出或 source generation 失效只会放弃该订阅者的一代，自动重新发起 `sync_begin` 与完整快照。没有 `sync_end` 的一代不完整，绝不能替换消费者的权威状态。
+
+消费者使用最新完整 generation 替换本地状态，再应用其 live 事件。允许重复，不保证看到所有中间变化，但后续 full resync 会收敛到持久状态。回调在调用 `Watch` 的 goroutine 中串行运行，不在 core commit 线程执行。回调返回错误会停止 Watch 并返回该错误；context 取消返回 `ctx.Err()`。
+
+不能用 Watch 实施审计、计费或 exactly-once 交付；这些需求需要另行设计持久 outbox。
+
+显式删除一旦成功持久进入 deleting，就从 node cache 移除 Sandbox 并发布 route delete。该事件仅撤销投影，不证明 unit、网络、目录或数据库行已经 finalize。Conductor 对象源只有在 exact 本地 cleanup 与 hard delete 完成后才发出终态 Sandbox removal。因此启动时快照可能包含等待 cleanup 的 deleting 视图，其网络 tuple 可能仍待清理，也可能已经清除。扩展只能将其视作诊断状态，不得尝试恢复、路由或独立清理它。
+
+对路由消费者而言，live delete 和重新连接后的完整快照中缺席，都会撤销旧投影。持久本地清理独立于这两条路由收敛路径，从保留的行继续执行。
+
+`Host.Stats()` 提供与公开 stats API 和 telemetry plugin 共用的有界原生 section Reader. 静态链接的 conductor extension 调用它的 `ReadStats(ctx, StatsRequest)` 方法. `StatsRequest` 选择精确 SandboxID、resource/traffic/usage section 及可选原生 usage view/cursor/limit; `SandboxStats` 包含各 section 原样 body 和仅作关联的 StableID. 此可信进程内入口不收集 API key、不唤醒 guest、不采样. 它执行同样的 64 对象、八个并发读取、五秒和 4 MiB 上限. 不要在 Watch callback 内执行慢读取; 应保留 Host, 在独立可取消任务中读取. 参见[Node 原生 usage](observability_zh.md#native-usage)和[原生 batch 合同](observability_zh.md#native-stats-batches)及[公共类型](../app/conductor/extension/stats.go). Start 期间及 core reconciliation/provider 装配完成之前, 读取立即返回 unavailable, 不阻塞 extension 启动, 也不暴露尚未配置完成的来源. 启动后使用同一领域 Reader.
+
+<a id="conductor-lifecycle-hooks"></a>
+
+### Conductor 生命周期 Hook
+
+Create 身份在 Hook 前已选定，`SandboxOperation.SandboxID` 不可变；把 `kuasar-sandbox.identity` 重新加入已清理的可变 metadata 会被拒绝。完整契约见 [Node Create 身份](sandbox-lifecycle_zh.md#create-identity)。
+
+扩展可在公共的、按操作区分的副本上实现以下一个或两个准入回调：
+
+```go
+type SandboxHook interface {
+    PrepareSandbox(context.Context, *SandboxOperation) error
+}
+
+type BuildHook interface {
+    PrepareBuild(context.Context, *BuildOperation) error
+}
+```
+
+operation 是独立可变副本，精确有一个 request 字段非 nil。`ID`、`Kind`、`Origin`、`SandboxID` 或 `BuildID` 和已分配的协议身份仍由 core 持有。Conductor 拒绝对 envelope 的修改，再对每个可变字段重新归一化和验证。存在 `Current` 时，它与对象源返回的非秘密深拷贝投影相同。
+
+公共 [Sandbox request 类型与枚举](../app/conductor/extension/sandbox_hook.go) 定义完整输入:
+
+| Request | 字段与约束 |
+|---|---|
+| `SandboxCreateRequest` | `TemplateID string`、不可变 `Profile Profile`、`TimeoutSeconds int`、`Metadata`/`Env map[string]string`、`Secure bool`、`AutoPauseMemory *bool`、`IdleTimeout *int64`、`AutoReset bool`、`MMDS *string`。IdleTimeout 的 nil 关闭、0 立即，正值为整数秒；Create Hook 可调整这些策略，核心重新校验最终值。MMDS 保留顶层输入 presence；请求可含秘密或凭据，不作为非秘密对象投影记录日志 |
+| `SandboxPauseRequest` | `CaptureKind CaptureKind`（`snapshot`/`sandbox`）、`Checkpoint bool`、`IfIdle bool` 和 `IfIdleSince *time.Time` 均由核心拥有，Hook 不得修改、删除或通过指针改写。`CheckpointMergeRef`/`CheckpointDropCaches *bool` 可调整；nil 继承 Sandbox/node policy |
+| `SandboxResumeRequest` | `RequestedDeadlineUnix *int64`,nil 使用 core resume-deadline policy;不可变 `Mode ResumeMode`(`auto`/`memory`/`cold`) 与 `Trigger ResumeTrigger`(`connect`/`wake`/`route`/`exec`/`exec-session`) |
+| `SandboxDeleteRequest` | `Reason string` 仅诊断,修改不改变 cleanup 行为 |
+
+直连 Create 可在不可变 profile 内更改模板;canonical cluster Create 必须保留模板及 cluster metadata,
+并让顶层 `MMDS` 保持 nil,不因此取得直连 Create 的覆盖权限。Create 在 Hook 前把
+`checkpoint.max_checkpoints` 解析为 core-owned 配额；Hook 的 checkpoint metadata 仅保留 `merge_ref`/`drop_caches` 缺省，不能重新加入配额。
+
+Sandbox 操作准入位置如下：
+
+- `create`：调用方鉴权、严格解析、初步模板解析、metadata 归一化与 ID 分配之后；launch claim、持久 starting、目录、network attach、路由发布和 runner 分配之前。Hook 可改模板引用、timeout、metadata、environment、secure 及支持的请求 MMDS 输入，也可改 `AutoPauseMemory`、`IdleTimeout` 与 `AutoReset`；最终模板需重新解析，并保留 core-owned profile。
+- `pause`：捕获 ownership、running incarnation 和 checkpoint 前置条件之后，快照或持久状态修改之前。Hook 可改本次动作的 merge-ref/drop-cache 策略；`CaptureKind` 可观察但由 core 持有，不能修改。
+- `resume`：仅用于 API Connect、Proxy Wake、native exec 和 canonical cluster command 共用的真实 paused → starting 准入。running/starting 的幂等 join 不调用 Hook。Hook 可改请求 deadline；`Mode` 和 `Trigger` 可观察但由 core 持有。
+- `delete`：仅普通显式 API Delete 或 canonical cluster Delete，可拒绝该请求。失败 create/resume 的回滚、对账、shutdown、恢复和其他强制 cleanup 不调用 Hook，不能被扩展可用性阻止。
+
+Build `register` 在解析调用方身份与 ID 后、registration capacity 事务前运行。可以改 `Names`、`Aliases`、`Profile`、`Resources`、`Metadata`(含 routes-only MMDS 声明)、`Env` 和受支持的 `Builder` options;`BuildID`、`TemplateID` 保持 core-owned。不存在可变请求 `kind`:终态 `BuildKind`(`img`/`sbx`/`snp`) 只在成功时推导,此前为空。原始 MMDS secret、registry credentials 和 pull token 不复制到 operation。Core 在 Hook 后把保留的初始 MMDS 值重新绑定到最终 routes 声明，再解析 registry 凭据。Canonical cluster BuildRegister 仅在新 ownership 时调用 Hook。对已持久 BuildID 的精确重放验证原始 tenant-keyed 请求身份和凭据指纹，不重复调用可变 Hook，因此后续策略变化不会破坏丢失 ACK 后的重放。`Secure` 不再是 Build Hook 输入；内部历史 secure 值只保留作注册状态和重放身份。
+
+`Register.Resources` 是注册执行向量的唯一权威(`CPU` 为 milli-CPU,`Memory`/`Storage` 为 bytes)。
+Hook 必须让 `Builder.Resources` 保持 nil;重新引入重复权威会被拒绝。
+可变 Builder 控制为 `Target *BuildTarget {Kind BuildTargetKind; Memory bool}`、
+`Referer *BuildRefererOptions {Enabled, Writeback *bool}`、`Registry *BuildRegistryOptions`,
+后者的 `TLS *BuildRegistryTLSOptions` 含 `CABundlePEM string` 与 `InsecureSkipVerify bool`。
+Target kind 是 `image` 或 `sandbox`;nil 按最终 effective start/ready 自动解析,
+不是按任意配置是否存在推导,见 [Build target 契约](node-build_zh.md#request-scoped-builder-input)。
+
+公共 [Build request 类型](../app/conductor/extension/build_hook.go) 中,`BuildTriggerRequest` 包含
+`FromImage`、`FromTemplate`、`StartCommand`、`ReadyCommand` string,`Steps []BuildStep` 与
+`ResourceAssertion BuildResourcePatch`。每个 [BuildStep](../app/conductor/extension/build.go) 包含
+`Type string`、`Args []string`、`FilesHash string`、`Force bool`。
+`BuildResourcePatch` 的 `CPU`、`Memory`、`Storage` 均为 `*int64`,单位与注册 execution vector 相同;
+nil leaf 不作断言,显式 leaf 必须等于不可变注册资源。
+
+Build `trigger` 在 ownership/state 检查与初步纯解析后、source 解析、registry credential 解析及 registered → waiting CAS 前运行。最终 `fromImage`/`fromTemplate`、steps、commands 和 resource assertion 均重新验证，凭据按最终 source 解析。waiting → building 的 execution claim 明确没有 Hook。
+
+回调不在持有 Sandbox lifecycle lock、SQLite transaction 或 CAS callback 内运行。Sandbox pause/resume/delete 和 Build trigger 先捕获前置状态、解锁、执行 Hook，再在 mutation fence 下权威重读后提交。陈旧结果被拒绝，绝不应用到新的 run、snapshot、ownership 或 Build state。Context deadline 只是协作取消，Core 不在 detached goroutine 中丢弃一个进程内 Go 回调。
+
+匹配 `extension.ErrRejected` 的错误产生固定策略拒绝：直连 API 为 403，集群为相应 rejected ACK。其他错误只在日志保留私有细节，对外固定为 temporary-unavailable 503。修改后候选的 core validation 仍保持普通 400/409 契约。
+
+`SandboxCreateRequest.IdleTimeout *int64` 与 `SandboxView.IdleTimeout *int64` 保留
+nil（关闭）和 0（立即）的区别，正数为整数秒。Create hook 可修改该策略，最终值由核心
+重新校验并沿 standalone/cluster 的类型化创建链持久化。它不属于模板或 metadata。
+`SandboxPauseRequest.IfIdleSince *time.Time` 与 `IfIdle`、`CaptureKind` 一样由核心拥有；
+hook 修改、删除或通过指针原地改写时间均拒绝。携条件的 resource-paused 实例返回冲突，
+不通过扩展接管绕过终检。完整合同见 [节点 Pause](sandbox-lifecycle_zh.md#capture-and-pause)。
+
+<a id="conductor-api-wrapper"></a>
+
+### Conductor API wrapper
+
+同一对象还可实现：
+
+```go
+type APIWrapper interface {
+    WrapAPI(http.Handler) http.Handler
+}
+```
+
+`WrapAPI` 在 Start 后调用一次，返回 nil 会终止启动。Wrapper 可增加私有路由、在调用 next 前改写请求、覆盖 core 路由、反代其他服务或直接返回本地响应。框架不恢复 panic、不保留前缀、不检测路由冲突、不规定私有鉴权，也不要求必须调用 next。
+
+公共 `api.<domain>` listener 与 conductor config socket 的 API fallback 使用同一个被包装的 handler。Config socket 的 task、run、admin、plugin、secret-management 路由不经过 wrapper。Conductor 没有数据面 handler。扩展为 nil 或没有 APIWrapper 时，直接使用现有 core handler 对象。
+
 <a id="proxy-bootstrap"></a>
 
-### Proxy bootstrap
+## Proxy bootstrap
 
 运维入口仍只有 `node-ctl proxy serve --config ...`。公共 Load/Decode 只做环境无关的 strict
 decode、defaults 与 provided-value validation；内置路径由 node-ctl 显式 final validate，custom
@@ -346,9 +512,157 @@ type Shutdown interface {
 等待路由 Watch 退出。生命周期、listener 与控制资源仍由核心拥有；扩展不得关闭服务共享
 listener，也不得在 Shutdown 完成后继续使用 Host。
 
+<a id="proxy-master-extension"></a>
+
+### Proxy master 扩展
+
+独立 Proxy 可在 master 的 `BindRuntime` 调用中设置 `proxy.Runtime.MasterExtension`，使用不依赖 `internal/*` 的公共叶子契约：
+
+```go
+type MasterExtension interface {
+    Start(context.Context, MasterHost) error
+}
+
+type MasterHost interface {
+    Routes() RouteSource
+    Traffic() TrafficSource
+}
+```
+
+Master 进程持有一个对象。Master 创建共享路由表、独立跨 worker admission arena 和进程内 traffic aggregate，调用 Start 精确一次，然后才绑定 listener、启动 routesync 与 worker。Start 错误终止启动并移除已创建的 SHM/socket。Master 退出时取消传入 context；与 Conductor 相同，Start 应启动而不是等待长期扩展 goroutine。
+
+Start 成功后，同一对象仅检查一次可选 management 能力：
+
+```go
+type ManagementWrapper interface {
+    WrapManagement(http.Handler) http.Handler
+}
+```
+
+`WrapManagement` 包装 stats_socket 上的既有 handler。核心保留 `/readyz` 与 `/status`；
+其余路径继续支持增加/覆盖本地 handler、反代或调用内置 traffic handler。
+没有额外保留 namespace 或冲突 registry。返回 nil 会终止启动，不恢复 panic。
+扩展为 nil 或不提供该接口时，直接使用原 handler。
+
+<a id="master-route-source"></a>
+
+#### Master 路由源
+
+```go
+type RouteSource interface {
+    Get(context.Context, string) (RouteView, bool, error)
+    Watch(context.Context, func(RouteEvent) error) error
+    SyncState() RouteSyncState
+}
+```
+
+对象缺席时单点读取返回 `false, nil`;nil Watch callback 被拒绝。
+`RouteEvent` 含 `Generation uint64`、`Kind RouteEventKind`、`SandboxID string` 与
+`View *RouteView`,Upsert/Delete 均有 View。[RouteView 与枚举](../app/proxy/extension/route.go)
+定义本地/稳定身份、profile/template/lifecycle/RunID、Envd/CI socket、FloatingIP、artifact
+location、完整凭据指纹与 `Revision uint64`。
+
+`RouteSource.Get` 返回 master 成功应用到 core table 的 route 的独立非秘密投影。包括 Sandbox 与授权身份、profile、template、state、RunID、当前本地 endpoint、E/S artifact location、凭据指纹和 core route revision；省略原始 secret、access token、MMDS 值和内部 SHM record。这用于减少日常事件数据与误日志，不是受信同进程代码的权限边界，也不为扩展增加 metadata 字段或新 SHM schema。Proxy 投影特意只暴露 `ArtifactLocation`，不含 ResumeSource kind 或 launch-mode gate，不能据此判定 paused 路由是否可以 Wake。
+
+`SyncState` 返回 initializing、syncing、synced 或 stale。Routesync 断开将 source 改为 stale 并产生 sync_lost；服务中的 SHM 保留既有重连行为。后续 sync 在 bookmark 时替换投影，使 source 回到 synced。
+
+`RouteSource.Watch` 遵循上面的 generation 规则。完整的一代为 sync_begin、排序后的 applied-route 快照、sync_end，之后是有序 live upsert/delete。Source reset 或有界队列滞后只放弃该 watcher 未完成的一代，source synced 后开始新的全量快照。允许重复，不保证观察所有中间态，也不是持久审计流。
+
+Observing sink 仅在 core SHM 操作成功后更新扩展投影。发布有界且非阻塞，回调仅在调用 Watch 的 goroutine 运行。扩展滞后、回调错误或 resync 不能终止 routesync、阻塞 SHM 修改和 worker notification、推迟 RouteBarrier ACK，或影响 Wake/activation。
+
+<a id="master-traffic-source"></a>
+
+#### Master traffic 源
+
+`TrafficSource.Get(context.Context, string) (TrafficView, error)` 没有 found boolean 或 Watch。
+`ErrTrafficUnavailable` 表示 route identity 或完整 worker contribution 不可用;
+`ErrTrafficConflict` 表示当前 route state 不能生成请求的观测。
+[TrafficView](../app/proxy/extension/traffic.go) 含 `SandboxID`、`Profile`、`State`、
+有效 `MaxInflight config.MaxInflight`、`Inflight TrafficInflight`、`IdleSince *time.Time` 和
+`Services map[string]ServiceTrafficView`。Inflight 含 `Parking`/`Connected uint64`,每 service
+另含 `IdleSince *time.Time`。`config.MaxInflight` 含 `Total`、`Forward`、`E2BEnvd`、
+`E2BCodeInterpreter`、`Exec uint32`(JSON 为 `total`、`forward`、`e2b:envd`、
+`e2b:code-interpreter`、`exec`);零表示无限,`Unlimited() bool` 检查整个向量。
+
+traffic extension 投影不暴露 RunID;Proxy 在内部保留 route/run/worker fence. `Connected` 替代原来的逻辑 `Egress` 字段,仍仅在 backend 最终 Close 时结束. conductor `Host.Stats().ReadStats` 还发布平铺 `Platform`/`Transit` 计数和空 `Egress`,与公开 API 共用同一份原生读取.
+
+`TrafficSource.Get` 在进程内直接组合当前 applied route 身份、有效的 per-Sandbox maxInflight policy 和 MasterStats；它不查询 stats UDS，也不从 conductor Sandbox 行推导限额。`TrafficView.MaxInflight` 使用 canonical `config.MaxInflight` 结构；返回的 map 与时间指针是独立副本。V1 明确没有 traffic Watch。重连期间保留的 route 仍可查询，需要新鲜状态的调用方还必须检查 `Routes().SyncState()`。
+
+<a id="proxy-worker-extension"></a>
+
+### Proxy worker 扩展
+
+每次 worker re-exec 都以新的 Runtime 调用 BindRuntime，定制 Proxy 可在此为该 epoch 构造一个新的扩展对象：
+
+```go
+type WorkerExtension interface {
+    Start(context.Context, WorkerHost) error
+}
+
+type WorkerHost interface {
+    Process() Process
+    GetRoute(string) (RouteView, bool)
+    ForwardAuthorized(http.ResponseWriter, *http.Request, ForwardRequest)
+}
+```
+
+Worker 重建 SHM table、listener、update/wake channel 和进程内客户端，构造 Host，等待所需初始 routesync，然后精确调用一次 Start。Start 错误使 data ingress listener 不进入服务，由既有 master supervisor 重启该 worker epoch。Epoch 结束时取消传入 context。
+
+Start 成功后，同一对象仅检查一次可选 raw ingress 能力：
+
+```go
+type IngressWrapper interface {
+    WrapIngress(http.Handler) http.Handler
+}
+```
+
+最终 handler 在该 epoch 内冻结，原样用于节点的 data_listen。它先于 ParseSandbox、ParseConnect 和 core token 准入收到请求，因此可定义私有 Header/path/authentication 契约、改写 canonical E2b-Sandbox-* 输入再调用 next、直接响应、访问其他上游或有意覆盖标准请求。需要内置行为时，未匹配请求应调用 next。MMDS 不使用该 wrapper。返回 nil 终止 worker epoch，不恢复 panic；worker extension 为 nil 或不含 IngressWrapper 时直接使用原 core handler。
+
+<a id="worker-route-point-lookup"></a>
+
+#### Worker 路由单点查询
+
+`GetRoute` 从 worker 当前 SHM point lookup 复制独立公共 RouteView，暴露与 master 投影相同的既有非秘密字段和 revision，而非原始 SHM record、router、token 或可变指针。Worker V1 不提供 route Watch；动态观察仅在 master。这个小接口面是 API 约束，不是受信同进程代码的安全边界。
+
+<a id="authorized-core-forwarding"></a>
+
+#### 已授权 core 转发
+
+`ConnectTarget {Service ConnectService; Port int}` 选择后端。Service 常量为
+`ConnectServiceLegacy = ""`、`ConnectServiceForward = "forward"`、
+`ConnectServiceE2BEnvd = "e2b:envd"`、`ConnectServiceE2BInterpreter = "e2b:code-interpreter"`、
+`ConnectServiceExec = "exec"`。Legacy/forward 要求 port 为 `1..65535`;
+`ForwardAuthorized` 拒绝 Exec,后者必须走内置 KAT/逐命令 CEL 路径。
+见 [公共 target 类型](../app/proxy/extension/worker.go)。
+
+`ForwardAuthorized` 供已完成私有鉴权、但需要复用 core 路由和传输流程的 wrapper 使用：
+
+```go
+type ForwardRequest struct {
+    SandboxID string
+    Target    ConnectTarget
+    Revalidate func(context.Context) error
+    Rewrite    func(*http.Request) error
+}
+```
+
+它拥有 http.ResponseWriter，并完成所有成功或失败路径的响应；调用方必须返回，不能在它之后再写一个错误。它明确不验证 Kuasar 的 X-Access-Token；需要该 token 契约的 wrapper 应先 canonicalize 请求，再调用 next。
+
+固定顺序为：无副作用 route lookup 和 target validation、共享 per-Sandbox admission 与 traffic parking、ActivateRoute/Wake 和 admission/route binding 重验、可选 Revalidate、backend dial、普通 HTTP/CONNECT 传输、traffic close/idle 记账。Revalidate 在 activation 之后、dial 之前运行，使私有 registration、policy generation 或 lease revision 能对恢复后的路由施加 fence。其错误细节只写日志，客户端收到固定 stale-policy 响应，不连接旧 backend。
+
+一个逻辑请求无论直接 ForwardAuthorized，还是 canonicalize 后调用 next，admission 都只发生一次；wrapper 不能嵌套这两条路径。拒绝先于 Wake、activation 或 dial，使用 core 的 429 max_inflight_reached。Admission lease 和 parking/connected 记账共享普通响应、CONNECT relay、取消及失败 cleanup 的单一生命周期。Generic helper 仍拒绝 native exec，因此不能绕过 KAT/CEL/首帧 gate，也不能把 exec admission 提前到 gate 之前。
+
+普通 HTTP 的 Rewrite 收到独立的 Guest 请求副本。回调后 core 完成最终 hop-header/transport 归一化，回调失败则不写任何 Guest 请求字节。CONNECT 没有 Guest HTTP 请求，绝不调用 Rewrite。Generic helper 拒绝 native exec target，标准 exec 继续走 next 与 KAT、逐命令 CEL 路径。Helper 共享 core 的 HTTP/CONNECT 传输，包括 [HTTP/1.1 WebSocket 转发](node-proxy_zh.md#http11-websocket-forwarding)；升级后等待 relay 结束才返回，wrapper 不维护另一套 WebSocket 传输或流量生命周期。
+
+<a id="ingress-boundary"></a>
+
+### Ingress 边界
+
+Worker IngressWrapper 只在 Proxy data_listen 可达。Conductor 公共 listener 与 config-socket API fallback 均使用被包装的控制 API handler，绝不将普通 HTTP/CONNECT 转发给 worker。Cluster router、registry、placer 不增加 extension 或 private ingress；私有部署必须先在外层 canonicalize 集群请求，再进入既有 canonical 集群路径。
+
 <a id="telemetry-bootstrap-and-extension"></a>
 
-### Telemetry bootstrap 与扩展
+## Telemetry bootstrap 与扩展
 
 唯一操作入口为 `node-ctl telemetry serve --config telemetry.yaml`。
 `config.LoadTelemetry`/`DecodeTelemetry` 返回 `*config.Telemetry`，沿用有界 strict YAML
@@ -433,315 +747,6 @@ Reader。Core identity、Collector-only collection write、SandboxID lookup 和 
 不可配置。完整默认值、storage/network/query 契约由 [Telemetry](observability_zh.md#telemetry) 维护；
 可构建 [custom telemetry 示例](../examples/custom-telemetry/README_zh.md) 将普通 lifecycle/
 material 代码与 advanced Collector 代码分开。
-
-<a id="conductor-object-sources"></a>
-
-## Conductor 对象源
-
-单点读取与 Watch 的精确签名为:
-
-```go
-type SandboxSource interface {
-    Get(context.Context, string) (SandboxView, bool, error)
-    Watch(context.Context, func(SandboxEvent) error) error
-}
-type BuildSource interface {
-    Get(context.Context, string) (BuildView, bool, error)
-    Watch(context.Context, func(BuildEvent) error) error
-}
-```
-
-对象不存在时返回 `false, nil`;nil Watch callback 非法。Event 含 `Generation uint64`、
-typed `Kind`、`SandboxID`/`BuildID string` 与 `View *SandboxView`/`*BuildView`;
-`BuildEvent` 另含 `Reason string`。Sandbox Delete 可缺少 View,Build Upsert/Remove 均携带 View。
-完整非秘密字段定义见 [SandboxView 与枚举](../app/conductor/extension/sandbox.go) 和
-[BuildView、BuildResources、BuildOptions](../app/conductor/extension/build.go)。BuildView 包含
-不可变 resources、requested Builder target、source/steps/commands、注册/排队/执行时间、
-当前 RunID/claim/phase/network, cluster group 和凭据指纹. 两类 source 都不暴露
-原始凭据、MMDS secret value 或可变 core 对象;下述快照/收敛规则适用于每个字段。
-
-在启动期 `Configure` hook 中设置 `conductor.Runtime.Extension`。该对象实现稳定的基本契约：
-
-```go
-type Extension interface {
-    Start(context.Context, Host) error
-}
-
-type Host interface {
-    Sandboxes() SandboxSource
-    Builds() BuildSource
-    Stats() StatsReader
-}
-```
-
-`Start` 在 store、launcher 和 conductor core 已创建后精确调用一次，但先于安装 systemd unit、持久状态对账、启动 pool/node-link 以及暴露外部 listener。返回错误会终止启动，并关闭已创建的资源。传入 context 的取消通知扩展自行启动的 goroutine 退出；`Start` 不应等待这些长期运行的 goroutine。
-
-`Start` 成功后，Conductor 对同一对象仅检查一次可选 `SandboxHook`、`BuildHook` 和 `APIWrapper` 能力，结果在进程生命期内冻结。这些接口不是注册机制，不能在运行中安装、替换或重排。
-
-`SandboxSource`、`BuildSource` 各提供单点 `Get` 和回调式 `Watch`。返回视图是独立深拷贝，包含丰富的持久和运行状态以及不可逆凭据指纹，省略原始凭据、access token、沙箱环境变量值、MMDS secret 值和 Build cleanup/runtime-prepare 内部数据。这是在日常事件中减少敏感数据及误日志，不限制受信进程内代码原本能访问的内容。
-
-`SandboxView` 直接暴露 typed lifecycle 投影：`ResumeSourceKind`、`ResumeSourceRef`、`ResumeSandboxRef`、`ArtifactLocation`、`AutoPauseMemory`、`LaunchMode`。`ArtifactLocation` 与 E/S 类型正交；running 行也可能保留 source 以持有节点本地工件。`LaunchMode` 仅在 starting 时非空，它是已持久化、已解析的启动决定，不是请求该行为的 trigger。内部 `deleting` 表示持久 cleanup ownership，绝不是路由或激活状态；core finalizer 完成前，它保留 exact runner、RunDir、BaseDir。网络 tuple 在 allocation fence 下 connector Detach 和持久清除均成功前保持原值；清除操作原子移除全部四个网络字段。
-
-`SandboxSource.Watch` 覆盖全部持久 Sandbox 行。`BuildSource.Watch` 覆盖当前 registered、waiting、building、ready 集合；live 转入 error 时发出包含最终视图与原因的 `BuildRemove`。这个 removal 不是持久事件：重同步后，失败 Build 只是缺席于当前集合，`BuildSource.Get` 仍能读取其持久 error 行。
-
-`SandboxView` 保留 `IdleTimeout *int64` 的 nil（关闭）/0（立即）区别，并投影 `AutoReset`、`DeadUnix`、`AutoResetError` 与 pause/resource obligation 信息；每次读取和回调仍独立 deep-copy。
-
-<a id="watch-generations"></a>
-
-### Watch 代际
-
-Watch 是最终收敛的状态流，不是持久事件日志：
-
-1. `sync_begin` 开启一代。
-2. 快照 `upsert` 按稳定顺序枚举持久行。
-3. `sync_end` 标记这一代完整快照。
-4. 后续 live 对象事件按发布顺序交付。
-
-Core 先订阅，再查询 SQLite 快照，避免修改永久落入 snapshot/live 边界空隙。每个订阅者有自己的有界队列；滞后、溢出或 source generation 失效只会放弃该订阅者的一代，自动重新发起 `sync_begin` 与完整快照。没有 `sync_end` 的一代不完整，绝不能替换消费者的权威状态。
-
-消费者使用最新完整 generation 替换本地状态，再应用其 live 事件。允许重复，不保证看到所有中间变化，但后续 full resync 会收敛到持久状态。回调在调用 `Watch` 的 goroutine 中串行运行，不在 core commit 线程执行。回调返回错误会停止 Watch 并返回该错误；context 取消返回 `ctx.Err()`。
-
-不能用 Watch 实施审计、计费或 exactly-once 交付；这些需求需要另行设计持久 outbox。
-
-显式删除一旦成功持久进入 deleting，就从 node cache 移除 Sandbox 并发布 route delete。该事件仅撤销投影，不证明 unit、网络、目录或数据库行已经 finalize。Conductor 对象源只有在 exact 本地 cleanup 与 hard delete 完成后才发出终态 Sandbox removal。因此启动时快照可能包含等待 cleanup 的 deleting 视图，其网络 tuple 可能仍待清理，也可能已经清除。扩展只能将其视作诊断状态，不得尝试恢复、路由或独立清理它。
-
-对路由消费者而言，live delete 和重新连接后的完整快照中缺席，都会撤销旧投影。持久本地清理独立于这两条路由收敛路径，从保留的行继续执行。
-
-`Host.Stats()` 提供与公开 stats API 和 telemetry plugin 共用的有界原生 section Reader. 静态链接的 conductor extension 调用它的 `ReadStats(ctx, StatsRequest)` 方法. `StatsRequest` 选择精确 SandboxID、resource/traffic/usage section 及可选原生 usage view/cursor/limit; `SandboxStats` 包含各 section 原样 body 和仅作关联的 StableID. 此可信进程内入口不收集 API key、不唤醒 guest、不采样. 它执行同样的 64 对象、八个并发读取、五秒和 4 MiB 上限. 不要在 Watch callback 内执行慢读取; 应保留 Host, 在独立可取消任务中读取. 参见[Node 原生 usage](observability_zh.md#native-usage)和[原生 batch 合同](observability_zh.md#native-stats-batches)及[公共类型](../app/conductor/extension/stats.go). Start 期间及 core reconciliation/provider 装配完成之前, 读取立即返回 unavailable, 不阻塞 extension 启动, 也不暴露尚未配置完成的来源. 启动后使用同一领域 Reader.
-
-<a id="conductor-lifecycle-hooks"></a>
-
-## Conductor 生命周期 Hook
-
-Create 身份在 Hook 前已选定，`SandboxOperation.SandboxID` 不可变；把 `kuasar-sandbox.identity` 重新加入已清理的可变 metadata 会被拒绝。完整契约见 [Node Create 身份](sandbox-lifecycle_zh.md#create-identity)。
-
-扩展可在公共的、按操作区分的副本上实现以下一个或两个准入回调：
-
-```go
-type SandboxHook interface {
-    PrepareSandbox(context.Context, *SandboxOperation) error
-}
-
-type BuildHook interface {
-    PrepareBuild(context.Context, *BuildOperation) error
-}
-```
-
-operation 是独立可变副本，精确有一个 request 字段非 nil。`ID`、`Kind`、`Origin`、`SandboxID` 或 `BuildID` 和已分配的协议身份仍由 core 持有。Conductor 拒绝对 envelope 的修改，再对每个可变字段重新归一化和验证。存在 `Current` 时，它与对象源返回的非秘密深拷贝投影相同。
-
-公共 [Sandbox request 类型与枚举](../app/conductor/extension/sandbox_hook.go) 定义完整输入:
-
-| Request | 字段与约束 |
-|---|---|
-| `SandboxCreateRequest` | `TemplateID string`、不可变 `Profile Profile`、`TimeoutSeconds int`、`Metadata`/`Env map[string]string`、`Secure bool`、`AutoPauseMemory *bool`、`IdleTimeout *int64`、`AutoReset bool`、`MMDS *string`。IdleTimeout 的 nil 关闭、0 立即，正值为整数秒；Create Hook 可调整这些策略，核心重新校验最终值。MMDS 保留顶层输入 presence；请求可含秘密或凭据，不作为非秘密对象投影记录日志 |
-| `SandboxPauseRequest` | `CaptureKind CaptureKind`（`snapshot`/`sandbox`）、`Checkpoint bool`、`IfIdle bool` 和 `IfIdleSince *time.Time` 均由核心拥有，Hook 不得修改、删除或通过指针改写。`CheckpointMergeRef`/`CheckpointDropCaches *bool` 可调整；nil 继承 Sandbox/node policy |
-| `SandboxResumeRequest` | `RequestedDeadlineUnix *int64`,nil 使用 core resume-deadline policy;不可变 `Mode ResumeMode`(`auto`/`memory`/`cold`) 与 `Trigger ResumeTrigger`(`connect`/`wake`/`route`/`exec`/`exec-session`) |
-| `SandboxDeleteRequest` | `Reason string` 仅诊断,修改不改变 cleanup 行为 |
-
-直连 Create 可在不可变 profile 内更改模板;canonical cluster Create 必须保留模板及 cluster metadata,
-并让顶层 `MMDS` 保持 nil,不因此取得直连 Create 的覆盖权限。Create 在 Hook 前把
-`checkpoint.max_checkpoints` 解析为 core-owned 配额；Hook 的 checkpoint metadata 仅保留 `merge_ref`/`drop_caches` 缺省，不能重新加入配额。
-
-Sandbox 操作准入位置如下：
-
-- `create`：调用方鉴权、严格解析、初步模板解析、metadata 归一化与 ID 分配之后；launch claim、持久 starting、目录、network attach、路由发布和 runner 分配之前。Hook 可改模板引用、timeout、metadata、environment、secure 及支持的请求 MMDS 输入，也可改 `AutoPauseMemory`、`IdleTimeout` 与 `AutoReset`；最终模板需重新解析，并保留 core-owned profile。
-- `pause`：捕获 ownership、running incarnation 和 checkpoint 前置条件之后，快照或持久状态修改之前。Hook 可改本次动作的 merge-ref/drop-cache 策略；`CaptureKind` 可观察但由 core 持有，不能修改。
-- `resume`：仅用于 API Connect、Proxy Wake、native exec 和 canonical cluster command 共用的真实 paused → starting 准入。running/starting 的幂等 join 不调用 Hook。Hook 可改请求 deadline；`Mode` 和 `Trigger` 可观察但由 core 持有。
-- `delete`：仅普通显式 API Delete 或 canonical cluster Delete，可拒绝该请求。失败 create/resume 的回滚、对账、shutdown、恢复和其他强制 cleanup 不调用 Hook，不能被扩展可用性阻止。
-
-Build `register` 在解析调用方身份与 ID 后、registration capacity 事务前运行。可以改 `Names`、`Aliases`、`Profile`、`Resources`、`Metadata`(含 routes-only MMDS 声明)、`Env` 和受支持的 `Builder` options;`BuildID`、`TemplateID` 保持 core-owned。不存在可变请求 `kind`:终态 `BuildKind`(`img`/`sbx`/`snp`) 只在成功时推导,此前为空。原始 MMDS secret、registry credentials 和 pull token 不复制到 operation。Core 在 Hook 后把保留的初始 MMDS 值重新绑定到最终 routes 声明，再解析 registry 凭据。Canonical cluster BuildRegister 仅在新 ownership 时调用 Hook。对已持久 BuildID 的精确重放验证原始 tenant-keyed 请求身份和凭据指纹，不重复调用可变 Hook，因此后续策略变化不会破坏丢失 ACK 后的重放。`Secure` 不再是 Build Hook 输入；内部历史 secure 值只保留作注册状态和重放身份。
-
-`Register.Resources` 是注册执行向量的唯一权威(`CPU` 为 milli-CPU,`Memory`/`Storage` 为 bytes)。
-Hook 必须让 `Builder.Resources` 保持 nil;重新引入重复权威会被拒绝。
-可变 Builder 控制为 `Target *BuildTarget {Kind BuildTargetKind; Memory bool}`、
-`Referer *BuildRefererOptions {Enabled, Writeback *bool}`、`Registry *BuildRegistryOptions`,
-后者的 `TLS *BuildRegistryTLSOptions` 含 `CABundlePEM string` 与 `InsecureSkipVerify bool`。
-Target kind 是 `image` 或 `sandbox`;nil 按最终 effective start/ready 自动解析,
-不是按任意配置是否存在推导,见 [Build target 契约](node-build_zh.md#request-scoped-builder-input)。
-
-公共 [Build request 类型](../app/conductor/extension/build_hook.go) 中,`BuildTriggerRequest` 包含
-`FromImage`、`FromTemplate`、`StartCommand`、`ReadyCommand` string,`Steps []BuildStep` 与
-`ResourceAssertion BuildResourcePatch`。每个 [BuildStep](../app/conductor/extension/build.go) 包含
-`Type string`、`Args []string`、`FilesHash string`、`Force bool`。
-`BuildResourcePatch` 的 `CPU`、`Memory`、`Storage` 均为 `*int64`,单位与注册 execution vector 相同;
-nil leaf 不作断言,显式 leaf 必须等于不可变注册资源。
-
-Build `trigger` 在 ownership/state 检查与初步纯解析后、source 解析、registry credential 解析及 registered → waiting CAS 前运行。最终 `fromImage`/`fromTemplate`、steps、commands 和 resource assertion 均重新验证，凭据按最终 source 解析。waiting → building 的 execution claim 明确没有 Hook。
-
-回调不在持有 Sandbox lifecycle lock、SQLite transaction 或 CAS callback 内运行。Sandbox pause/resume/delete 和 Build trigger 先捕获前置状态、解锁、执行 Hook，再在 mutation fence 下权威重读后提交。陈旧结果被拒绝，绝不应用到新的 run、snapshot、ownership 或 Build state。Context deadline 只是协作取消，Core 不在 detached goroutine 中丢弃一个进程内 Go 回调。
-
-匹配 `extension.ErrRejected` 的错误产生固定策略拒绝：直连 API 为 403，集群为相应 rejected ACK。其他错误只在日志保留私有细节，对外固定为 temporary-unavailable 503。修改后候选的 core validation 仍保持普通 400/409 契约。
-
-`SandboxCreateRequest.IdleTimeout *int64` 与 `SandboxView.IdleTimeout *int64` 保留
-nil（关闭）和 0（立即）的区别，正数为整数秒。Create hook 可修改该策略，最终值由核心
-重新校验并沿 standalone/cluster 的类型化创建链持久化。它不属于模板或 metadata。
-`SandboxPauseRequest.IfIdleSince *time.Time` 与 `IfIdle`、`CaptureKind` 一样由核心拥有；
-hook 修改、删除或通过指针原地改写时间均拒绝。携条件的 resource-paused 实例返回冲突，
-不通过扩展接管绕过终检。完整合同见 [节点 Pause](sandbox-lifecycle_zh.md#capture-and-pause)。
-
-<a id="conductor-api-wrapper"></a>
-
-## Conductor API wrapper
-
-同一对象还可实现：
-
-```go
-type APIWrapper interface {
-    WrapAPI(http.Handler) http.Handler
-}
-```
-
-`WrapAPI` 在 Start 后调用一次，返回 nil 会终止启动。Wrapper 可增加私有路由、在调用 next 前改写请求、覆盖 core 路由、反代其他服务或直接返回本地响应。框架不恢复 panic、不保留前缀、不检测路由冲突、不规定私有鉴权，也不要求必须调用 next。
-
-公共 `api.<domain>` listener 与 conductor config socket 的 API fallback 使用同一个被包装的 handler。Config socket 的 task、run、admin、plugin、secret-management 路由不经过 wrapper。Conductor 没有数据面 handler。扩展为 nil 或没有 APIWrapper 时，直接使用现有 core handler 对象。
-
-<a id="proxy-master-extension"></a>
-
-## Proxy master 扩展
-
-独立 Proxy 可在 master 的 `BindRuntime` 调用中设置 `proxy.Runtime.MasterExtension`，使用不依赖 `internal/*` 的公共叶子契约：
-
-```go
-type MasterExtension interface {
-    Start(context.Context, MasterHost) error
-}
-
-type MasterHost interface {
-    Routes() RouteSource
-    Traffic() TrafficSource
-}
-```
-
-Master 进程持有一个对象。Master 创建共享路由表、独立跨 worker admission arena 和进程内 traffic aggregate，调用 Start 精确一次，然后才绑定 listener、启动 routesync 与 worker。Start 错误终止启动并移除已创建的 SHM/socket。Master 退出时取消传入 context；与 Conductor 相同，Start 应启动而不是等待长期扩展 goroutine。
-
-Start 成功后，同一对象仅检查一次可选 management 能力：
-
-```go
-type ManagementWrapper interface {
-    WrapManagement(http.Handler) http.Handler
-}
-```
-
-`WrapManagement` 包装 stats_socket 上的既有 handler。核心保留 `/readyz` 与 `/status`；
-其余路径继续支持增加/覆盖本地 handler、反代或调用内置 traffic handler。
-没有额外保留 namespace 或冲突 registry。返回 nil 会终止启动，不恢复 panic。
-扩展为 nil 或不提供该接口时，直接使用原 handler。
-
-<a id="master-route-source"></a>
-
-### Master 路由源
-
-```go
-type RouteSource interface {
-    Get(context.Context, string) (RouteView, bool, error)
-    Watch(context.Context, func(RouteEvent) error) error
-    SyncState() RouteSyncState
-}
-```
-
-对象缺席时单点读取返回 `false, nil`;nil Watch callback 被拒绝。
-`RouteEvent` 含 `Generation uint64`、`Kind RouteEventKind`、`SandboxID string` 与
-`View *RouteView`,Upsert/Delete 均有 View。[RouteView 与枚举](../app/proxy/extension/route.go)
-定义本地/稳定身份、profile/template/lifecycle/RunID、Envd/CI socket、FloatingIP、artifact
-location、完整凭据指纹与 `Revision uint64`。
-
-`RouteSource.Get` 返回 master 成功应用到 core table 的 route 的独立非秘密投影。包括 Sandbox 与授权身份、profile、template、state、RunID、当前本地 endpoint、E/S artifact location、凭据指纹和 core route revision；省略原始 secret、access token、MMDS 值和内部 SHM record。这用于减少日常事件数据与误日志，不是受信同进程代码的权限边界，也不为扩展增加 metadata 字段或新 SHM schema。Proxy 投影特意只暴露 `ArtifactLocation`，不含 ResumeSource kind 或 launch-mode gate，不能据此判定 paused 路由是否可以 Wake。
-
-`SyncState` 返回 initializing、syncing、synced 或 stale。Routesync 断开将 source 改为 stale 并产生 sync_lost；服务中的 SHM 保留既有重连行为。后续 sync 在 bookmark 时替换投影，使 source 回到 synced。
-
-`RouteSource.Watch` 遵循上面的 generation 规则。完整的一代为 sync_begin、排序后的 applied-route 快照、sync_end，之后是有序 live upsert/delete。Source reset 或有界队列滞后只放弃该 watcher 未完成的一代，source synced 后开始新的全量快照。允许重复，不保证观察所有中间态，也不是持久审计流。
-
-Observing sink 仅在 core SHM 操作成功后更新扩展投影。发布有界且非阻塞，回调仅在调用 Watch 的 goroutine 运行。扩展滞后、回调错误或 resync 不能终止 routesync、阻塞 SHM 修改和 worker notification、推迟 RouteBarrier ACK，或影响 Wake/activation。
-
-<a id="master-traffic-source"></a>
-
-### Master traffic 源
-
-`TrafficSource.Get(context.Context, string) (TrafficView, error)` 没有 found boolean 或 Watch。
-`ErrTrafficUnavailable` 表示 route identity 或完整 worker contribution 不可用;
-`ErrTrafficConflict` 表示当前 route state 不能生成请求的观测。
-[TrafficView](../app/proxy/extension/traffic.go) 含 `SandboxID`、`Profile`、`State`、
-有效 `MaxInflight config.MaxInflight`、`Inflight TrafficInflight`、`IdleSince *time.Time` 和
-`Services map[string]ServiceTrafficView`。Inflight 含 `Parking`/`Connected uint64`,每 service
-另含 `IdleSince *time.Time`。`config.MaxInflight` 含 `Total`、`Forward`、`E2BEnvd`、
-`E2BCodeInterpreter`、`Exec uint32`(JSON 为 `total`、`forward`、`e2b:envd`、
-`e2b:code-interpreter`、`exec`);零表示无限,`Unlimited() bool` 检查整个向量。
-
-traffic extension 投影不暴露 RunID;Proxy 在内部保留 route/run/worker fence. `Connected` 替代原来的逻辑 `Egress` 字段,仍仅在 backend 最终 Close 时结束. conductor `Host.Stats().ReadStats` 还发布平铺 `Platform`/`Transit` 计数和空 `Egress`,与公开 API 共用同一份原生读取.
-
-`TrafficSource.Get` 在进程内直接组合当前 applied route 身份、有效的 per-Sandbox maxInflight policy 和 MasterStats；它不查询 stats UDS，也不从 conductor Sandbox 行推导限额。`TrafficView.MaxInflight` 使用 canonical `config.MaxInflight` 结构；返回的 map 与时间指针是独立副本。V1 明确没有 traffic Watch。重连期间保留的 route 仍可查询，需要新鲜状态的调用方还必须检查 `Routes().SyncState()`。
-
-<a id="proxy-worker-extension"></a>
-
-## Proxy worker 扩展
-
-每次 worker re-exec 都以新的 Runtime 调用 BindRuntime，定制 Proxy 可在此为该 epoch 构造一个新的扩展对象：
-
-```go
-type WorkerExtension interface {
-    Start(context.Context, WorkerHost) error
-}
-
-type WorkerHost interface {
-    Process() Process
-    GetRoute(string) (RouteView, bool)
-    ForwardAuthorized(http.ResponseWriter, *http.Request, ForwardRequest)
-}
-```
-
-Worker 重建 SHM table、listener、update/wake channel 和进程内客户端，构造 Host，等待所需初始 routesync，然后精确调用一次 Start。Start 错误使 data ingress listener 不进入服务，由既有 master supervisor 重启该 worker epoch。Epoch 结束时取消传入 context。
-
-Start 成功后，同一对象仅检查一次可选 raw ingress 能力：
-
-```go
-type IngressWrapper interface {
-    WrapIngress(http.Handler) http.Handler
-}
-```
-
-最终 handler 在该 epoch 内冻结，原样用于节点的 data_listen。它先于 ParseSandbox、ParseConnect 和 core token 准入收到请求，因此可定义私有 Header/path/authentication 契约、改写 canonical E2b-Sandbox-* 输入再调用 next、直接响应、访问其他上游或有意覆盖标准请求。需要内置行为时，未匹配请求应调用 next。MMDS 不使用该 wrapper。返回 nil 终止 worker epoch，不恢复 panic；worker extension 为 nil 或不含 IngressWrapper 时直接使用原 core handler。
-
-<a id="worker-route-point-lookup"></a>
-
-### Worker 路由单点查询
-
-`GetRoute` 从 worker 当前 SHM point lookup 复制独立公共 RouteView，暴露与 master 投影相同的既有非秘密字段和 revision，而非原始 SHM record、router、token 或可变指针。Worker V1 不提供 route Watch；动态观察仅在 master。这个小接口面是 API 约束，不是受信同进程代码的安全边界。
-
-<a id="authorized-core-forwarding"></a>
-
-### 已授权 core 转发
-
-`ConnectTarget {Service ConnectService; Port int}` 选择后端。Service 常量为
-`ConnectServiceLegacy = ""`、`ConnectServiceForward = "forward"`、
-`ConnectServiceE2BEnvd = "e2b:envd"`、`ConnectServiceE2BInterpreter = "e2b:code-interpreter"`、
-`ConnectServiceExec = "exec"`。Legacy/forward 要求 port 为 `1..65535`;
-`ForwardAuthorized` 拒绝 Exec,后者必须走内置 KAT/逐命令 CEL 路径。
-见 [公共 target 类型](../app/proxy/extension/worker.go)。
-
-`ForwardAuthorized` 供已完成私有鉴权、但需要复用 core 路由和传输流程的 wrapper 使用：
-
-```go
-type ForwardRequest struct {
-    SandboxID string
-    Target    ConnectTarget
-    Revalidate func(context.Context) error
-    Rewrite    func(*http.Request) error
-}
-```
-
-它拥有 http.ResponseWriter，并完成所有成功或失败路径的响应；调用方必须返回，不能在它之后再写一个错误。它明确不验证 Kuasar 的 X-Access-Token；需要该 token 契约的 wrapper 应先 canonicalize 请求，再调用 next。
-
-固定顺序为：无副作用 route lookup 和 target validation、共享 per-Sandbox admission 与 traffic parking、ActivateRoute/Wake 和 admission/route binding 重验、可选 Revalidate、backend dial、普通 HTTP/CONNECT 传输、traffic close/idle 记账。Revalidate 在 activation 之后、dial 之前运行，使私有 registration、policy generation 或 lease revision 能对恢复后的路由施加 fence。其错误细节只写日志，客户端收到固定 stale-policy 响应，不连接旧 backend。
-
-一个逻辑请求无论直接 ForwardAuthorized，还是 canonicalize 后调用 next，admission 都只发生一次；wrapper 不能嵌套这两条路径。拒绝先于 Wake、activation 或 dial，使用 core 的 429 max_inflight_reached。Admission lease 和 parking/connected 记账共享普通响应、CONNECT relay、取消及失败 cleanup 的单一生命周期。Generic helper 仍拒绝 native exec，因此不能绕过 KAT/CEL/首帧 gate，也不能把 exec admission 提前到 gate 之前。
-
-普通 HTTP 的 Rewrite 收到独立的 Guest 请求副本。回调后 core 完成最终 hop-header/transport 归一化，回调失败则不写任何 Guest 请求字节。CONNECT 没有 Guest HTTP 请求，绝不调用 Rewrite。Generic helper 拒绝 native exec target，标准 exec 继续走 next 与 KAT、逐命令 CEL 路径。Helper 共享 core 的 HTTP/CONNECT 传输，包括 [HTTP/1.1 WebSocket 转发](node-proxy_zh.md#http11-websocket-forwarding)；升级后等待 relay 结束才返回，wrapper 不维护另一套 WebSocket 传输或流量生命周期。
-
-<a id="ingress-boundary"></a>
-
-## Ingress 边界
-
-Worker IngressWrapper 只在 Proxy data_listen 可达。Conductor 公共 listener 与 config-socket API fallback 均使用被包装的控制 API handler，绝不将普通 HTTP/CONNECT 转发给 worker。Cluster router、registry、placer 不增加 extension 或 private ingress；私有部署必须先在外层 canonicalize 集群请求，再进入既有 canonical 集群路径。
 
 <a id="boundaries"></a>
 

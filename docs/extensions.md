@@ -46,7 +46,17 @@ Build and run the corresponding example against the same orchestrator revision a
 
 ### Public configuration entry points
 
-The public `config` package exposes `LoadConductor(path string) (*Conductor, error)` and `DecodeConductor(io.Reader) (*Conductor, error)`, with `LoadProxy`/`DecodeProxy` equivalents returning `*Proxy`. Load opens a file; Decode accepts one strict YAML document up to 4 MiB, applies defaults and checks provided values. It does not resolve providers, inspect executable/material files or require all final runtime declarations. `ValidateConductorFinal(*Conductor) error` and `ValidateProxyFinal(*Proxy) error` perform final declarative validation without reapplying defaults or invoking providers.
+The public `config` API has three role-specific entry points for each stage:
+
+| Role | Load files in order | Decode a stream | Validate final declarations |
+| --- | --- | --- | --- |
+| Conductor | `LoadConductor` | `DecodeConductor` | `ValidateConductorFinal` |
+| Proxy | `LoadProxy` | `DecodeProxy` | `ValidateProxyFinal` |
+| Telemetry | `LoadTelemetry` | `DecodeTelemetry` | `ValidateTelemetryFinal` |
+
+Pass `PATH[:OVERLAY...]` to the role's `Load` function. One path goes directly to the decoder. With multiple paths, each file contributes one YAML document; later layers override earlier values, file-local merge keys are resolved, and a null mapping value in a later layer deletes that key. The merged document goes through the role's decoder once. Direct `Decode(io.Reader)` consumes one strict document. The 4 MiB bound applies to direct input and to both the aggregate input and merged output of a file list. See [configuration file semantics](node.md#configuration-files).
+
+Initial decoding applies defaults and validates explicitly supplied declarations. A custom App's `Configure` hook can complete permitted fields. Final validation checks the resulting declarations without reapplying defaults or invoking material providers. Keep executable and material resolution in the owning role's startup path described below.
 
 `(*Conductor).Clone() *Conductor` and `(*Proxy).Clone() *Proxy` deep-copy declarations and preserve nil. Both expose `ParkTimeoutDur() time.Duration`. `(*ResourceAllocatable).SetMemory(string)` marks an explicit memory value; `InheritMemory()` restores nil, meaning inherited default/clamping rather than an explicitly configured `256MiB`. Configuration field semantics remain in [Node](node.md), [Build](node-build.md), [Proxy](node-proxy.md) and [resource policy](node-resource.md); exported types and helpers are in [config](../config/config.go).
 
@@ -54,7 +64,7 @@ The public `config` package exposes `LoadConductor(path string) (*Conductor, err
 
 <a id="conductor-bootstrap"></a>
 
-### Conductor bootstrap
+## Conductor bootstrap
 
 Operations still starts `node-ctl conductor serve --config ...`, which first performs environment-independent strict decoding/defaulting/declarative validation. Empty `paths.conductor_executable` selects explicit final validation and built-in runtime key/TLS/credential resolution. Otherwise node-ctl opens a protected absolute executable, validates runtime owner/mode/file identity against that FD, and executes the same file through `/proc/self/fd`, without resolving a replaceable pathname again. Sealed bootstrap records its device/inode; xconductor compares them only with `/proc/self/exe`. Deployment-time pathname replacement/deletion cannot alter the validated identity. node-ctl replaces itself with xconductor through exec.
 
@@ -99,9 +109,252 @@ Conductor's exact public material surface is defined in [app/conductor](../app/c
 
 The encryption provider must return a nonempty ordered set of raw 32-byte AES keys. Index zero encrypts new records; the key set permits decrypting earlier records. This process encryption key set is distinct from updating tenant credential-distribution records. A custom object-store provider requires configured `Builder.FilesStorage`, nonempty access/secret keys and, when `CanExpire`, a nonzero future `Expires`. It is primed before core startup. Later, the AWS SDK credentials cache invokes it when credentials need renewal during a Build S3 presign or HEAD operation; refresh can block or fail that operation. Implementations must account for request latency and must not assume startup-only execution. Provider errors do not fall back to YAML or the ambient credential chain. See the owning [filestore adapter](../internal/filestore/filestore.go).
 
+<a id="conductor-object-sources"></a>
+
+### Conductor object sources
+
+The point-read and watch signatures are:
+
+```go
+type SandboxSource interface {
+    Get(context.Context, string) (SandboxView, bool, error)
+    Watch(context.Context, func(SandboxEvent) error) error
+}
+type BuildSource interface {
+    Get(context.Context, string) (BuildView, bool, error)
+    Watch(context.Context, func(BuildEvent) error) error
+}
+```
+
+Missing objects return `false, nil`. A nil Watch callback is invalid. Events carry `Generation uint64`, a typed `Kind`, `SandboxID`/`BuildID string` and `View *SandboxView`/`*BuildView`; `BuildEvent` also carries `Reason string`. Sandbox Delete may lack a View; Build Upsert/Remove include it. The complete nonsecret field definitions are [SandboxView and its enums](../app/conductor/extension/sandbox.go) and [BuildView, BuildResources and BuildOptions](../app/conductor/extension/build.go). `BuildView` includes immutable resources, requested Builder target, source/steps/commands, registration/queue/execution timestamps, current RunID/claim/phase/network, cluster group and credential fingerprints. Neither source exposes raw credentials, MMDS secret values or mutable core objects; the snapshot and convergence rules below apply to every field.
+
+Set `conductor.Runtime.Extension` during the startup `Configure` hook. The
+object implements the stable base contract:
+
+```go
+type Extension interface {
+    Start(context.Context, Host) error
+}
+
+type Host interface {
+    Sandboxes() SandboxSource
+    Builds() BuildSource
+    Stats() StatsReader
+}
+```
+
+`Start` is called exactly once after the store, launcher, and conductor core
+exist, but before systemd units are installed, durable state is reconciled,
+pools or node-link start, or an external listener is exposed. A returned error
+aborts startup and closes the resources already created. Cancellation of the
+provided context tells extension-owned goroutines to exit. `Start` should not
+wait for those long-running goroutines.
+
+After `Start` succeeds, the conductor checks the same object once for optional
+`SandboxHook`, `BuildHook`, and `APIWrapper` capabilities. That result is frozen
+for the process lifetime; these interfaces are not registrations and cannot be
+installed, replaced, or reordered at runtime.
+
+`SandboxSource` and `BuildSource` each provide a point `Get` and a callback
+`Watch`. Returned views are independent deep copies. They contain rich durable
+and runtime state plus irreversible credential fingerprints, while omitting raw
+credentials, access tokens, sandbox environment values, MMDS secret values, and
+build cleanup/runtime-preparation internals. This minimizes routine event data
+and accidental logging; it does not restrict what trusted in-process code could
+otherwise access.
+
+`SandboxView` exposes the typed lifecycle projection directly:
+`ResumeSourceKind`, `ResumeSourceRef`, `ResumeSandboxRef`, `ArtifactLocation`,
+`AutoPauseMemory`, nullable `IdleTimeout *int64`, and `LaunchMode`. `ArtifactLocation` is orthogonal to E/S
+kind, and a running row may retain a source for node-local artifact ownership.
+`LaunchMode` is non-empty only while `starting`; it is the durable, already
+resolved launch decision rather than the trigger that requested it. The
+internal `deleting` state is durable cleanup ownership: it is never a route or
+activation state. It retains exact runner, RunDir, and BaseDir fields until the
+core finalizer succeeds. Its network tuple remains exact until connector Detach
+and the durable clear both succeed under the allocation fence; the clear removes
+all four network fields atomically.
+
+`SandboxSource.Watch` covers all durable sandbox rows. `BuildSource.Watch`
+covers the current `registered`, `waiting`, `building`, and `ready` set. A live
+transition to build `error` produces `BuildRemove` with the final view and
+reason. That removal is not durable: after a resync the failed build is simply
+absent from the current set, while `BuildSource.Get` can still read its durable
+error row.
+
+`SandboxView` preserves the nil (disabled) versus zero (immediate) distinction of `IdleTimeout *int64` and projects `AutoReset`, `DeadUnix`, `AutoResetError` and pause/resource-obligation fields. Every read and callback still receives its own deep copy.
+
+<a id="watch-generations"></a>
+
+#### Watch generations
+
+A Watch is an eventually convergent state stream, not a durable event log:
+
+1. `sync_begin` starts a generation.
+2. Snapshot `upsert` events enumerate durable rows in stable order.
+3. `sync_end` marks that generation as a complete snapshot.
+4. Subsequent live object events are delivered in publication order.
+
+The core subscribes before querying the SQLite snapshot, so a mutation cannot
+fall permanently into the snapshot/live boundary. Each subscriber has its own
+bounded queue. If it falls behind, its queue overflows, or its source generation
+becomes invalid, only that subscriber's generation is abandoned and a new
+`sync_begin` plus full snapshot starts automatically. A generation without
+`sync_end` is incomplete and must never replace authoritative consumer state.
+
+Consumers should replace local state with the newest complete generation and
+then apply its live events. Duplicates are allowed. Intermediate changes are not
+guaranteed to be observed, but a later full resync converges to durable state.
+Callbacks run serially in the goroutine that called `Watch`, never on a core
+commit thread. Returning an error stops the Watch and returns that error;
+context cancellation returns `ctx.Err()`.
+
+Do not use Watch as an audit, billing, or exactly-once delivery mechanism. Those
+requirements need a separately designed durable outbox.
+
+An explicit delete removes the sandbox from the node cache and publishes a
+route delete as soon as the durable `deleting` transition succeeds. That route
+delete is projection withdrawal only; it does not prove that the unit, network,
+paths, or durable row have been finalized. The conductor object source emits its
+terminal sandbox removal only after the exact local cleanup and hard delete
+succeed. A restart-time snapshot may therefore contain a cleanup-pending
+`deleting` view with either a pending or already cleared network tuple.
+Extensions must treat it as diagnostic state and must not try to resume, route,
+or independently clean it.
+
+For route consumers, both the live delete and omission from a reconnecting full
+snapshot withdraw an older projection. Durable local cleanup continues from the
+retained row independently of either route convergence path.
+
+`Host.Stats()` exposes the same bounded native section reader used by the public stats APIs and telemetry plugin. Statically linked conductor extensions call its `ReadStats(ctx, StatsRequest)` method. `StatsRequest` selects exact SandboxIDs, resource/traffic/usage sections and optional native usage view/cursor/limit; `SandboxStats` contains each unchanged native body and a correlation-only StableID. This trusted in-process entry performs no API-key collection, guest wake or sampling. It enforces the same 64-object, eight-concurrent-read, five-second and 4 MiB limits. Do not perform slow reads inside a Watch callback; retain the Host and use a separate cancellable task. See [Node native usage](observability.md#native-usage), [native batch contract](observability.md#native-stats-batches) and [the public types](../app/conductor/extension/stats.go). Reads during Start or before core reconciliation/provider wiring completes return unavailable immediately; they do not block extension startup or expose partially configured sources. After startup they use the same domain Reader.
+
+<a id="conductor-lifecycle-hooks"></a>
+
+### Conductor lifecycle hooks
+
+Create identity is selected before the Hook. `SandboxOperation.SandboxID` stays immutable, and reintroducing `kuasar-sandbox.identity` into the cleaned mutable metadata is rejected. See [Sandbox identity on Create](sandbox-lifecycle.md#create-identity).
+
+An extension may implement either or both admission callbacks over public,
+operation-specific copies:
+
+```go
+type SandboxHook interface {
+    PrepareSandbox(context.Context, *SandboxOperation) error
+}
+
+type BuildHook interface {
+    PrepareBuild(context.Context, *BuildOperation) error
+}
+```
+
+The operation is an independent mutable copy. Exactly one request field is
+non-nil. `ID`, `Kind`, `Origin`, `SandboxID` or `BuildID`, and already allocated
+protocol identities remain core-owned. The conductor rejects changes to that
+envelope, then normalizes and validates every mutable field again. `Current`,
+when present, is the same non-secret deep-copy projection returned by the object
+source.
+
+Sandbox operations are admitted as follows:
+
+- `create`: after caller authentication, strict parsing, preliminary template
+  resolution, metadata normalization, and ID allocation; before launch claims,
+  durable `starting`, directories, network attachment, route publication, or
+  runner assignment. A Hook may change the template reference, timeout,
+  metadata, environment, secure flag, and supported request MMDS input. The
+  Hook may also change `AutoPauseMemory`, `IdleTimeout`, and `AutoReset`; the final template is resolved again
+  and must retain the core-owned profile.
+- `pause`: after ownership, running incarnation, and checkpoint preconditions
+  are captured; before snapshot or durable state changes. The Hook may change
+  action-scoped merge-ref and drop-cache policy. `CaptureKind` is observable
+  but core-owned and cannot be changed.
+- `resume`: only for a real `paused → starting` admission shared by API Connect,
+  proxy Wake, native exec, and canonical cluster commands. Running/starting
+  idempotent joins do not invoke it. The Hook may change the requested deadline;
+  `Mode` and `Trigger` are observable but core-owned.
+- `delete`: only ordinary explicit API or canonical cluster Delete. It can reject
+  that request. Failed-create/failed-resume rollback, reconciliation, shutdown,
+  recovery, and other mandatory cleanup never call the Hook and cannot be
+  blocked by extension availability.
+
+The public [Sandbox request types and enums](../app/conductor/extension/sandbox_hook.go) define the complete mutable input:
+
+| Request | Fields and constraints |
+|---|---|
+| `SandboxCreateRequest` | `TemplateID string`, immutable `Profile Profile`, `TimeoutSeconds int`, `Metadata`/`Env map[string]string`, `Secure bool`, `AutoPauseMemory *bool`, `IdleTimeout *int64`, `AutoReset bool`, and `MMDS *string`. Nil IdleTimeout disables the policy, zero is immediate and positive values are integer seconds. Create hooks may change these policies; core validates the final values. MMDS preserves top-level presence. Request data can contain secrets or credentials and must not be logged as a non-secret object projection |
+| `SandboxPauseRequest` | Core-owned `CaptureKind CaptureKind` (`snapshot`/`sandbox`), `Checkpoint bool`, `IfIdle bool`, and `IfIdleSince *time.Time`; hooks cannot change or remove these values, including through the timestamp pointer. `CheckpointMergeRef`/`CheckpointDropCaches *bool` are mutable; nil inherits Sandbox/node policy |
+| `SandboxResumeRequest` | `RequestedDeadlineUnix *int64`, where nil uses core resume-deadline policy; immutable `Mode ResumeMode` (`auto`/`memory`/`cold`) and `Trigger ResumeTrigger` (`connect`/`wake`/`route`/`exec`/`exec-session`) |
+| `SandboxDeleteRequest` | `Reason string` is diagnostic; editing it does not alter cleanup behavior |
+
+Direct Create may change the template within its immutable profile. Canonical cluster Create must retain its template and cluster metadata and leave top-level `MMDS` nil; it does not acquire direct-Create override authority. Create resolves `checkpoint.max_checkpoints` into core-owned quota before the Hook; the Hook's checkpoint metadata retains only `merge_ref`/`drop_caches` defaults and cannot reintroduce the quota.
+
+Build `register` runs after caller identity and IDs are resolved, but before the
+registration capacity transaction. It may change `Names`, `Aliases`, `Profile`,
+`Resources`, `Metadata` (including the routes-only MMDS declaration), `Env` and
+supported `Builder` options; `BuildID` and `TemplateID` remain core-owned. There is no mutable request `kind`: terminal `BuildKind` (`img`/`sbx`/`snp`) is derived only on success, and remains empty before then. Raw MMDS secret values,
+registry credentials, and pull tokens are not copied into the operation. The
+core rebinds retained initial MMDS values to the final route declaration and
+resolves registry credentials only after the Hook. A canonical cluster
+BuildRegister runs the Hook only for new ownership. Exact replay of an existing
+durable `BuildID` verifies the original tenant-keyed request identity and
+credential fingerprints without invoking the mutable Hook again, so policy
+changes cannot break an ACK-lost replay. `Secure` is no longer a Build Hook input; historical internal secure values are retained only for registration state and replay identity.
+
+`Register.Resources` is the sole registration execution vector (`CPU` in milli-CPU, `Memory`/`Storage` in bytes). The Hook must leave `Builder.Resources` nil; reintroducing that duplicate authority is rejected. Mutable Builder controls are `Target *BuildTarget {Kind BuildTargetKind; Memory bool}`, `Referer *BuildRefererOptions {Enabled, Writeback *bool}`, and `Registry *BuildRegistryOptions` whose `TLS *BuildRegistryTLSOptions` contains `CABundlePEM string` and `InsecureSkipVerify bool`. Target kinds are `image` and `sandbox`; nil means auto resolution from final effective start/ready commands under the [Build target contract](node-build.md#request-scoped-builder-input), not from arbitrary configuration presence.
+
+The public [Build request types](../app/conductor/extension/build_hook.go) define `BuildTriggerRequest` as `FromImage`, `FromTemplate`, `StartCommand`, `ReadyCommand` strings, `Steps []BuildStep`, and `ResourceAssertion BuildResourcePatch`. Each [BuildStep](../app/conductor/extension/build.go) contains `Type string`, `Args []string`, `FilesHash string` and `Force bool`. `BuildResourcePatch` contains `CPU`, `Memory`, `Storage *int64` in the same execution units as registration; nil leaves assert nothing, while present leaves must equal immutable registered resources.
+
+Build `trigger` runs after ownership/state checks and preliminary pure parsing,
+but before source resolution, registry credential resolution, and the
+`registered → waiting` CAS. The final `fromImage`/`fromTemplate`, steps,
+commands, and resource assertion are validated again; credentials are resolved
+from that final source. There is deliberately no Hook at the
+`waiting → building` execution claim.
+
+Mandatory ownership cleanup may precede or bypass Hooks: Resume first cleans the previous paused owner before admitting the new operation.
+
+Callbacks never run while holding the sandbox lifecycle lock, inside a SQLite
+transaction, or from a CAS callback. For sandbox pause/resume/delete and build
+trigger, the core captures a precondition, unlocks, invokes the Hook, then
+authoritatively re-reads under its mutation fence before committing. A stale
+result is rejected and is never applied to a newer run, snapshot, ownership, or
+Build state. Context deadlines are cooperative cancellation only: the core does
+not abandon an in-process Go callback in a detached goroutine.
+
+Returning an error matching `extension.ErrRejected` produces a fixed policy
+rejection (`403` for the direct API and the corresponding rejected cluster ACK).
+Any other error is logged with its private detail and exposed only as a fixed
+temporary-unavailable `503`. Core validation of a modified candidate retains
+the ordinary `400`/`409` contracts.
+
+`IdleTimeout` is a Create policy, persisted through the typed standalone/cluster Create chain after final validation; it is neither template state nor metadata. Conditional Pause on a resource-paused Sandbox returns a conflict. An extension cannot adopt it to bypass the core final check; see [Pause conditions](sandbox-lifecycle.md#capture-and-pause).
+
+<a id="conductor-api-wrapper"></a>
+
+### Conductor API wrapper
+
+The same object may implement:
+
+```go
+type APIWrapper interface {
+    WrapAPI(http.Handler) http.Handler
+}
+```
+
+`WrapAPI` is called once after `Start`; returning nil aborts startup. The wrapper
+may add a private route, rewrite a request before calling `next`, override a core
+route, proxy elsewhere, or return a local response. The framework does not
+recover panics, reserve a prefix, detect route conflicts, prescribe auth, or
+require that `next` be called.
+
+The exact wrapped handler is used by both the public `api.<domain>` listener and
+the API fallback on the conductor config socket. Config-socket task, run, admin,
+plugin, and secret-management routes remain outside the wrapper. Conductor has
+no data-plane handler. A nil extension or an extension without
+`APIWrapper` uses the existing core handler object directly.
+
 <a id="proxy-bootstrap"></a>
 
-### Proxy bootstrap
+## Proxy bootstrap
 
 The sole operator entry point remains `node-ctl proxy serve --config ...`. Public Load/Decode performs only environment-independent strict decoding, defaults, and validation of provided values. node-ctl explicitly performs final validation for the built-in path; the custom path defers it until after master `Configure`. With a nonempty `paths.proxy_executable`, node-ctl validates the protected absolute executable's runtime owner, mode, and identity. It writes a bootstrap snapshot of public `config.Proxy` into a size-bounded sealed memfd that forbids writes, growth, and shrinking. Only the FD number enters the environment; configuration bodies and TLS material enter neither argv nor environment variables. node-ctl replaces itself with xproxy through the same validated open file and never falls back to the built-in implementation on failure. Direct xproxy execution, missing/corrupt bootstrap, and component/file identity mismatches fail closed. These checks organize processes and prevent misuse; they are not cryptographic authentication against a malicious process with the same UID.
 
@@ -232,9 +485,230 @@ idle consumers must wait for normal single-instance observations. The
 Lifecycle, listener and control resources remain core-owned; extensions should
 not close service-shared listeners or retain Hosts after Shutdown completion.
 
+<a id="proxy-master-extension"></a>
+
+### Proxy master extension
+
+An independent Proxy may set `proxy.Runtime.MasterExtension` from the master
+invocation of `BindRuntime`. It uses a public leaf contract that does not depend
+on `internal/*`:
+
+```go
+type MasterExtension interface {
+    Start(context.Context, MasterHost) error
+}
+
+type MasterHost interface {
+    Routes() RouteSource
+    Traffic() TrafficSource
+}
+```
+
+There is one object for the master process. The master creates its shared route
+table, separate cross-worker admission arena, and in-process traffic aggregate,
+calls `Start` exactly once, and only
+then binds listeners or starts route synchronization and workers. A Start error
+aborts startup and removes the shared-memory and socket artifacts already
+created. The supplied context is canceled at master shutdown. As with the
+conductor contract, `Start` should launch rather than wait for long-running
+extension goroutines.
+
+After a successful Start, the same object is checked once for the optional
+management capability:
+
+```go
+type ManagementWrapper interface {
+    WrapManagement(http.Handler) http.Handler
+}
+```
+
+`WrapManagement` wraps the existing handler on `stats_socket`. The core reserves
+`/readyz` and `/status`; all other paths retain the ability to add/override local
+handlers, proxy elsewhere or call the built-in traffic handler. There is no
+additional reserved namespace or conflict registry. Returning nil aborts
+startup; panics are not recovered. A nil extension or one without this optional
+interface uses the original handler directly.
+
+<a id="master-route-source"></a>
+
+#### Master route source
+
+```go
+type RouteSource interface {
+    Get(context.Context, string) (RouteView, bool, error)
+    Watch(context.Context, func(RouteEvent) error) error
+    SyncState() RouteSyncState
+}
+```
+
+Missing point reads return `false, nil`; nil Watch callbacks fail. `RouteEvent` carries `Generation uint64`, `Kind RouteEventKind`, `SandboxID string` and `View *RouteView`, present for Upsert/Delete. [RouteView and enums](../app/proxy/extension/route.go) define node-local and stable identity, profile/template/lifecycle/RunID, Envd/CI sockets, FloatingIP, artifact location, full credential fingerprints and `Revision uint64`.
+
+`RouteSource.Get` returns an independent, non-secret projection of the route
+that the master successfully applied to its core table. It includes sandbox and
+authorization identities, profile, template, state, RunID, current local
+endpoints, E/S artifact location, credential fingerprints, and the core route
+revision. It omits raw secrets, access tokens, MMDS values, and internal SHM
+records. This minimizes routine event data and accidental logging; it is not a
+permission boundary for trusted in-process code. No metadata field or new SHM
+schema is introduced for extensions. The proxy projection deliberately exposes
+only `ArtifactLocation`; it has no ResumeSource kind or launch-mode gate and
+cannot decide whether a paused route may Wake.
+
+`SyncState` reports `initializing`, `syncing`, `synced`, or `stale`. A routesync
+disconnect moves the source to `stale` and produces `sync_lost`; the serving SHM
+retains its existing reconnect behavior. A subsequent sync replaces the
+projection at its bookmark and returns the source to `synced`.
+
+`RouteSource.Watch` follows the generation rules described above. A complete
+consumer generation is `sync_begin`, the sorted applied-route snapshot, then
+`sync_end`; ordered live `upsert` and `delete` events follow it. A source reset
+or lagging bounded queue abandons only that watcher's incomplete generation and
+starts a new full snapshot after the source is synced. Duplicates are allowed,
+intermediate states are not guaranteed, and this is not a durable audit stream.
+
+The observing sink updates the extension projection only after the core SHM
+operation succeeds. Publication is bounded and non-blocking, and callbacks run
+only in the goroutine calling Watch. Extension lag, callback errors, or resyncs
+cannot terminate routesync, block SHM changes or worker notification, delay a
+RouteBarrier ACK, or affect Wake/activation.
+
+<a id="master-traffic-source"></a>
+
+#### Master traffic source
+
+`TrafficSource.Get(context.Context, string) (TrafficView, error)` has no found boolean or Watch. `ErrTrafficUnavailable` means route identity or complete worker contributions are unavailable; `ErrTrafficConflict` means the current route state cannot produce the requested observation. [TrafficView](../app/proxy/extension/traffic.go) carries `SandboxID`, `Profile`, `State`, effective `MaxInflight config.MaxInflight`, `Inflight TrafficInflight`, `IdleSince *time.Time` and `Services map[string]ServiceTrafficView`. Inflight has `Parking`/`Connected uint64`; each service adds `IdleSince *time.Time`. `config.MaxInflight` has `Total`, `Forward`, `E2BEnvd`, `E2BCodeInterpreter`, `Exec uint32` (JSON `total`, `forward`, `e2b:envd`, `e2b:code-interpreter`, `exec`); zero is unlimited and `Unlimited() bool` checks the whole vector.
+
+The traffic extension projection exposes no RunID. The Proxy retains its route/run/worker fences internally. `Connected` replaces the old logical `Egress` field; it still ends only on final backend Close. Conductor `Host.Stats().ReadStats` additionally exposes flat `Platform`/`Transit` counters and empty `Egress`, using the same native read as its public API.
+
+`TrafficSource.Get` combines the current applied route identity and its effective
+per-Sandbox `maxInflight` policy with `MasterStats` directly in process; it does
+not query the stats UDS or derive limits from the conductor Sandbox row. Returned
+`TrafficView.MaxInflight` uses the canonical `config.MaxInflight` shape; maps and
+time pointers are independent copies. V1 intentionally has no traffic Watch. A
+route retained during reconnect remains queryable, so callers that require
+freshness also inspect `Routes().SyncState()`.
+
+<a id="proxy-worker-extension"></a>
+
+### Proxy worker extension
+
+`BindRuntime` runs in every worker re-execution with a fresh `Runtime` value. A
+custom proxy may construct that epoch's one extension object there:
+
+```go
+type WorkerExtension interface {
+    Start(context.Context, WorkerHost) error
+}
+
+type WorkerHost interface {
+    Process() Process
+    GetRoute(string) (RouteView, bool)
+    ForwardAuthorized(http.ResponseWriter, *http.Request, ForwardRequest)
+}
+```
+
+The worker reconstructs its SHM table, listeners, update/wake channels, and
+process-local clients, constructs the Host, and waits for the required initial
+route sync before calling `Start` exactly once. A Start error prevents the data
+ingress listener from serving and lets the existing master supervisor restart
+that worker epoch. The supplied context is canceled when the epoch exits.
+
+After Start succeeds, the same object is checked once for the optional raw
+ingress capability:
+
+```go
+type IngressWrapper interface {
+    WrapIngress(http.Handler) http.Handler
+}
+```
+
+The resulting handler is frozen for the epoch and used unchanged by the node's
+`data_listen`. It receives
+requests before `ParseSandbox`, `ParseConnect`, or core token admission, so it
+may define a private Header/path/authentication contract, rewrite canonical
+`E2b-Sandbox-*` input and call `next`, answer locally, contact another upstream,
+or intentionally override a standard request. Unmatched requests should call
+`next` when built-in behavior is desired. MMDS does not use this wrapper.
+Returning nil aborts the worker epoch; panics are not recovered. A nil worker
+extension or one without `IngressWrapper` uses the original core handler object
+directly.
+
+<a id="worker-route-point-lookup"></a>
+
+#### Worker route point lookup
+
+`GetRoute` returns an independent public `RouteView` copied from the worker's
+current SHM point lookup. It exposes the same existing non-secret route fields
+and revision used by the master projection, not the raw SHM record, router,
+tokens, or mutable pointers. Worker V1 deliberately has no route Watch; dynamic
+route observation remains master-only. This small surface is API discipline,
+not a security boundary for trusted same-process code.
+
+<a id="authorized-core-forwarding"></a>
+
+#### Authorized core forwarding
+
+`ConnectTarget {Service ConnectService; Port int}` selects the backend. Service constants are `ConnectServiceLegacy = ""`, `ConnectServiceForward = "forward"`, `ConnectServiceE2BEnvd = "e2b:envd"`, `ConnectServiceE2BInterpreter = "e2b:code-interpreter"`, and `ConnectServiceExec = "exec"`. Legacy/forward require port `1..65535`; `ForwardAuthorized` rejects Exec, which must use the built-in KAT/per-command CEL path. See the [public target types](../app/proxy/extension/worker.go).
+
+`ForwardAuthorized` is for a wrapper that has already completed its private
+authentication but wants to reuse the core route and transport pipeline:
+
+```go
+type ForwardRequest struct {
+    SandboxID string
+    Target    ConnectTarget
+    Revalidate func(context.Context) error
+    Rewrite    func(*http.Request) error
+}
+```
+
+It owns `http.ResponseWriter` and completes the response on every success or
+failure path; callers must return without writing another error after it does.
+It intentionally does not verify Kuasar's `X-Access-Token`. A wrapper that needs
+that token contract should canonicalize the request and call `next` instead.
+
+The fixed sequence is side-effect-free route lookup and target validation,
+shared per-Sandbox admission plus traffic parking, `ActivateRoute`/Wake and
+admission/route binding revalidation, optional
+`Revalidate`, backend dial, ordinary HTTP or CONNECT transport, and traffic
+close/idle accounting. `Revalidate` runs after activation but before dial, so a
+private registration, policy generation, or lease revision can fence a resumed
+route. Its private error detail is logged and the client receives only a fixed
+stale-policy response; no old backend is dialed.
+
+Admission happens exactly once whether the wrapper calls `ForwardAuthorized`
+directly or canonicalizes a request and calls `next`; wrappers must not nest the
+two paths for one logical request. Rejection occurs before Wake, activation, or
+dial and uses the core `429 max_inflight_reached` response. The admission lease
+and parking/connected accounting share one lifecycle, including ordinary response,
+CONNECT relay, cancellation, and failure cleanup. The generic helper still
+rejects native exec, so it cannot bypass the KAT/CEL/first-frame gate or move exec
+admission ahead of that gate.
+
+For ordinary HTTP, `Rewrite` receives an independent guest-facing request clone.
+The core performs final hop-header and transport normalization after the
+callback and writes no guest request bytes if it fails. CONNECT has no guest
+HTTP request and never invokes `Rewrite`. Native exec targets are rejected by
+this generic helper: standard exec continues through `next` and its KAT plus
+per-command CEL path. The helper shares the core HTTP/CONNECT transport, including
+[HTTP/1.1 WebSocket forwarding](node-proxy.md#http11-websocket-forwarding).
+It returns only after the upgraded relay finishes; wrappers do not own a separate
+WebSocket transport or traffic lifecycle.
+
+<a id="ingress-boundary"></a>
+
+### Ingress boundary
+
+The Worker `IngressWrapper` is reachable only at the Proxy `data_listen`.
+Conductor's public listener and config-socket API fallback both use the wrapped
+control API handler; they never relay ordinary HTTP or CONNECT to a worker.
+Cluster router, registry, and placer do not gain extensions or private ingress:
+a private deployment must canonicalize a cluster request at its outer boundary
+before using the existing canonical cluster path.
+
 <a id="telemetry-bootstrap-and-extension"></a>
 
-### Telemetry bootstrap and extension
+## Telemetry bootstrap and extension
 
 The only operator entry is `node-ctl telemetry serve --config telemetry.yaml`.
 `config.LoadTelemetry`/`DecodeTelemetry` return `*config.Telemetry`, using the
@@ -337,470 +811,6 @@ identity, Collector-only collection writes, SandboxID lookup and no-Wake rules a
 not configurable. Complete defaults/storage/network/query contracts live in
 [Telemetry](observability.md#telemetry); the buildable [custom telemetry example](../examples/custom-telemetry/README.md)
 separates ordinary lifecycle/material code from advanced Collector code.
-
-<a id="conductor-object-sources"></a>
-
-## Conductor object sources
-
-The point-read and watch signatures are:
-
-```go
-type SandboxSource interface {
-    Get(context.Context, string) (SandboxView, bool, error)
-    Watch(context.Context, func(SandboxEvent) error) error
-}
-type BuildSource interface {
-    Get(context.Context, string) (BuildView, bool, error)
-    Watch(context.Context, func(BuildEvent) error) error
-}
-```
-
-Missing objects return `false, nil`. A nil Watch callback is invalid. Events carry `Generation uint64`, a typed `Kind`, `SandboxID`/`BuildID string` and `View *SandboxView`/`*BuildView`; `BuildEvent` also carries `Reason string`. Sandbox Delete may lack a View; Build Upsert/Remove include it. The complete nonsecret field definitions are [SandboxView and its enums](../app/conductor/extension/sandbox.go) and [BuildView, BuildResources and BuildOptions](../app/conductor/extension/build.go). `BuildView` includes immutable resources, requested Builder target, source/steps/commands, registration/queue/execution timestamps, current RunID/claim/phase/network, cluster group and credential fingerprints. Neither source exposes raw credentials, MMDS secret values or mutable core objects; the snapshot and convergence rules below apply to every field.
-
-Set `conductor.Runtime.Extension` during the startup `Configure` hook. The
-object implements the stable base contract:
-
-```go
-type Extension interface {
-    Start(context.Context, Host) error
-}
-
-type Host interface {
-    Sandboxes() SandboxSource
-    Builds() BuildSource
-    Stats() StatsReader
-}
-```
-
-`Start` is called exactly once after the store, launcher, and conductor core
-exist, but before systemd units are installed, durable state is reconciled,
-pools or node-link start, or an external listener is exposed. A returned error
-aborts startup and closes the resources already created. Cancellation of the
-provided context tells extension-owned goroutines to exit. `Start` should not
-wait for those long-running goroutines.
-
-After `Start` succeeds, the conductor checks the same object once for optional
-`SandboxHook`, `BuildHook`, and `APIWrapper` capabilities. That result is frozen
-for the process lifetime; these interfaces are not registrations and cannot be
-installed, replaced, or reordered at runtime.
-
-`SandboxSource` and `BuildSource` each provide a point `Get` and a callback
-`Watch`. Returned views are independent deep copies. They contain rich durable
-and runtime state plus irreversible credential fingerprints, while omitting raw
-credentials, access tokens, sandbox environment values, MMDS secret values, and
-build cleanup/runtime-preparation internals. This minimizes routine event data
-and accidental logging; it does not restrict what trusted in-process code could
-otherwise access.
-
-`SandboxView` exposes the typed lifecycle projection directly:
-`ResumeSourceKind`, `ResumeSourceRef`, `ResumeSandboxRef`, `ArtifactLocation`,
-`AutoPauseMemory`, nullable `IdleTimeout *int64`, and `LaunchMode`. `ArtifactLocation` is orthogonal to E/S
-kind, and a running row may retain a source for node-local artifact ownership.
-`LaunchMode` is non-empty only while `starting`; it is the durable, already
-resolved launch decision rather than the trigger that requested it. The
-internal `deleting` state is durable cleanup ownership: it is never a route or
-activation state. It retains exact runner, RunDir, and BaseDir fields until the
-core finalizer succeeds. Its network tuple remains exact until connector Detach
-and the durable clear both succeed under the allocation fence; the clear removes
-all four network fields atomically.
-
-`SandboxSource.Watch` covers all durable sandbox rows. `BuildSource.Watch`
-covers the current `registered`, `waiting`, `building`, and `ready` set. A live
-transition to build `error` produces `BuildRemove` with the final view and
-reason. That removal is not durable: after a resync the failed build is simply
-absent from the current set, while `BuildSource.Get` can still read its durable
-error row.
-
-`SandboxView` preserves the nil (disabled) versus zero (immediate) distinction of `IdleTimeout *int64` and projects `AutoReset`, `DeadUnix`, `AutoResetError` and pause/resource-obligation fields. Every read and callback still receives its own deep copy.
-
-<a id="watch-generations"></a>
-
-### Watch generations
-
-A Watch is an eventually convergent state stream, not a durable event log:
-
-1. `sync_begin` starts a generation.
-2. Snapshot `upsert` events enumerate durable rows in stable order.
-3. `sync_end` marks that generation as a complete snapshot.
-4. Subsequent live object events are delivered in publication order.
-
-The core subscribes before querying the SQLite snapshot, so a mutation cannot
-fall permanently into the snapshot/live boundary. Each subscriber has its own
-bounded queue. If it falls behind, its queue overflows, or its source generation
-becomes invalid, only that subscriber's generation is abandoned and a new
-`sync_begin` plus full snapshot starts automatically. A generation without
-`sync_end` is incomplete and must never replace authoritative consumer state.
-
-Consumers should replace local state with the newest complete generation and
-then apply its live events. Duplicates are allowed. Intermediate changes are not
-guaranteed to be observed, but a later full resync converges to durable state.
-Callbacks run serially in the goroutine that called `Watch`, never on a core
-commit thread. Returning an error stops the Watch and returns that error;
-context cancellation returns `ctx.Err()`.
-
-Do not use Watch as an audit, billing, or exactly-once delivery mechanism. Those
-requirements need a separately designed durable outbox.
-
-An explicit delete removes the sandbox from the node cache and publishes a
-route delete as soon as the durable `deleting` transition succeeds. That route
-delete is projection withdrawal only; it does not prove that the unit, network,
-paths, or durable row have been finalized. The conductor object source emits its
-terminal sandbox removal only after the exact local cleanup and hard delete
-succeed. A restart-time snapshot may therefore contain a cleanup-pending
-`deleting` view with either a pending or already cleared network tuple.
-Extensions must treat it as diagnostic state and must not try to resume, route,
-or independently clean it.
-
-For route consumers, both the live delete and omission from a reconnecting full
-snapshot withdraw an older projection. Durable local cleanup continues from the
-retained row independently of either route convergence path.
-
-`Host.Stats()` exposes the same bounded native section reader used by the public stats APIs and telemetry plugin. Statically linked conductor extensions call its `ReadStats(ctx, StatsRequest)` method. `StatsRequest` selects exact SandboxIDs, resource/traffic/usage sections and optional native usage view/cursor/limit; `SandboxStats` contains each unchanged native body and a correlation-only StableID. This trusted in-process entry performs no API-key collection, guest wake or sampling. It enforces the same 64-object, eight-concurrent-read, five-second and 4 MiB limits. Do not perform slow reads inside a Watch callback; retain the Host and use a separate cancellable task. See [Node native usage](observability.md#native-usage), [native batch contract](observability.md#native-stats-batches) and [the public types](../app/conductor/extension/stats.go). Reads during Start or before core reconciliation/provider wiring completes return unavailable immediately; they do not block extension startup or expose partially configured sources. After startup they use the same domain Reader.
-
-<a id="conductor-lifecycle-hooks"></a>
-
-## Conductor lifecycle hooks
-
-Create identity is selected before the Hook. `SandboxOperation.SandboxID` stays immutable, and reintroducing `kuasar-sandbox.identity` into the cleaned mutable metadata is rejected. See [Sandbox identity on Create](sandbox-lifecycle.md#create-identity).
-
-An extension may implement either or both admission callbacks over public,
-operation-specific copies:
-
-```go
-type SandboxHook interface {
-    PrepareSandbox(context.Context, *SandboxOperation) error
-}
-
-type BuildHook interface {
-    PrepareBuild(context.Context, *BuildOperation) error
-}
-```
-
-The operation is an independent mutable copy. Exactly one request field is
-non-nil. `ID`, `Kind`, `Origin`, `SandboxID` or `BuildID`, and already allocated
-protocol identities remain core-owned. The conductor rejects changes to that
-envelope, then normalizes and validates every mutable field again. `Current`,
-when present, is the same non-secret deep-copy projection returned by the object
-source.
-
-Sandbox operations are admitted as follows:
-
-- `create`: after caller authentication, strict parsing, preliminary template
-  resolution, metadata normalization, and ID allocation; before launch claims,
-  durable `starting`, directories, network attachment, route publication, or
-  runner assignment. A Hook may change the template reference, timeout,
-  metadata, environment, secure flag, and supported request MMDS input. The
-  Hook may also change `AutoPauseMemory`, `IdleTimeout`, and `AutoReset`; the final template is resolved again
-  and must retain the core-owned profile.
-- `pause`: after ownership, running incarnation, and checkpoint preconditions
-  are captured; before snapshot or durable state changes. The Hook may change
-  action-scoped merge-ref and drop-cache policy. `CaptureKind` is observable
-  but core-owned and cannot be changed.
-- `resume`: only for a real `paused → starting` admission shared by API Connect,
-  proxy Wake, native exec, and canonical cluster commands. Running/starting
-  idempotent joins do not invoke it. The Hook may change the requested deadline;
-  `Mode` and `Trigger` are observable but core-owned.
-- `delete`: only ordinary explicit API or canonical cluster Delete. It can reject
-  that request. Failed-create/failed-resume rollback, reconciliation, shutdown,
-  recovery, and other mandatory cleanup never call the Hook and cannot be
-  blocked by extension availability.
-
-The public [Sandbox request types and enums](../app/conductor/extension/sandbox_hook.go) define the complete mutable input:
-
-| Request | Fields and constraints |
-|---|---|
-| `SandboxCreateRequest` | `TemplateID string`, immutable `Profile Profile`, `TimeoutSeconds int`, `Metadata`/`Env map[string]string`, `Secure bool`, `AutoPauseMemory *bool`, `IdleTimeout *int64`, `AutoReset bool`, and `MMDS *string`. Nil IdleTimeout disables the policy, zero is immediate and positive values are integer seconds. Create hooks may change these policies; core validates the final values. MMDS preserves top-level presence. Request data can contain secrets or credentials and must not be logged as a non-secret object projection |
-| `SandboxPauseRequest` | Core-owned `CaptureKind CaptureKind` (`snapshot`/`sandbox`), `Checkpoint bool`, `IfIdle bool`, and `IfIdleSince *time.Time`; hooks cannot change or remove these values, including through the timestamp pointer. `CheckpointMergeRef`/`CheckpointDropCaches *bool` are mutable; nil inherits Sandbox/node policy |
-| `SandboxResumeRequest` | `RequestedDeadlineUnix *int64`, where nil uses core resume-deadline policy; immutable `Mode ResumeMode` (`auto`/`memory`/`cold`) and `Trigger ResumeTrigger` (`connect`/`wake`/`route`/`exec`/`exec-session`) |
-| `SandboxDeleteRequest` | `Reason string` is diagnostic; editing it does not alter cleanup behavior |
-
-Direct Create may change the template within its immutable profile. Canonical cluster Create must retain its template and cluster metadata and leave top-level `MMDS` nil; it does not acquire direct-Create override authority. Create resolves `checkpoint.max_checkpoints` into core-owned quota before the Hook; the Hook's checkpoint metadata retains only `merge_ref`/`drop_caches` defaults and cannot reintroduce the quota.
-
-Build `register` runs after caller identity and IDs are resolved, but before the
-registration capacity transaction. It may change `Names`, `Aliases`, `Profile`,
-`Resources`, `Metadata` (including the routes-only MMDS declaration), `Env` and
-supported `Builder` options; `BuildID` and `TemplateID` remain core-owned. There is no mutable request `kind`: terminal `BuildKind` (`img`/`sbx`/`snp`) is derived only on success, and remains empty before then. Raw MMDS secret values,
-registry credentials, and pull tokens are not copied into the operation. The
-core rebinds retained initial MMDS values to the final route declaration and
-resolves registry credentials only after the Hook. A canonical cluster
-BuildRegister runs the Hook only for new ownership. Exact replay of an existing
-durable `BuildID` verifies the original tenant-keyed request identity and
-credential fingerprints without invoking the mutable Hook again, so policy
-changes cannot break an ACK-lost replay. `Secure` is no longer a Build Hook input; historical internal secure values are retained only for registration state and replay identity.
-
-`Register.Resources` is the sole registration execution vector (`CPU` in milli-CPU, `Memory`/`Storage` in bytes). The Hook must leave `Builder.Resources` nil; reintroducing that duplicate authority is rejected. Mutable Builder controls are `Target *BuildTarget {Kind BuildTargetKind; Memory bool}`, `Referer *BuildRefererOptions {Enabled, Writeback *bool}`, and `Registry *BuildRegistryOptions` whose `TLS *BuildRegistryTLSOptions` contains `CABundlePEM string` and `InsecureSkipVerify bool`. Target kinds are `image` and `sandbox`; nil means auto resolution from final effective start/ready commands under the [Build target contract](node-build.md#request-scoped-builder-input), not from arbitrary configuration presence.
-
-The public [Build request types](../app/conductor/extension/build_hook.go) define `BuildTriggerRequest` as `FromImage`, `FromTemplate`, `StartCommand`, `ReadyCommand` strings, `Steps []BuildStep`, and `ResourceAssertion BuildResourcePatch`. Each [BuildStep](../app/conductor/extension/build.go) contains `Type string`, `Args []string`, `FilesHash string` and `Force bool`. `BuildResourcePatch` contains `CPU`, `Memory`, `Storage *int64` in the same execution units as registration; nil leaves assert nothing, while present leaves must equal immutable registered resources.
-
-Build `trigger` runs after ownership/state checks and preliminary pure parsing,
-but before source resolution, registry credential resolution, and the
-`registered → waiting` CAS. The final `fromImage`/`fromTemplate`, steps,
-commands, and resource assertion are validated again; credentials are resolved
-from that final source. There is deliberately no Hook at the
-`waiting → building` execution claim.
-
-Mandatory ownership cleanup may precede or bypass Hooks: Resume first cleans the previous paused owner before admitting the new operation.
-
-Callbacks never run while holding the sandbox lifecycle lock, inside a SQLite
-transaction, or from a CAS callback. For sandbox pause/resume/delete and build
-trigger, the core captures a precondition, unlocks, invokes the Hook, then
-authoritatively re-reads under its mutation fence before committing. A stale
-result is rejected and is never applied to a newer run, snapshot, ownership, or
-Build state. Context deadlines are cooperative cancellation only: the core does
-not abandon an in-process Go callback in a detached goroutine.
-
-Returning an error matching `extension.ErrRejected` produces a fixed policy
-rejection (`403` for the direct API and the corresponding rejected cluster ACK).
-Any other error is logged with its private detail and exposed only as a fixed
-temporary-unavailable `503`. Core validation of a modified candidate retains
-the ordinary `400`/`409` contracts.
-
-`IdleTimeout` is a Create policy, persisted through the typed standalone/cluster Create chain after final validation; it is neither template state nor metadata. Conditional Pause on a resource-paused Sandbox returns a conflict. An extension cannot adopt it to bypass the core final check; see [Pause conditions](sandbox-lifecycle.md#capture-and-pause).
-
-<a id="conductor-api-wrapper"></a>
-
-## Conductor API wrapper
-
-The same object may implement:
-
-```go
-type APIWrapper interface {
-    WrapAPI(http.Handler) http.Handler
-}
-```
-
-`WrapAPI` is called once after `Start`; returning nil aborts startup. The wrapper
-may add a private route, rewrite a request before calling `next`, override a core
-route, proxy elsewhere, or return a local response. The framework does not
-recover panics, reserve a prefix, detect route conflicts, prescribe auth, or
-require that `next` be called.
-
-The exact wrapped handler is used by both the public `api.<domain>` listener and
-the API fallback on the conductor config socket. Config-socket task, run, admin,
-plugin, and secret-management routes remain outside the wrapper. Conductor has
-no data-plane handler. A nil extension or an extension without
-`APIWrapper` uses the existing core handler object directly.
-
-<a id="proxy-master-extension"></a>
-
-## Proxy master extension
-
-An independent Proxy may set `proxy.Runtime.MasterExtension` from the master
-invocation of `BindRuntime`. It uses a public leaf contract that does not depend
-on `internal/*`:
-
-```go
-type MasterExtension interface {
-    Start(context.Context, MasterHost) error
-}
-
-type MasterHost interface {
-    Routes() RouteSource
-    Traffic() TrafficSource
-}
-```
-
-There is one object for the master process. The master creates its shared route
-table, separate cross-worker admission arena, and in-process traffic aggregate,
-calls `Start` exactly once, and only
-then binds listeners or starts route synchronization and workers. A Start error
-aborts startup and removes the shared-memory and socket artifacts already
-created. The supplied context is canceled at master shutdown. As with the
-conductor contract, `Start` should launch rather than wait for long-running
-extension goroutines.
-
-After a successful Start, the same object is checked once for the optional
-management capability:
-
-```go
-type ManagementWrapper interface {
-    WrapManagement(http.Handler) http.Handler
-}
-```
-
-`WrapManagement` wraps the existing handler on `stats_socket`. The core reserves
-`/readyz` and `/status`; all other paths retain the ability to add/override local
-handlers, proxy elsewhere or call the built-in traffic handler. There is no
-additional reserved namespace or conflict registry. Returning nil aborts
-startup; panics are not recovered. A nil extension or one without this optional
-interface uses the original handler directly.
-
-<a id="master-route-source"></a>
-
-### Master route source
-
-```go
-type RouteSource interface {
-    Get(context.Context, string) (RouteView, bool, error)
-    Watch(context.Context, func(RouteEvent) error) error
-    SyncState() RouteSyncState
-}
-```
-
-Missing point reads return `false, nil`; nil Watch callbacks fail. `RouteEvent` carries `Generation uint64`, `Kind RouteEventKind`, `SandboxID string` and `View *RouteView`, present for Upsert/Delete. [RouteView and enums](../app/proxy/extension/route.go) define node-local and stable identity, profile/template/lifecycle/RunID, Envd/CI sockets, FloatingIP, artifact location, full credential fingerprints and `Revision uint64`.
-
-`RouteSource.Get` returns an independent, non-secret projection of the route
-that the master successfully applied to its core table. It includes sandbox and
-authorization identities, profile, template, state, RunID, current local
-endpoints, E/S artifact location, credential fingerprints, and the core route
-revision. It omits raw secrets, access tokens, MMDS values, and internal SHM
-records. This minimizes routine event data and accidental logging; it is not a
-permission boundary for trusted in-process code. No metadata field or new SHM
-schema is introduced for extensions. The proxy projection deliberately exposes
-only `ArtifactLocation`; it has no ResumeSource kind or launch-mode gate and
-cannot decide whether a paused route may Wake.
-
-`SyncState` reports `initializing`, `syncing`, `synced`, or `stale`. A routesync
-disconnect moves the source to `stale` and produces `sync_lost`; the serving SHM
-retains its existing reconnect behavior. A subsequent sync replaces the
-projection at its bookmark and returns the source to `synced`.
-
-`RouteSource.Watch` follows the generation rules described above. A complete
-consumer generation is `sync_begin`, the sorted applied-route snapshot, then
-`sync_end`; ordered live `upsert` and `delete` events follow it. A source reset
-or lagging bounded queue abandons only that watcher's incomplete generation and
-starts a new full snapshot after the source is synced. Duplicates are allowed,
-intermediate states are not guaranteed, and this is not a durable audit stream.
-
-The observing sink updates the extension projection only after the core SHM
-operation succeeds. Publication is bounded and non-blocking, and callbacks run
-only in the goroutine calling Watch. Extension lag, callback errors, or resyncs
-cannot terminate routesync, block SHM changes or worker notification, delay a
-RouteBarrier ACK, or affect Wake/activation.
-
-<a id="master-traffic-source"></a>
-
-### Master traffic source
-
-`TrafficSource.Get(context.Context, string) (TrafficView, error)` has no found boolean or Watch. `ErrTrafficUnavailable` means route identity or complete worker contributions are unavailable; `ErrTrafficConflict` means the current route state cannot produce the requested observation. [TrafficView](../app/proxy/extension/traffic.go) carries `SandboxID`, `Profile`, `State`, effective `MaxInflight config.MaxInflight`, `Inflight TrafficInflight`, `IdleSince *time.Time` and `Services map[string]ServiceTrafficView`. Inflight has `Parking`/`Connected uint64`; each service adds `IdleSince *time.Time`. `config.MaxInflight` has `Total`, `Forward`, `E2BEnvd`, `E2BCodeInterpreter`, `Exec uint32` (JSON `total`, `forward`, `e2b:envd`, `e2b:code-interpreter`, `exec`); zero is unlimited and `Unlimited() bool` checks the whole vector.
-
-The traffic extension projection exposes no RunID. The Proxy retains its route/run/worker fences internally. `Connected` replaces the old logical `Egress` field; it still ends only on final backend Close. Conductor `Host.Stats().ReadStats` additionally exposes flat `Platform`/`Transit` counters and empty `Egress`, using the same native read as its public API.
-
-`TrafficSource.Get` combines the current applied route identity and its effective
-per-Sandbox `maxInflight` policy with `MasterStats` directly in process; it does
-not query the stats UDS or derive limits from the conductor Sandbox row. Returned
-`TrafficView.MaxInflight` uses the canonical `config.MaxInflight` shape; maps and
-time pointers are independent copies. V1 intentionally has no traffic Watch. A
-route retained during reconnect remains queryable, so callers that require
-freshness also inspect `Routes().SyncState()`.
-
-<a id="proxy-worker-extension"></a>
-
-## Proxy worker extension
-
-`BindRuntime` runs in every worker re-execution with a fresh `Runtime` value. A
-custom proxy may construct that epoch's one extension object there:
-
-```go
-type WorkerExtension interface {
-    Start(context.Context, WorkerHost) error
-}
-
-type WorkerHost interface {
-    Process() Process
-    GetRoute(string) (RouteView, bool)
-    ForwardAuthorized(http.ResponseWriter, *http.Request, ForwardRequest)
-}
-```
-
-The worker reconstructs its SHM table, listeners, update/wake channels, and
-process-local clients, constructs the Host, and waits for the required initial
-route sync before calling `Start` exactly once. A Start error prevents the data
-ingress listener from serving and lets the existing master supervisor restart
-that worker epoch. The supplied context is canceled when the epoch exits.
-
-After Start succeeds, the same object is checked once for the optional raw
-ingress capability:
-
-```go
-type IngressWrapper interface {
-    WrapIngress(http.Handler) http.Handler
-}
-```
-
-The resulting handler is frozen for the epoch and used unchanged by the node's
-`data_listen`. It receives
-requests before `ParseSandbox`, `ParseConnect`, or core token admission, so it
-may define a private Header/path/authentication contract, rewrite canonical
-`E2b-Sandbox-*` input and call `next`, answer locally, contact another upstream,
-or intentionally override a standard request. Unmatched requests should call
-`next` when built-in behavior is desired. MMDS does not use this wrapper.
-Returning nil aborts the worker epoch; panics are not recovered. A nil worker
-extension or one without `IngressWrapper` uses the original core handler object
-directly.
-
-<a id="worker-route-point-lookup"></a>
-
-### Worker route point lookup
-
-`GetRoute` returns an independent public `RouteView` copied from the worker's
-current SHM point lookup. It exposes the same existing non-secret route fields
-and revision used by the master projection, not the raw SHM record, router,
-tokens, or mutable pointers. Worker V1 deliberately has no route Watch; dynamic
-route observation remains master-only. This small surface is API discipline,
-not a security boundary for trusted same-process code.
-
-<a id="authorized-core-forwarding"></a>
-
-### Authorized core forwarding
-
-`ConnectTarget {Service ConnectService; Port int}` selects the backend. Service constants are `ConnectServiceLegacy = ""`, `ConnectServiceForward = "forward"`, `ConnectServiceE2BEnvd = "e2b:envd"`, `ConnectServiceE2BInterpreter = "e2b:code-interpreter"`, and `ConnectServiceExec = "exec"`. Legacy/forward require port `1..65535`; `ForwardAuthorized` rejects Exec, which must use the built-in KAT/per-command CEL path. See the [public target types](../app/proxy/extension/worker.go).
-
-`ForwardAuthorized` is for a wrapper that has already completed its private
-authentication but wants to reuse the core route and transport pipeline:
-
-```go
-type ForwardRequest struct {
-    SandboxID string
-    Target    ConnectTarget
-    Revalidate func(context.Context) error
-    Rewrite    func(*http.Request) error
-}
-```
-
-It owns `http.ResponseWriter` and completes the response on every success or
-failure path; callers must return without writing another error after it does.
-It intentionally does not verify Kuasar's `X-Access-Token`. A wrapper that needs
-that token contract should canonicalize the request and call `next` instead.
-
-The fixed sequence is side-effect-free route lookup and target validation,
-shared per-Sandbox admission plus traffic parking, `ActivateRoute`/Wake and
-admission/route binding revalidation, optional
-`Revalidate`, backend dial, ordinary HTTP or CONNECT transport, and traffic
-close/idle accounting. `Revalidate` runs after activation but before dial, so a
-private registration, policy generation, or lease revision can fence a resumed
-route. Its private error detail is logged and the client receives only a fixed
-stale-policy response; no old backend is dialed.
-
-Admission happens exactly once whether the wrapper calls `ForwardAuthorized`
-directly or canonicalizes a request and calls `next`; wrappers must not nest the
-two paths for one logical request. Rejection occurs before Wake, activation, or
-dial and uses the core `429 max_inflight_reached` response. The admission lease
-and parking/connected accounting share one lifecycle, including ordinary response,
-CONNECT relay, cancellation, and failure cleanup. The generic helper still
-rejects native exec, so it cannot bypass the KAT/CEL/first-frame gate or move exec
-admission ahead of that gate.
-
-For ordinary HTTP, `Rewrite` receives an independent guest-facing request clone.
-The core performs final hop-header and transport normalization after the
-callback and writes no guest request bytes if it fails. CONNECT has no guest
-HTTP request and never invokes `Rewrite`. Native exec targets are rejected by
-this generic helper: standard exec continues through `next` and its KAT plus
-per-command CEL path. The helper shares the core HTTP/CONNECT transport, including
-[HTTP/1.1 WebSocket forwarding](node-proxy.md#http11-websocket-forwarding).
-It returns only after the upgraded relay finishes; wrappers do not own a separate
-WebSocket transport or traffic lifecycle.
-
-<a id="ingress-boundary"></a>
-
-## Ingress boundary
-
-The Worker `IngressWrapper` is reachable only at the Proxy `data_listen`.
-Conductor's public listener and config-socket API fallback both use the wrapped
-control API handler; they never relay ordinary HTTP or CONNECT to a worker.
-Cluster router, registry, and placer do not gain extensions or private ingress:
-a private deployment must canonicalize a cluster request at its outer boundary
-before using the existing canonical cluster path.
 
 <a id="boundaries"></a>
 

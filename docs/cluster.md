@@ -13,6 +13,43 @@
 | Manage Groups and diagnose placement | [Node Group API and import](#groups-and-placement) · [Publication and selection diagnostics](#cluster-selection-diagnostics) |
 | Trace a request or investigate a failure | [Public ingress and identity](#client-access) · [Role topology](#roles-and-topology) · [Membership and ownership](#membership-and-state) · [Link protocols](#protocols) · [Failure and recovery](#failure-and-recovery) |
 
+<a id="roles-and-topology"></a>
+
+## Overview
+
+<a id="overall-topology"></a>
+
+### Overall topology
+
+```mermaid
+flowchart TD
+  client["Client / E2B SDK"] --> router["Router"]
+  router -->|"Reserve / Resolve"| registry["Registry services"]
+  router -->|"Known target data"| node["Node Conductor and Proxy"]
+  registry <-->|"node_link commands and state"| node
+  placer["Placer and Group source"] -->|"Conditional Group imports"| registry
+  registry -->|"node_list WATCH_LIST"| placer
+  registry -->|"Typed metadata transactions"| db["SQLite / PostgreSQL / FoundationDB"]
+```
+
+The steady-state data plane bypasses Registry. Explicit create/connect/exec-session operations and data requests with a missing target or typed stale fallback require Registry:
+
+- `POST /route-link/v2/reserve` distinguishes four operations using `operation=create|connect|exec-session|data`. Create calls Reserve directly; Registry completes connect/exec-session through node-link; data calls Reserve only when the route lacks a complete node target or the node proxy reports typed stale state. Unknown routes do not implicitly create sandboxes. Explicit build registration calls `ReserveBuild`.
+- Registry authenticates the request and selects Nodes from a bounded GroupSupport query.
+- Registry sends create/connect/exec_session/delete/build/key commands through the node owner.
+- Nodes report sandbox/build state and the low-frequency node directory through node_link.
+
+<a id="role-boundaries"></a>
+
+### Role boundaries
+
+| Role | Responsibility |
+|---|---|
+| Registry member | Hosts business protocols, live node links and membership; accesses durable metadata through typed repositories |
+| Router | Unified e2b entry; locates route owners by group; per-request control authorization, Reserve for create/connect/exec-session/data; bounded DataRoute cache on the hot path |
+| Placer | Consumes `node_list` WATCH_LIST; imports complete Group records and applies conditional Node maintenance |
+| Node | Runs sandboxes/builds; reports full inventories and events through node_link; receives create/connect/exec_session/delete/build/key commands |
+
 <a id="minimum-cluster"></a>
 
 ## First cluster: one SQLite Registry, one Router, two Nodes
@@ -169,8 +206,7 @@ object for that deployment as described in [network and egress](sandbox-lifecycl
 The gateway, Area and return routes must work from either Node: E/S templates
 retain their logical network, and copying an artifact does not provision or
 rewrite the destination's network. This initial workflow uses one shared,
-reachable egress path; per-Node gateway policies need deliberate request/Group
-configuration under [Group input precedence](#groups-and-placement).
+reachable egress path; default-template Create can use each Node's Group network configuration. An explicit template needs a network usable on the selected Node. Router Create does not forward per-request network overrides. See [request inputs](#request-inputs).
 
 Set `E2B_API_URL=https://api.sandboxes.example.com`,
 `E2B_DOMAIN=sandboxes.example.com`, `KUASAR_GROUP=first-cluster`, and
@@ -207,7 +243,7 @@ checks real resources and artifacts on the actual request.
 Run the [SDK example](#client-onboarding) below with the same
 Group/API key and canonical TemplateID. It covers Create, exec, files, pause,
 connect and delete through Router. Run it once with `KUASAR_NODE=node-a` and once with `KUASAR_NODE=node-b` to
-exercise both Nodes. The optional Placement header uses the explicit `node`
+exercise both Nodes. The optional Create placement uses the explicit `node`
 label configured above; Node ID does not automatically become a label.
 
 Keep Registry metadata, each Node's own DB/encryption key, tenant roots, Group
@@ -266,13 +302,14 @@ headers = {
     "X-Kuasar-Sandbox-Group": os.environ["KUASAR_GROUP"],
     "X-Kuasar-Route-Key": str(uuid.uuid4()),
 }
+create_metadata = {}
 if os.environ.get("KUASAR_NODE"):
-    headers["X-Kuasar-Sandbox-Placement"] = json.dumps({
+    create_metadata["kuasar-sandbox.placement"] = json.dumps({
         "node_selectors": [{"node": os.environ["KUASAR_NODE"]}]})
 options = dict(api_url=os.environ["E2B_API_URL"],
                api_key=os.environ["E2B_API_KEY"],
                domain=os.environ["E2B_DOMAIN"], headers=headers)
-sandbox = Sandbox.create(os.environ["TEMPLATE_ID"], timeout=300, **options)
+sandbox = Sandbox.create(os.environ["TEMPLATE_ID"], metadata=create_metadata, **options)
 sid = sandbox.sandbox_id
 print("Retain group, route key, stable SID:", headers, sid)
 try:
@@ -321,6 +358,22 @@ retained as an enabled immediate policy. Pause keeps using HTTP forwarding:
 `ifIdleSince` is forwarded unchanged and only the final Conductor validates it
 against its receipt clock. No node-link Pause command is added.
 
+<a id="request-inputs"></a>
+
+### Choose the request entry point
+
+| Input | Direct Node Create | Router Create | Router Build Register |
+| --- | --- | --- | --- |
+| Template, Group and placement | Supply a canonical template ID to the target Node. It can also resolve a transient ID, name or alias through a retained ready Build record. | Supply the Group. Omit `templateID` or send null to use its default, or supply a canonical ID. The placement header or metadata selects eligible Nodes. | Supply the Group and optional placement for the Build. Choose the output via `builder.target`; the later Trigger supplies the source image or template. |
+| Environment and portable configuration | Accepts body `envVars` and the network, launch, init, mounts, files and metadata configuration namespaces. | Skips per-request `envVars` and these six namespaces. Use a Sandbox template with the launch environment. Default-template Create also accepts profile-supported configuration from the Group's `sandbox_config`. | Accepts body `envVars` and these configuration namespaces at Register, subject to the selected output's validation rules. |
+| Sandbox resources and traffic | Accepts both patches. | Accepts both patches. Default-template Create overlays the request on the copied Group defaults. An explicit template skips those Group defaults. | Accepts target Sandbox resource and traffic patches. Builder execution resources are separate registration inputs. |
+| Workspace | Accepts the workspace declaration. | Sends typed workspace entries in Reserve. | Sends typed workspace entries with registration. Declared or inherited workspaces require an explicit Sandbox target. |
+| Capture and restore | Accepts Create checkpoint policy, restore policy and credential overrides. | Accepts the same request-scoped policies. The checkpoint quota travels as a typed Reserve field. | Accepts target-appropriate capture policy and credentials; restore and `max_checkpoints` are rejected at Build registration. |
+
+To publish a launch environment in a template, register a Build with an explicit Sandbox target and supply body `envVars`. The environment becomes part of the portable template. A known Image target rejects nonempty `envVars`. Group context has no top-level `envVars` field. For a bare-profile Group default template, `sandbox_config` can also set `env` in the `kuasar-sandbox.launch` namespace. The e2b profile allows only `systemd` in that namespace.
+
+For resource, traffic and checkpoint policies, a header overlays individual fields from body metadata. A workspace header supplies the entire declaration. For cluster placement, both carriers are validated and the header replaces the complete metadata selector. Registry uses placement only for selection. See [Group selection](#groups-and-placement), [Node request configuration](sandbox-lifecycle.md#request-configuration) and [Build registration](node-build.md#build-api) for field definitions. Ordinary application metadata and the `kuasar-sandbox.metadata` configuration namespace are separate inputs.
+
 <a id="router-addressing"></a>
 
 ### Addressing
@@ -334,9 +387,9 @@ against its receipt clock. No node-link Pause command is added.
 | get/stats/pause/timeout/export | group + route_key + stable sandbox_id | Resolve the current NodeSandboxID and APIEndpoint through the route owner; rewrite the path and forward to the node conductor. Stats bodies have no SID and need no response identity adaptation. Missing APIEndpoint fails closed. |
 | list/get | group | Read a bounded page of the group shard; individual sandbox lookup also uses the identity described above. |
 | data plane | group + route_key + stable sandbox_id + target | With known NodeSandboxID/DataEndpoint, open a one-use node CONNECT, including paused/starting states. Fall back to `operation=data` only for a missing target or typed stale response; a miss starts with Resolve. |
-| build register | group + build_id | Normalize the body/Builder header into Build.Resources, parse the target Sandbox ResourcePatch independently, then call `ReserveBuild`. The selected node performs final registration admission. |
+| build register | group | Router generates the BuildID and transient TemplateID, normalizes Build.Resources and the separate target Sandbox ResourcePatch, and calls `ReserveBuild`. The selected Node admits the registration. |
 | build cancel | group + build_id | ResolveBuild afresh for each call and forward through the current APIEndpoint without selecting another node. |
-| build trigger/status/files | group + build_id | ResolveBuild returns APIEndpoint; cache it and forward to the node conductor. Never fall back to DataEndpoint if it is missing. |
+| build trigger/status | group + build_id | For each request, authorize and ResolveBuild, then forward to the original Node's current APIEndpoint. |
 | build delete | group + transient TemplateID | Resolve the original node APIEndpoint from the existing projection; forward Query/Header unchanged for final node authorization and execution |
 
 `route_key` locates a route within a group; `sandbox_id` is the stable public identity. The registry generates SandboxID on the first create. Same-node resume, cross-node migration, and re-placement do not change it. Protected routes additionally carry the current `node_sandbox_id=<sandbox_id>-g<N>`. The router addresses sandboxes by stable SandboxID and substitutes NodeSandboxID only at the node boundary; public responses do not expose NodeSandboxID.
@@ -408,7 +461,7 @@ API-key authentication cannot be disabled. Every control request passes the orig
 | get/list | Read the group's route_link records. |
 | build register | Generate stable build_id/template_id, strictly merge registration resource body/header/E2B capacity leaves, and call ReserveBuild. The node validates again before saving the build. |
 | build cancel | ResolveBuild afresh by group+build_id and forward through the current original-node APIEndpoint without using a stale cache entry. |
-| build trigger/status/files | Locate the node by group+build_id; cache and forward through BuildReserveResult.APIEndpoint only. |
+| build trigger/status | Authorize and resolve group + BuildID again for the original Node's current APIEndpoint. |
 | build delete | Transient TemplateID only; resolve the original node from the existing projection and preserve Query/Header |
 
 DELETE `/templates/{transientID}?cancel=true` and `X-Kuasar-Sandbox-Builder: {"cancel":true}` share the node action parser. Each input is strictly validated independently. Explicit Header.cancel > Query.cancel > false; `{}` preserves Query and explicit false overrides true. Router does not parse this as registration BuildOptions. Lookup failure or incomplete ownership returns 503; an unreachable node returns 502, never successful deletion or an invented 404. DELETE 202 preserves the node relative Status Location; only final node hard deletion completes the operation. See [Build actions](node-build.md#cancel-and-delete-a-build-record).
@@ -932,33 +985,102 @@ registry node_link owner or relay holder
 There are two cluster→node paths:
 
 - **Node-link:** registration, heartbeats, Sandbox route events, Build snapshots/deltas, commands and manifest-key leases.
-- **Router forwarding to local control/data planes:** pause/timeout and Build status/files use the node APIEndpoint; parent Sandbox Delete instead calls Registry, which dispatches CmdDelete through node-link. Data uses the separate Proxy DataEndpoint and current NodeSandboxID. Ordinary token requests retain the caller token; verified tokenless signed-file requests add EnvdAccessToken only to the outer CONNECT, not the inner HTTP request ([Data plane](#router-data-plane)).
+- **Router forwarding to local control/data planes:** pause/timeout and Build status use the node APIEndpoint; parent Sandbox Delete instead calls Registry, which dispatches CmdDelete through node-link. Data uses the separate Proxy DataEndpoint and current NodeSandboxID. Ordinary token requests retain the caller token; verified tokenless signed-file requests add EnvdAccessToken only to the outer CONNECT, not the inner HTTP request ([Data plane](#router-data-plane)).
 
-<a id="roles-and-topology"></a>
+<a id="failure-and-recovery"></a>
 
-## Overview
+## Failure, recovery and operating limits
 
-<a id="overall-topology"></a>
+<a id="registry-state-ownership-and-disaster-recovery-boundaries"></a>
 
-### Overall topology
+### State ownership and disaster-recovery boundaries
 
-```mermaid
-flowchart TD
-  client["Client / E2B SDK"] --> router["Router"]
-  router -->|"Reserve / Resolve"| registry["Registry services"]
-  router -->|"Known target data"| node["Node Conductor and Proxy"]
-  registry <-->|"node_link commands and state"| node
-  placer["Placer and Group source"] -->|"Conditional Group imports"| registry
-  registry -->|"node_list WATCH_LIST"| placer
-  registry -->|"Typed metadata transactions"| db["SQLite / PostgreSQL / FoundationDB"]
-```
+The node is the authority for sandbox/build execution state. Sandbox/build records in `route_link`, reverse ownership in `node_link`, and admission-related projections derive from node facts for routing, queries or scheduling; operator files cannot create or transfer them. A terminal Build remains a projection of one node execution. Its produced template/manifest is durably reusable; the BuildRecord is not.
 
-The steady-state data plane bypasses Registry. Explicit create/connect/exec-session operations and data requests with a missing target or typed stale fallback require Registry:
+The selected backend's consistent database backup/restore preserves database records and is separate from an application-level import. Recovery must coordinate with node facts and restart consumers of the old database history; restoring metadata alone is not proof that old processes still exist. Registry's normal control plane offers no execution-state import/export. In particular, it must not import existing SID, NodeID, READY/PAUSED state, Build execution, node refs, admission or local checkpoints. Nodes persist separate system context for cluster sandboxes, but current node-link full reports do not return Registry-owned identity. If the metadata database is irretrievably lost, route events alone cannot rebuild ownership, and preinstalling ownership to make old events appear legitimate is forbidden. There is no supported recovery/bootstrap operation to reconstruct that lost ownership from surviving Nodes. Do not manually write execution rows to bypass this boundary.
 
-- `POST /route-link/v2/reserve` distinguishes four operations using `operation=create|connect|exec-session|data`. Create calls Reserve directly; Registry completes connect/exec-session through node-link; data calls Reserve only when the route lacks a complete node target or the node proxy reports typed stale state. Unknown routes do not implicitly create sandboxes. Explicit build registration calls `ReserveBuild`.
-- Registry authenticates the request and selects Nodes from a bounded GroupSupport query.
-- Registry sends create/connect/exec_session/delete/build/key commands through the node owner.
-- Nodes report sandbox/build state and the low-frequency node directory through node_link.
+Manifest Bundle does not change migration-token/KMT wire format: the existing source fields identify E-only or an exact S/E pair, including Bundle refs. Import retaining S reads only S and paired E metadata in a tenant helper for runtime admission. Target-node task-local launch preflight reads the root Bundle's contiguous metadata prefix, gathers the selected launch's located sources from flat `bundle/refs`, and deterministically derives the mapping using `checkpoint.remote.ref_location_parent`. Same-directory siblings need no mapping; cold selection does not require the memory-only closure. The shared conductor does not open or recursively scan referenced Bundles. Export/promote still delegates to sandboxer, publishing the root Bundle and its unlocated siblings unchanged while retaining the addresses of externally located dependencies.
+
+Group inputs and tenant roots must be retained by their administration/import source. Node databases own applied Group context and bound object credentials; the optional Placer is not a substitute for Node or Registry backup. Complete Registry execution-state loss has no operator runtime-import fallback. Report that ownership as unrecoverable through the control plane instead of constructing route/build records that could conflict with surviving Nodes.
+
+<a id="registry-reliability"></a>
+
+### Registry Reliability
+
+| Event | Behavior |
+|---|---|
+| Router crash | Local cache is lost; after restart, a miss resolves again |
+| Placer crash | Existing Node Groups continue serving; another source-lease owner can resume conditional import. New definitions wait for successful import |
+| node_link disconnect | Node owner immediately rejects new submissions to that node; route owner excludes/reselects it. Once the disconnected node's last heartbeat is older than node_dead_after, revision-fenced reaping claims the stale profile and cleans its directory and eligible execution projections. Dead/deleting Sandbox management rows and their exact ownership remain; in-flight reservations are not swept. Reconnection reports full/incremental state |
+| Conductor process restart | Reconciles durable rows against systemd units: adopts live sandboxes/builders, retries deleting/paused cleanup, resumes already accepted interrupted restores, and cleans/fails missing fresh executions. This is not whole-host reboot |
+| Node host reboot | Running processes are gone. If node SQLite/artifacts survive, reconciliation still processes paused rows, accepted interrupted restores, cleanup owners and retained Builds. Missing executions converge through node reports/exact route cleanup; no blanket durable-row deletion or automatic recreation of every old sandbox |
+| One Registry member fails | With a shared PostgreSQL/FDB backend, other service candidates still access durable metadata; a single SQLite Registry must restart. Nodes whose stream owner failed reconnect; registration fences reject stale overlapping sessions |
+| The selected database is unavailable or cannot commit | Metadata operations fail or return an explicit unknown commit outcome; Registry does not fall back to local writes |
+| Registry metadata is irretrievably lost while nodes survive | Missing ownership cannot be reconstructed by ordinary route events; without a consistent Registry database backup, that ownership is unrecoverable |
+| Membership change | Changes service candidates and node-link affinity; all views keep using the same database and prefix |
+| Whole-cluster power loss | Running processes are lost. Surviving node durable rows/checkpoints can be reconciled only with intact storage and required Registry ownership; this is not a guaranteed cluster recovery protocol. Provider data and portable templates/manifests remain reusable, but do not restore lost Registry execution ownership. A retained migration token does not reconstruct lost Registry ownership |
+
+<a id="registry-performance"></a>
+
+### Registry Performance
+
+- Hot data path: a complete node-target cache hit forwards directly to the node, including pausing/paused/starting, without Registry access.
+- Cold control path: group → Registry full-MAC authentication and bounded GroupSupport selection → atomic intent/ownership → original node connection → Node Group admission. Generic errors and unknown delivery retain cleanup ownership; only the initial typed version conflict permits exact retirement.
+- Very many groups: Router does not subscribe to groups; Registry does not scan across them; placer import pages independently by source_id.
+- Very many nodes: profile and ownership operations are scoped to NodeID; the bucketed node_list holds low-frequency directory data, not high-frequency usage.
+- Membership changes: no metadata migration or peer read-repair; connection re-registration and reports reconcile business state through the shared database.
+
+<a id="registry-cluster-stub-e2e"></a>
+
+### Verify cluster links and recovery
+
+In a matching source workspace, run `REQUIRE_CLUSTER_STUB=1 bash test/source/cluster_stub.sh` to exercise registration, command delivery and reconnect reports through real Registry and Router processes. Each `node-stub-ctl` process can simulate multiple Nodes and exposes separate admin, API and data listeners. Use `restart-link` to exercise reconnection. `reboot-empty` clears the simulated state. The fixture defaults to isolated FDB. Set `CLUSTER_STUB_BACKEND=sqlite` for a single Registry. PostgreSQL requires `CLUSTER_STUB_BACKEND=postgres` and `STORAGE_TEST_POSTGRES_DSN` pointing to an isolated test database.
+
+To exercise a running Sandbox, persistent Node state or migration, run the corresponding [product case on real Nodes](../CONTRIBUTING.md#node-validation). When checking Group recovery, match the local revision to Registry's completed publication for the current registration before submitting Create.
+
+<a id="router-reliability"></a>
+
+### Router Reliability
+
+| Event | Behavior |
+|---|---|
+| Router crash | Local caches disappear; the load balancer redirects traffic; cache misses Resolve again after restart. |
+| Registry moved | Refresh membership and retry. |
+| Registry-owner failure | Fail over in owner-set order. |
+| Reserve timeout | Return 503/504 and finish the current request; the router retains no Reserve flight. |
+| Typed stale cache | Evict the old target, revalidate/refresh through ReserveData, and retry once. |
+| Typed `max_inflight_reached` | Pass 429 through unchanged; no route eviction, Reserve, or retry on another node. |
+| Node API endpoint failure | Fail the current control/build request; subsequent requests Resolve again without switching to DataEndpoint. |
+| Node data endpoint failure | Evict the route cache; the next request Resolves again without switching to APIEndpoint. |
+| Late old-generation result | A lower RouteRevision or equal revision with another NodeSandboxID cannot overwrite the cache; an old request's failure cannot evict the new generation. |
+
+<a id="router-performance"></a>
+
+### Router Performance
+
+- A cached known node target uses local route resolution plus one new router-to-node CONNECT in ready/paused/starting states. Parking/Wake runs at the node.
+- A data miss adds one registry Resolve. A missing target or typed stale response alone adds data Reserve.
+- Growth in group count does not make the router maintain a full route stream.
+- Per-Sandbox max inflight is enforced only at the final node proxy; the router adds no global limiter, shared counter, or retry amplification.
+- Control-plane forwarding may use HTTP transport connection pools isolated by `api_endpoint`; data-plane forwarding uses no pooled transport.
+
+<a id="placer-reliability"></a>
+
+### Placer Reliability
+
+An importer outage stops new maintenance and renewal; Registry continues to authenticate retained objects and select already published Groups. Node-local key expiry still controls new admissions. WATCH_LIST loss invalidates the importer's view until a complete resubscription. Source lease loss fences later forwarding/checkpoints. A conditional write conflict is reported, never rebased silently. Unknown delivery preserves its payload; observing equal context does not confirm key renewal.
+
+<a id="placer-performance"></a>
+
+### Placer Performance
+
+Node views and source pages are bounded. Import visits static targets rather than scheduling each request. Confirmed lease bindings are a bounded optimization; unresolved writes consume capacity until reconciled. Registry performs P2C using sampled published support, without calling Placer or reading artifacts.
+
+<a id="membership-and-state"></a>
+
+## Membership, durable state and ownership
+
+These are Registry consistency and role-membership contracts, not additional public Sandbox APIs.
 
 <a id="design-principles"></a>
 
@@ -972,23 +1094,6 @@ The steady-state data plane bypasses Registry. Explicit create/connect/exec-sess
 6. **Nodes are the authority for runtime state**: node reports determine whether sandboxes/builds still exist. A host reboot loses running processes; surviving durable rows are reconciled against actual units and checkpoint/cleanup ownership. A conductor process restart can adopt surviving units. Neither event means blindly deleting all durable rows or automatically recreating every old sandbox; see [State ownership and disaster-recovery boundaries](#registry-state-ownership-and-disaster-recovery-boundaries)–[Registry Reliability](#registry-reliability).
 7. **Placer does not own lifecycle**: it maintains Group definitions on static targets. Registry selects Nodes from published support; Node admission copies the business inputs and applies the existing lifecycle.
 8. **Router does not subscribe to huge numbers of groups**: create Reserve returns READY or an error; data Reserve can also return PAUSING; connect/exec-session Reserve returns after synchronous node preparation, without waiting for asynchronous resume. Router keeps only a bounded route cache; in-flight requests do not provide routes for new requests.
-
-<a id="role-boundaries"></a>
-
-### Role boundaries
-
-| Role | Responsibility |
-|---|---|
-| Registry member | Hosts business protocols, live node links and membership; accesses durable metadata through typed repositories |
-| Router | Unified e2b entry; locates route owners by group; per-request control authorization, Reserve for create/connect/exec-session/data; bounded DataRoute cache on the hot path |
-| Placer | Consumes `node_list` WATCH_LIST; imports complete Group records and applies conditional Node maintenance |
-| Node | Runs sandboxes/builds; reports full inventories and events through node_link; receives create/connect/exec_session/delete/build/key commands |
-
-<a id="membership-and-state"></a>
-
-## Membership, durable state and ownership
-
-These are Registry consistency and role-membership contracts, not additional public Sandbox APIs.
 
 <a id="registry-membership-and-health-detection"></a>
 
@@ -1493,7 +1598,7 @@ POST /route-link/v2/reserve
   [&timeout=<seconds>]
 ```
 
-Each operation has its own typed Reserve body: create accepts optional `config`, `max_checkpoints`, `idle_timeout`, `auto_pause_memory` and `auto_reset` top-level fields in this internal protocol (at most 16 MiB); connect accepts an optional `{"memory":true|false}` (at most 64 KiB), preserving absent/null selection; exec-session carries `{"ttl_seconds":N,"conditions":["..."]}`; data has an empty body. Credentials and completion conditions differ among the four operations. Registry strictly validates exec-session schema/bounds again; it accepts neither the legacy `ttl_seconds` query nor conditions hidden in headers/metadata/config maps:
+Each operation has its own typed Reserve body: create accepts optional `templateID`, `placement`, `workspaces`, `config`, `max_checkpoints`, `idle_timeout`, `auto_pause_memory` and `auto_reset` top-level fields in this internal protocol (at most 16 MiB); connect accepts an optional `{"memory":true|false}` (at most 64 KiB), preserving absent/null selection; exec-session carries `{"ttl_seconds":N,"conditions":["..."]}`; data has an empty body. Credentials and completion conditions differ among the four operations. Registry strictly validates exec-session schema/bounds again; it accepts neither the legacy `ttl_seconds` query nor conditions hidden in headers/metadata/config maps:
 
 - `create`: query carries only group/route_key, header carries `X-API-KEY`, and the config map permits only `kuasar-sandbox.resource`, `kuasar-sandbox.traffic`, `kuasar-sandbox.restore`, `kuasar-sandbox.credentials` and `kuasar-sandbox.checkpoint`; optional `max_checkpoints` (default 1), `idle_timeout`, `auto_pause_memory` (default true) and `auto_reset` (default false) are separate typed body fields, and `memory` is rejected. Router has already extracted the public checkpoint quota; this config namespace carries only `merge_ref`/`drop_caches`. `idle_timeout` is a nonnegative integer number of seconds representable as a duration: absent/null disables the policy, while zero remains enabled. It is not a config namespace. Registry validates and normalizes resource/traffic patches before placement or route writes; the Node merges supplied leaves with its copied Group defaults only for default-template creation. Before selection or route writes, Registry validates the full API key against retained Group support, generates stable SandboxID and the first NodeSandboxID, and sends CmdCreate. Node ACK means only durable starting + active attempt. Registry still waits for the node READY event before returning `Route` to northbound create. Concurrent creates are coalesced inside Registry.
 - `connect`: query must carry expected stable `sid`, with optional `timeout`; headers carry `X-API-KEY` and optional `X-Kuasar-Migration-Token`. The body accepts only the optional memory selector (no nonempty config or non-null max_checkpoints/idle_timeout/auto_pause_memory/auto_reset). Registry validates the API key with the APISecret bound to the route business record and preserves that selector in CmdConnect to the exact NodeSandboxID. If that node is unavailable and a migration token is supplied, Registry excludes it, allocates a new generation and sends CmdConnect to a new node. The node synchronously validates, optionally imports using that same memory selector (false durably selects E-only for a new target), cleans old runner/network/RunDir ownership, restores canonical RunDir/UDS during paused→starting acceptance, persists the deadline and reads credentials. ACK returns typed `ConnectResult`. Registry checks its NodeSandboxID/TemplateID/Profile/three public tokens against the route, then returns `Route + Connect`. Resume is asynchronous; connect does not wait for READY, and Router does not coalesce different requests.
@@ -1678,11 +1783,11 @@ node BuildUpsert projects state; heartbeat projects durable usage
 node TTL deletes history; BuildDelete removes projection/ref
 ```
 
-`ReserveBuild` returns the current node's `APIEndpoint`. Router caches and dials only that address for later build status/trigger/files/log control HTTP. The result retains no old `DataEndpoint` alias, and BuildRecord does not copy endpoints.
+`ReserveBuild` returns the selected Node's APIEndpoint. For each follow-up request with `/builds/{bid}` in its path, Router authorizes and calls `ResolveBuild`, then updates its local record and forwards to the original Node's current APIEndpoint. If Registry lookup fails or the endpoint is missing, the request fails. BuildRecord stores no endpoint. The Node's COPY upload negotiation endpoint `GET /templates/{tid}/files/{hash}` has no BuildID in its path. The current Router control ingress returns 501 for that endpoint.
 
 Northbound `/v3/templates` resolves omitted profile to `e2b` according to that endpoint's semantics. Internally, profile must be explicit. `builder.target`, supplied through the `X-Kuasar-Sandbox-Builder` header or `metadata["kuasar-sandbox.builder"]`, is immutable after registration: Image, top-level Sandbox E and memory Sandbox targets travel with canonical builder JSON, Registry replay identity, `build_register` and the node Build row. Builds that declare a workspace or inherit one from the source template require an explicit Sandbox target at registration. For builds without workspaces, the worker resolves an omitted target from effective start/ready commands. The route owner persists profile, target/config identity and the selected Group entry's `APISecretFingerprint` into BuildRecord and passes them through `build_register`. The node uses the full fingerprint to copy the same credential pair into the local Build and writes profile into BuildSpec. Missing/invalid values are rejected, never silently rewritten. Bare builds can choose all three targets but still cannot use e2b-only start/ready commands.
 
-Build Register and ordinary Create share strict header/metadata normalization for resource/network/launch/init/mounts/files/metadata, and also pass `envVars`. Registry's durable BuildRecord retains non-secret config/env plus irreversible digests of credentials/MMDS values. Public Build Register `secure` is rejected with HTTP 400, including false/null. Historical secure values remain in internal dispatch, durable state and registration replay identity so older in-flight intents can complete; they do not affect execution or target validation. Raw credentials and initial MMDS values live only in the current dispatch envelope; after validation, the node encrypts them into task-local Build state. Router, Registry, node and worker must each fail closed on instance-only inputs for explicit Image/top-level Sandbox E, unconditional rejection of restore, and target/output-ref mismatches. Filtering by one hop does not replace another hop's trust boundary.
+[Request inputs](#request-inputs) lists the fields supported by Build Register and cluster Create. Registry's durable BuildRecord retains non-secret config/env plus irreversible digests of credentials/MMDS values. Public Build Register `secure` is rejected with HTTP 400, including false/null. Historical secure values remain in internal dispatch, durable state and registration replay identity so older in-flight intents can complete; they do not affect execution or target validation. Raw credentials and initial MMDS values live only in the current dispatch envelope; after validation, the node encrypts them into task-local Build state. Router, Registry, node and worker must each fail closed on instance-only inputs for explicit Image/top-level Sandbox E, unconditional rejection of restore, and target/output-ref mismatches. Filtering by one hop does not replace another hop's trust boundary.
 
 Registry filters published Group/auth support, request Placement and configured capacity. It validates the node's live connection and current registration-usage headroom, then persists immutable `BuildStarting` dispatch intent and the `(node_id,build_id)` ownership ref before `build_register`. The node's durable registration transaction is the sole authoritative admission decision; Registry has no `AdmitBuild` lease or terminal `ReleaseBuild` RPC. Insufficient known headroom or a definitive admission rejection permits exclusion/reselection after exact intent cleanup. Timeout, reset, disconnect, ACK loss or an invalid/uncertain acceptance leaves the operation bound to the selected node and BuildID. A retry must replay the identical stored definition and credential/MMDS digests to that same target; it cannot silently move an ambiguous registration to another node. Equal build_id values on different nodes remain distinct node-local bindings.
 
@@ -1693,95 +1798,6 @@ Ready/error status, transient TemplateID, name/alias and local/Registry Build li
 Cancel resolves group + BuildID to the original node. DELETE resolves group + immutable registration transient TemplateID in the existing Build projection, retaining PersistID separately after success. Router forwards DELETE Query and Builder Header unchanged for the node action parser and ownership check. Header explicit cancel takes precedence over Query, then false; {} does not override Query. Unavailable nodes, incomplete projection and failed authoritative lookup return service errors. Registry does not pre-delete ownership, release node execution usage or reassign cancellation to another node. BuildStarting ambiguous registration and the existing binding contract remain unchanged. See [Build actions](node-build.md#cancel-and-delete-a-build-record) for status, retry, recovery and coordinated upgrade/rollback.
 
 Build placement continues to use registration headroom and the selected node's durable admission decision. The node retains execution admission, FIFO and exact run-ID ownership. Registration performs no systemd quota-encoding validation. Build.Resources also resolves A/B Sandbox resources; target Sandbox resources remain independent. The node's Builder units/slice manage lifecycle and delegation, while sandbox-ctl alone applies phase VMM resource limits.
-
-<a id="failure-and-recovery"></a>
-
-## Failure, recovery and operating limits
-
-<a id="registry-state-ownership-and-disaster-recovery-boundaries"></a>
-
-### State ownership and disaster-recovery boundaries
-
-The node is the authority for sandbox/build execution state. Sandbox/build records in `route_link`, reverse ownership in `node_link`, and admission-related projections derive from node facts for routing, queries or scheduling; operator files cannot create or transfer them. A terminal Build remains a projection of one node execution. Its produced template/manifest is durably reusable; the BuildRecord is not.
-
-The selected backend's consistent database backup/restore preserves database records and is separate from an application-level import. Recovery must coordinate with node facts and restart consumers of the old database history; restoring metadata alone is not proof that old processes still exist. Registry's normal control plane offers no execution-state import/export. In particular, it must not import existing SID, NodeID, READY/PAUSED state, Build execution, node refs, admission or local checkpoints. Nodes persist separate system context for cluster sandboxes, but current node-link full reports do not return Registry-owned identity. If the metadata database is irretrievably lost, route events alone cannot rebuild ownership, and preinstalling ownership to make old events appear legitimate is forbidden. There is no supported recovery/bootstrap operation to reconstruct that lost ownership from surviving Nodes. Do not manually write execution rows to bypass this boundary.
-
-Manifest Bundle does not change migration-token/KMT wire format: the existing source fields identify E-only or an exact S/E pair, including Bundle refs. Import retaining S reads only S and paired E metadata in a tenant helper for runtime admission. Target-node task-local launch preflight reads the root Bundle's contiguous metadata prefix, gathers the selected launch's located sources from flat `bundle/refs`, and deterministically derives the mapping using `checkpoint.remote.ref_location_parent`. Same-directory siblings need no mapping; cold selection does not require the memory-only closure. The shared conductor does not open or recursively scan referenced Bundles. Export/promote still delegates to sandboxer, publishing the root Bundle and its unlocated siblings unchanged while retaining the addresses of externally located dependencies.
-
-Group inputs and tenant roots must be retained by their administration/import source. Node databases own applied Group context and bound object credentials; the optional Placer is not a substitute for Node or Registry backup. Complete Registry execution-state loss has no operator runtime-import fallback. Report that ownership as unrecoverable through the control plane instead of constructing route/build records that could conflict with surviving Nodes.
-
-<a id="registry-reliability"></a>
-
-### Registry Reliability
-
-| Event | Behavior |
-|---|---|
-| Router crash | Local cache is lost; after restart, a miss resolves again |
-| Placer crash | Existing Node Groups continue serving; another source-lease owner can resume conditional import. New definitions wait for successful import |
-| node_link disconnect | Node owner immediately rejects new submissions to that node; route owner excludes/reselects it. Once the disconnected node's last heartbeat is older than node_dead_after, revision-fenced reaping claims the stale profile and cleans its directory and eligible execution projections. Dead/deleting Sandbox management rows and their exact ownership remain; in-flight reservations are not swept. Reconnection reports full/incremental state |
-| Conductor process restart | Reconciles durable rows against systemd units: adopts live sandboxes/builders, retries deleting/paused cleanup, resumes already accepted interrupted restores, and cleans/fails missing fresh executions. This is not whole-host reboot |
-| Node host reboot | Running processes are gone. If node SQLite/artifacts survive, reconciliation still processes paused rows, accepted interrupted restores, cleanup owners and retained Builds. Missing executions converge through node reports/exact route cleanup; no blanket durable-row deletion or automatic recreation of every old sandbox |
-| One Registry member fails | With a shared PostgreSQL/FDB backend, other service candidates still access durable metadata; a single SQLite Registry must restart. Nodes whose stream owner failed reconnect; registration fences reject stale overlapping sessions |
-| The selected database is unavailable or cannot commit | Metadata operations fail or return an explicit unknown commit outcome; Registry does not fall back to local writes |
-| Registry metadata is irretrievably lost while nodes survive | Missing ownership cannot be reconstructed by ordinary route events; without a consistent Registry database backup, that ownership is unrecoverable |
-| Membership change | Changes service candidates and node-link affinity; all views keep using the same database and prefix |
-| Whole-cluster power loss | Running processes are lost. Surviving node durable rows/checkpoints can be reconciled only with intact storage and required Registry ownership; this is not a guaranteed cluster recovery protocol. Provider data and portable templates/manifests remain reusable, but do not restore lost Registry execution ownership. A retained migration token does not reconstruct lost Registry ownership |
-
-<a id="registry-performance"></a>
-
-### Registry Performance
-
-- Hot data path: a complete node-target cache hit forwards directly to the node, including pausing/paused/starting, without Registry access.
-- Cold control path: group → Registry full-MAC authentication and bounded GroupSupport selection → atomic intent/ownership → original node connection → Node Group admission. Generic errors and unknown delivery retain cleanup ownership; only the initial typed version conflict permits exact retirement.
-- Very many groups: Router does not subscribe to groups; Registry does not scan across them; placer import pages independently by source_id.
-- Very many nodes: profile and ownership operations are scoped to NodeID; the bucketed node_list holds low-frequency directory data, not high-frequency usage.
-- Membership changes: no metadata migration or peer read-repair; connection re-registration and reports reconcile business state through the shared database.
-
-<a id="registry-cluster-stub-e2e"></a>
-
-### Verify cluster links and recovery
-
-In a matching source workspace, run `REQUIRE_CLUSTER_STUB=1 bash test/source/cluster_stub.sh` to exercise registration, command delivery and reconnect reports through real Registry and Router processes. Each `node-stub-ctl` process can simulate multiple Nodes and exposes separate admin, API and data listeners. Use `restart-link` to exercise reconnection. `reboot-empty` clears the simulated state. The fixture defaults to isolated FDB. Set `CLUSTER_STUB_BACKEND=sqlite` for a single Registry. PostgreSQL requires `CLUSTER_STUB_BACKEND=postgres` and `STORAGE_TEST_POSTGRES_DSN` pointing to an isolated test database.
-
-To exercise a running Sandbox, persistent Node state or migration, run the corresponding [product case on real Nodes](../CONTRIBUTING.md#node-validation). When checking Group recovery, match the local revision to Registry's completed publication for the current registration before submitting Create.
-
-<a id="router-reliability"></a>
-
-### Router Reliability
-
-| Event | Behavior |
-|---|---|
-| Router crash | Local caches disappear; the load balancer redirects traffic; cache misses Resolve again after restart. |
-| Registry moved | Refresh membership and retry. |
-| Registry-owner failure | Fail over in owner-set order. |
-| Reserve timeout | Return 503/504 and finish the current request; the router retains no Reserve flight. |
-| Typed stale cache | Evict the old target, revalidate/refresh through ReserveData, and retry once. |
-| Typed `max_inflight_reached` | Pass 429 through unchanged; no route eviction, Reserve, or retry on another node. |
-| Node API endpoint failure | Fail the current control/build request; subsequent requests Resolve again without switching to DataEndpoint. |
-| Node data endpoint failure | Evict the route cache; the next request Resolves again without switching to APIEndpoint. |
-| Late old-generation result | A lower RouteRevision or equal revision with another NodeSandboxID cannot overwrite the cache; an old request's failure cannot evict the new generation. |
-
-<a id="router-performance"></a>
-
-### Router Performance
-
-- A cached known node target uses local route resolution plus one new router-to-node CONNECT in ready/paused/starting states. Parking/Wake runs at the node.
-- A data miss adds one registry Resolve. A missing target or typed stale response alone adds data Reserve.
-- Growth in group count does not make the router maintain a full route stream.
-- Per-Sandbox max inflight is enforced only at the final node proxy; the router adds no global limiter, shared counter, or retry amplification.
-- Control-plane forwarding may use HTTP transport connection pools isolated by `api_endpoint`; data-plane forwarding uses no pooled transport.
-
-<a id="placer-reliability"></a>
-
-### Placer Reliability
-
-An importer outage stops new maintenance and renewal; Registry continues to authenticate retained objects and select already published Groups. Node-local key expiry still controls new admissions. WATCH_LIST loss invalidates the importer's view until a complete resubscription. Source lease loss fences later forwarding/checkpoints. A conditional write conflict is reported, never rebased silently. Unknown delivery preserves its payload; observing equal context does not confirm key renewal.
-
-<a id="placer-performance"></a>
-
-### Placer Performance
-
-Node views and source pages are bounded. Import visits static targets rather than scheduling each request. Confirmed lease bindings are a bounded optimization; unresolved writes consume capacity until reconciled. Registry performs P2C using sampled published support, without calling Placer or reading artifacts.
 
 <a id="related-contracts"></a>
 

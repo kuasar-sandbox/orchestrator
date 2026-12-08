@@ -9,21 +9,22 @@
 **阅读路径：** [选择观测面](#observation-surfaces) · [当前统计](#native-stats-api) · [精确 usage](#native-usage) · [日志](#logs) · [Telemetry](#telemetry) · [Telemetry 配置](#telemetry-configuration)
 
 <a id="diagnose-a-request"></a>
+<a id="inspect-existing-object"></a>
 
 ## 按顺序排查请求
 
-保留 SandboxID 或 BuildID、操作、响应及安装版本；集群场景再保留 Group 和当前目标 Node。先使用只读观测，避免检查动作意外唤醒暂停 Sandbox。
+先记录原 SandboxID，或注册时的临时 TemplateID 和 BuildID，并保留操作、响应和安装版本。集群请求还要记录原 Group 和目标 Node。先对已有对象执行下表中的只读检查，暂停的 Sandbox 会保持暂停。
 
-| 现象或问题 | 首先检查 | 后续判断 |
-|---|---|---|
-| Create/Connect 已接受，但命令不可用 | `GET /sandboxes/{id}` 的状态与执行结果 | `starting` 排查就绪/准入，`dead` 按记录的失败处理并决定保留数据 |
-| 新工作等待或容量不足 | [资源 status、list、pressure](node-resource_zh.md#operate-resources) | 调整预算前定位池、reservation、启动或恢复约束 |
-| API 正常，guest 命令/文件失败 | [客户端数据路径](node-proxy_zh.md#connect-a-client)、Proxy/guest 日志与 `/stats/traffic` | 检查实际数据入口、鉴权和就绪；API 成功不足以证明这些路径 |
-| Build 卡住或客户端超时 | 保存的 transient TemplateID/BuildID 对应 status，以及 `node-ctl builder status` | 检查阶段及清理意图，需要取消/删除时沿用原身份 |
-| Sandbox 当前内存/CPU 或流量 | `/sandboxes/{id}/stats/resource` 与 `/stats/traffic` | 使用有效观测字段；不可用不等于零，查询不会唤醒 guest |
-| 累计计量 | `/sandboxes/{id}/stats/usage` | 保留精确整数及检查点/保留语义，不以采样指标求和替代 |
-| 缺少历史指标 | Telemetry 服务/配置及 `/sandboxes/{id}/metrics` | 分别核实采集、本地/远端写入与查询后端 |
-| 集群默认 Create 没有 eligible Node | 对 Group 及每个 Node 执行 `run-cluster-ctl status` | 按[首次集群](cluster_zh.md#minimum-cluster)核对发布版本、registration 与 eligibility |
+| 现象或问题 | 首先读取 | 下一步判断 |
+| --- | --- | --- |
+| Create/Connect 已受理，命令尚不可用 | `GET /sandboxes/{id}`，保留执行结果 | `starting` 时查就绪和准入；`dead` 时依据执行结果决定是否保留数据 |
+| 新工作等待或容量不足 | [节点资源 status、list、pressure](node-resource_zh.md#operate-resources) | 在调整预算前定位池、预留、启动或恢复约束 |
+| API 正常，已有 Sandbox 的命令或文件请求失败 | 原 Sandbox 的 `GET /sandboxes/{id}` 和 `GET /sandboxes/{id}/stats/traffic`，以及本次执行的 Proxy/guest 日志 | 对照出错请求的实际数据入口、[目标凭据](node-proxy_zh.md#authorization)和后端就绪状态。单独验证新部署时可使用[创建临时 Sandbox 的客户端示例](node-proxy_zh.md#connect-a-client) |
+| Build 卡住或客户端超时 | `GET /templates/{tid}/builds/{bid}/status` 读取本次 Build；`node-ctl builder status` 读取节点级 Builder 准入状态 | 按同一组句柄核对阶段及清理意图，再按需取消或删除 |
+| Sandbox 当前内存、CPU 或流量 | `GET /sandboxes/{id}/stats/resource` 和 `GET /sandboxes/{id}/stats/traffic` | 仅使用实际返回的观测；缺失字段不能当作零 |
+| 累计用量 | `GET /sandboxes/{id}/stats/usage` | 按[原生用量](#native-usage)的整数、检查点和保留规则核对 |
+| 缺少历史指标 | Telemetry 服务配置和 `GET /sandboxes/{id}/metrics` | 分别检查采集、写入目的地和查询后端 |
+| 集群默认 Create 没有可选节点 | 原 Group 及各 Node 的 Registry 状态 | 用[选点诊断](cluster_zh.md#cluster-selection-diagnostics)比较发布版本、注册状态和资格 |
 
 API 观测使用所属租户 key，集群请求同时携带 Group。在负责执行的宿主查询日志时使用显式身份，无需按 guest 进程名做宽泛搜索：
 
@@ -158,11 +159,13 @@ admission算法、误差证明、worker-local状态机、绝对快照 stream 和
 
 Conductor 每个 switch 最多批量读取 64 个当前端口,调用 connector Go `Stats(ports)`,不逐沙箱启动 CLI,不维护第二套生命周期权威. 它复用原有 allocation/detach fence;connector 复用 pin 目录共享锁、当前 pinned-map ID 和清零确认标记. 既有 Proxy stats socket 也支持有界批量. 已配置来源读取失败、清零未确认、控制锁占用、结果不完整或绑定变化时,整个读取返回 503,不会用 0 或旧样本伪装完整响应. 公开 API、可信本机 batch 与 conductor extension 共用相同领域读取. Stats 独立于 telemetry,不参与 Create/Resume readiness.
 
+流量采集要求 Connector 控制程序、TC 程序和当前计数 map ABI 匹配。启用采集前应重建旧的 PERCPU_ARRAY（64 字节值）计数 map；当前使用带锁的 ARRAY（80 字节值）。清零失败会使统计暂不可用。部署步骤见 [Connector 运维指南](https://github.com/kuasar-sandbox/connector/blob/main/docs/vswitch-operations_zh.md)。
+
 <a id="native-usage"></a>
 
 ### 原生 usage
 
-Conductor 在 `/stats/resource` 和 `/stats/traffic` 之外发布
+Conductor 在 `/sandboxes/{id}/stats/resource` 和 `/sandboxes/{id}/stats/traffic` 之外发布
 `GET /sandboxes/{SandboxID}/stats/usage`. Usage 读取 sandboxer 已有的原生生命周期
 计量. Resource stats 描述当前生效规格和 VMM 观测; traffic stats 描述既有 Proxy
 ingress 观测. 这些接口独立于 telemetry 及其
@@ -254,10 +257,12 @@ sandbox:
     flush_interval: 5m
 ```
 
-默认值分别为 false、`1s` 和 `5m`. 周期必须是正的 Go duration, flush 不小于
-sample, sample 的两倍不得超出原生有符号 duration 范围. 关闭时也执行校验.
-显式 null、错误类型、未知/重复字段和 YAML merge key 均拒绝. Clone、配置输出、
-外部 conductor bootstrap 和 Configure hook 后的最终校验保留同一策略.
+默认值分别为 `false`、`1s` 和 `5m`。采样和刷写周期须为正的 Go duration，刷写周期至少等于采样周期，采样周期的两倍须在有符号 duration 范围内。禁用 usage 时这些条件也有效。
+
+- **单个配置文件或直接 `DecodeConductor(reader)`。** usage 严格解码，显式 null、类型错误、未知字段、重复字段和 usage 中的 YAML 合并键均会报错。
+- **多个文件 `PATH[:PATH...]`。** 加载器先拒绝各文件中的重复键，展开文件内的 YAML 合并键，再按声明顺序合并。首层的 null 保留为值；后续层中的映射键若取 null，则删除该键。最后才按 usage 规则校验合并结果。例如，后续层的 `sandbox: {usage: null}` 会删除前面配置的整个 usage，恢复上述默认值。[配置文件规则](node_zh.md#configuration-files)给出各角色共用的加载顺序。
+
+Clone、诊断输出、外部 Conductor 启动和 Configure Hook 后的最终校验均保留同一策略。
 
 Conductor 将节点策略下发到 image cold start、`run --from` 和 `run --restore`.
 Usage 是宿主策略, 不进入 portable E/S artifact; 恢复使用当前节点策略. 启用
@@ -322,10 +327,7 @@ Build phase target 携 `KUASAR_BUILD_ID`、`KUASAR_RUN_ID`。字段不从环境�
 | `build` | Build phase/run-builder | app stdio、里程碑、envd RUN 回放与 flatten 进度 | SDK 与宿主;完整读取/分页/失败语义见 [按目标执行与发布](node-build_zh.md#execution-and-publication) |
 | `console` | runner/Build phase 的 `--console` | Guest 内核、init 及普通 plugin 的 console 输出 | 仅宿主;不进入 SDK Build 流 |
 
-所有这些 native stream 直写 journal,不经临时日志文件。run-builder 里程碑与 envd RUN 回放使用
-pure-Go `go-systemd/journal`。`--log-to` 不替换原始进程 stderr;早期 CLI、CH stderr、panic 与
-发送失败 fallback 保留原有出口。Builder 单元设置 `LogRateLimitIntervalSec=0`,runner 保留默认限流;
-这不保证 journal/storage 故障下零丢失、恰好一次持久化或零阻塞发送。
+Builder 单元设置 `LogRateLimitIntervalSec=0`，runner 使用默认限流。各输出到达 journal 前的发送策略见[日志投递与故障排查](#journal-boundaries-and-verification)。
 
 <a id="journal-ownership-and-output-targets"></a>
 
@@ -403,8 +405,11 @@ journal 路由独立于 guest 环境、StdioSpec/MUX 协议、公共 API、metad
 `--log-to` 只选择运行时组件诊断出口，不替换进程描述符，不接管 Cloud Hypervisor
 stderr、runtime panic、node-ctl pre-exec 信息或 systemd 事件。
 
-原生发送是同步且尽力而为的。成功后不再复制到 stderr；失败则回退到原始出口。
-不承诺恰好一次持久化日志或零阻塞。
+| 输出来源 | journal 不可用或拥塞时的行为 | 如何排查 |
+| --- | --- | --- |
+| 沙箱应用 stdout/stderr、guest console | 同步发送，队列已满时保留背压。原生发送失败后尽力写入备用输出。sandbox-ctl 的应用流和 console 使用带标签前缀的 stderr。 | 按对象、RunID 和流标签查询，发送失败时再查所属服务的 stderr。 |
+| `sandbox-ctl --log-to journald=…` 的组件诊断 | 使用 `OpenDiagnostic` 的 sandbox-ctl 遇到拥塞或 journal 不可用时丢弃该条，可在恢复后继续发送。丢弃的记录不会重发到 stderr。 | 核对所用 sandbox-ctl 版本和 `sandbox-ctl` 标签；启动早期和进程自身 stderr 另查服务日志。 |
+| run-builder 自身的里程碑和 envd RUN 回放 | 初始化时发现 journal 不可用才选 stderr。已经选择 journal 后，单次 `journal.Send` 的错误不会触发回退。 | 查 `KUASAR_BUILD_ID` 和 `build` 标签。仅初始化已选择 stderr 的情况，还可从对应 Builder 单元获取该输出。 |
 
 排查日志缺失时，先按上面的查询限定宿主、对象和本次执行，再核实应用是否向所选输出写入。Envd 命令的客户端输出可能与 journal 分开。
 
@@ -813,7 +818,7 @@ Reader 失败返回脱敏 503。不插值、不填零、
   "diskTotal":4294967296,"diskUsed":1073741824}]
 ```
 
-平台已有 `/stats/resource` 与 `/stats/traffic` 保持独立只读即时接口，不替代 guest
+平台已有 `/sandboxes/{id}/stats/resource` 与 `/sandboxes/{id}/stats/traffic` 保持独立只读即时接口，不替代 guest
 metric history。
 
 原生 resource、traffic 和 usage 读取由 conductor 负责, telemetry 停止时仍可使用. 可信 telemetry lease 经现有 config socket 消费选定 section, 不访问沙箱 ctl socket 或 usage 文件. Paused saved usage 不要求 active guest. 参见[原生 usage 与本机读取](#native-usage).
@@ -966,7 +971,7 @@ raw counter、128-bit 积分、coverage 和详细错误仍由 [`stats/usage`](#n
 ### Plugin lease 与查询通道
 
 固定 Plugin ID 为 `telemetry`，通过已有受鉴权的本地
-`PUT /internal/plugin/telemetry/register` 注册，复用 routesync version 11：
+`PUT /internal/plugin/telemetry/register` 注册，并使用[当前 routesync 协议](node-proxy_zh.md#route-synchronization)：
 
 ```json
 {

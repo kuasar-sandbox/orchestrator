@@ -9,21 +9,22 @@ Choose an observation surface by its ownership and precision. Journal output, na
 **Read by task:** [Choose a surface](#observation-surfaces) · [Current stats](#native-stats-api) · [Exact usage](#native-usage) · [Logs](#logs) · [Telemetry](#telemetry) · [Configure Telemetry](#telemetry-configuration)
 
 <a id="diagnose-a-request"></a>
+<a id="inspect-existing-object"></a>
 
 ## Diagnose a request in order
 
-Retain the SandboxID or BuildID, operation, response and installed version. For a cluster also retain Group and the current Node target. Start with read-only observations so an inspection does not unintentionally wake a paused sandbox.
+Record the original SandboxID, or the transient TemplateID and BuildID from registration. Keep the operation, response and installed version. In a cluster, also retain the original Group and Node target. Start with the read-only checks below against that object. A paused sandbox stays paused.
 
-| Symptom or question | First observation | Next decision |
-|---|---|---|
-| Create/Connect was accepted, but commands are unavailable | `GET /sandboxes/{id}` and its state/execution result | `starting` needs readiness/admission diagnosis; `dead` needs the recorded failure and retention decision |
-| New work waits or capacity appears exhausted | [Resource status, list and pressure](node-resource.md#operate-resources) | Identify the pool, reservation, startup or recovery constraint before changing budgets |
-| API works but guest commands/files do not | [Client data-path check](node-proxy.md#connect-a-client), Proxy/guest logs and `/stats/traffic` | Verify the actual data endpoint, authorization and readiness; API success alone is insufficient |
-| Build appears stuck or the client timed out | Status for the saved transient TemplateID and BuildID; `node-ctl builder status` | Inspect the current phase and cleanup intent, then cancel/delete using the existing handles if needed |
-| Current sandbox memory/CPU or traffic | `/sandboxes/{id}/stats/resource` and `/stats/traffic` | Use valid observed fields; unavailable fields are not zero and reading does not wake the guest |
-| Cumulative accounting | `/sandboxes/{id}/stats/usage` | Keep exact integer accounting and its checkpoint/retention semantics; do not substitute sampled metric sums |
-| Historical metrics are missing | Telemetry service/configuration and `/sandboxes/{id}/metrics` | Confirm collection, local/remote writes and the chosen query backend separately |
-| Cluster default Create has no eligible Node | `run-cluster-ctl status` for the Group and each Node | Compare publication revision, registration and eligibility as in [first cluster](cluster.md#minimum-cluster) |
+| Symptom or question | First read | Next decision |
+| --- | --- | --- |
+| Create/Connect was accepted but commands are unavailable | `GET /sandboxes/{id}` and the execution result | For `starting`, inspect readiness and admission. For `dead`, use the recorded failure to decide which data to retain. |
+| New work waits or capacity appears exhausted | [Node resource status, list and pressure](node-resource.md#operate-resources) | Identify the pool, reservation, startup or recovery constraint before changing budgets. |
+| API works but commands or files fail for an existing sandbox | `GET /sandboxes/{id}`, `GET /sandboxes/{id}/stats/traffic` and Proxy/guest logs for this execution | Check the failing request’s data endpoint, [credential for its target](node-proxy.md#authorization) and backend readiness. To verify a new deployment separately, use the [temporary sandbox client example](node-proxy.md#connect-a-client). |
+| Build appears stuck or the client timed out | `GET /templates/{tid}/builds/{bid}/status` for the Build; `node-ctl builder status` for node-wide Builder admission | Check the phase and cleanup intent for the same handles before requesting cancel or deletion. |
+| Current sandbox memory, CPU or traffic | `GET /sandboxes/{id}/stats/resource` and `GET /sandboxes/{id}/stats/traffic` | Use the observations returned. Missing fields have no measured value. |
+| Cumulative usage | `GET /sandboxes/{id}/stats/usage` | Use the integer accounting, checkpoint and retention rules for [native usage](#native-usage). |
+| Historical metrics are missing | Telemetry configuration and `GET /sandboxes/{id}/metrics` | Check collection, write destination and query backend separately. |
+| Cluster default Create has no eligible Node | Registry status for the original Group and each Node | Use [selection diagnostics](cluster.md#cluster-selection-diagnostics) to compare publication revision, registration and eligibility. |
 
 The API observations use the owning tenant key, and cluster requests also carry the Group. For logs on the responsible host, use the explicit identities rather than a broad search by guest process name:
 
@@ -148,12 +149,14 @@ The response is flat: `state`, `maxInflight`, `inflight`, `idleSince`, `services
 
 Conductor batches at most 64 current ports per switch through connector's Go `Stats(ports)` API, with no per-sandbox CLI processes or second lifecycle authority. It reuses its allocation/detach fence; connector reuses the pin-directory shared lock, current pinned-map ID and reset-confirmation flag. The existing Proxy stats socket also accepts a bounded batch. Configured-source read errors, unconfirmed reset, control contention, incomplete results or changed bindings return 503 for the whole read, never zero or an older complete-looking response. The same domain reads serve the public API, trusted local batch and conductor extension. Stats remains available independently of telemetry and does not participate in Create/Resume readiness.
 
+Traffic collection requires a matching Connector control binary, TC program and counter-map ABI. Rebuild the old PERCPU_ARRAY counter map (64-byte values) before enabling collection with the current locked ARRAY (80-byte values). A reset failure makes stats unavailable. See [Connector operations](https://github.com/kuasar-sandbox/connector/blob/main/docs/vswitch-operations.md) for deployment.
+
 <a id="native-usage"></a>
 
 ### Native usage
 
 Conductor publishes `GET /sandboxes/{SandboxID}/stats/usage` alongside
-`/stats/resource` and `/stats/traffic`. Usage reads sandboxer's existing native
+`/sandboxes/{id}/stats/resource` and `/sandboxes/{id}/stats/traffic`. Usage reads sandboxer's existing native
 lifecycle accounting. Resource stats describe current effective specification
 and VMM observations; traffic stats describe the existing Proxy ingress
 observations. These are independent of telemetry and its history query
@@ -258,12 +261,12 @@ sandbox:
     flush_interval: 5m
 ```
 
-Defaults are false, `1s` and `5m`. Durations must be positive Go durations,
-flush must be at least sample, and twice sample must fit the native signed
-duration range. Validation also applies when disabled. Explicit null, wrong
-types, unknown/duplicate keys and YAML merge keys are rejected. Clone,
-diagnostic output, external conductor bootstrap and final Configure-hook
-validation preserve the same policy.
+Defaults are `false`, `1s` and `5m`. Durations must be positive Go durations. The flush interval must be at least the sample interval, and twice the sample interval must fit the signed duration range. These constraints also apply when usage is disabled.
+
+- **One configuration file or direct `DecodeConductor(reader)`.** The strict usage decoder rejects explicit nulls, incorrect types, unknown or duplicate keys, and YAML merge keys within usage.
+- **Multiple files in `PATH[:PATH...]`.** The loader rejects duplicate keys per file, resolves file-local YAML merge keys, then applies the files in order. Nulls in the first layer remain values. A null mapping value in a later layer deletes that key. The usage decoder validates the merged result. For example, a later `sandbox: {usage: null}` removes the earlier usage subtree and restores the defaults above. See [configuration files](node.md#configuration-files) for the shared loading rules.
+
+Cloning, diagnostic output, external Conductor bootstrap and final validation after the Configure hook preserve the same policy.
 
 Conductor passes this node policy to image cold start, `run --from` and
 `run --restore`. Usage is host policy and is absent from portable E/S
@@ -333,7 +336,7 @@ Conductor constructs independent journald targets for runtime component diagnost
 | `build` | Build phases/run-builder | App stdio, milestones, envd RUN replay and flatten progress | SDK and host; complete reading/pagination/failure rules in [Target-aware execution and publication](node-build.md#execution-and-publication) |
 | `console` | Runner/Build phase `--console` | Console output from the Guest kernel, init and ordinary plugins | Host only; excluded from SDK Build logs |
 
-Native streams write directly to journal without temporary log files. Run-builder milestones and envd RUN replay use pure-Go `go-systemd/journal`. `--log-to` does not replace original process stderr: early CLI output, CH stderr, panics and failed-send fallback retain their existing sinks. Builder units set `LogRateLimitIntervalSec=0`; runners keep default rate limits. Neither policy guarantees lossless storage under journal/storage failure, exactly-once durability or nonblocking sends.
+Builder units set `LogRateLimitIntervalSec=0`. Runners use the default rate limits. The [delivery and failure rules](#journal-boundaries-and-verification) describe what each writer does before a record reaches the journal.
 
 <a id="journal-ownership-and-output-targets"></a>
 
@@ -423,9 +426,11 @@ public API, metadata/header, snapshot format and authentication identity.
 process descriptors or capture Cloud Hypervisor stderr, runtime panics,
 node-ctl pre-exec messages or systemd events.
 
-Native sends are synchronous and best-effort. Successful sends are not copied
-to stderr; failed sends fall back to the original sink. No exactly-once durable
-logging or zero-blocking guarantee is implied.
+| Output source | When the journal is unavailable or congested | Where to look |
+| --- | --- | --- |
+| Sandbox application stdout/stderr and guest console | Sends are synchronous and retain backpressure while the queue is full. On send failure, sandbox-ctl makes a best-effort write to stderr with the stream’s tag. | Query the journal by object, RunID and stream tag, then check the owning service’s stderr for failed sends. |
+| Component diagnostics from `sandbox-ctl --log-to journald=…` | A sandbox-ctl using `OpenDiagnostic` drops the affected record on congestion or unavailability. Later records can be sent after recovery. The dropped record is not replayed to stderr. | Check the selected sandbox-ctl version and the `sandbox-ctl` tag. Early startup and process stderr remain available through their service output. |
+| Run-builder’s own milestones and envd RUN replay | The writer selects stderr only when journal is unavailable at initialization. Once it selects journal, an individual `journal.Send` error has no fallback. | Query `KUASAR_BUILD_ID` and the `build` tag. The Builder unit’s stderr carries these messages only if selected at initialization. |
 
 For missing records, narrow the query to the host, object and execution that produced the output. Confirm that the application wrote to the selected stream. An Envd command can return its output to the client separately.
 
@@ -905,7 +910,7 @@ The nine required fields match the
   "diskTotal":4294967296,"diskUsed":1073741824}]
 ```
 
-The platform's instantaneous `/stats/resource` and `/stats/traffic` remain
+The platform's instantaneous `/sandboxes/{id}/stats/resource` and `/sandboxes/{id}/stats/traffic` remain
 separate read-only interfaces, not substitutes for this guest-metric history.
 
 Native resource, traffic and usage reads are owned by conductor and remain available when telemetry stops. The trusted telemetry lease can consume selected sections through the existing config socket; it does not access sandbox ctl sockets or usage files. Paused saved usage does not require an active guest. See [Native usage and local reads](#native-usage).
@@ -1082,7 +1087,7 @@ native usage policy. Current/live/history, precise integers, raw counters,
 ### Plugin lease and query channel
 
 The fixed Plugin ID is `telemetry`. Registration uses the existing authenticated
-local `PUT /internal/plugin/telemetry/register` and routesync version 11:
+local `PUT /internal/plugin/telemetry/register` and the [current routesync protocol](node-proxy.md#route-synchronization):
 
 ```json
 {

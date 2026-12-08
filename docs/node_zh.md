@@ -191,6 +191,51 @@ YAML、runtime config、CH 小型 snap-stage state 与小型临时 JSON。BaseRo
 自定义 RunRoot 在最大 SandboxID 下容纳 sandboxer 的最长 socket，并在 48-byte BuildID 下容纳
 最长 phase socket（Linux pathname 上限 107 bytes）；不会按 root 动态改变身份长度合同。
 
+<a id="runtime-endpoints"></a>
+
+## 数据面边界
+
+数据面**转发层**——L7 反代:按 `(sid, port)` 路由到 guest envd / floatingip,逐请求
+鉴权,CONNECT 隧道,MMDS,以及 routesync 线格式——自成一文,见 [node-proxy_zh.md](node-proxy_zh.md)。
+conductor 只服务控制 API,生命周期和本节点路由权威;它不构造 proxy,不监听数据口,
+不接收或转发 sandbox data.独立 `node-ctl proxy serve` 的必填 `data_listen` 是唯一节点数据入口.
+
+<a id="endpoint-resolution"></a>
+
+### APIEndpoint 与 DataEndpoint
+
+独立部署和集群部署都必须把两个 endpoint 分开:
+
+| Endpoint | Owner | 用途 |
+|---|---|---|
+| `APIEndpoint` | conductor `api.listen` | Sandbox/Build control HTTP |
+| `DataEndpoint` | Proxy `data_listen` | ordinary HTTP,CONNECT 与 native exec CONNECT |
+
+集群节点注册显式携带两者,不从 bind address 推导.cluster Router 的 control/build 转发只拨
+`APIEndpoint`,data/exec 只拨 `DataEndpoint`;任一缺失都 fail closed,不跨平面回退.native exec
+由 Proxy worker 执行 KAT + ExecRequest gate 和 sandboxer ctl tunnel,并使用 master 冻结的
+EffectiveConfig 中必填的 `paths.run_root` 本地构造
+`<RunRoot>/sandboxes/<NodeSandboxID>/ctl.sock`.该路径不通过 routesync `Policy` 或共享路由视图传递.
+
+当前 Router→node 跳使用明文 HTTP/CONNECT,因此集群注册的两个 endpoint 必须指向不同的
+明文内部 listener,不能指向启用 TLS 的 node listener.随附部署样例使用 conductor `:3000`
+和 Proxy `:3443`,对外 TLS 在 cluster Router 或负载均衡器终止.NodeLink 的单独配置见[链路传输表](#dns-and-tls)。
+
+Proxy master 注册可选 `stats_socket`,每个 worker 经独立 socketpair 推送 Prometheus counter
+与 per-sandbox traffic 绝对值;conductor traffic API 只查询当前 trusted Proxy registration 的
+stats endpoint。InplaceRestart 期间返回 `inplaceRestart: true`，提醒 idle 消费方此时统计可能缺少另一实例的在途业务，不构造跨实例汇总。route barrier participation 不依赖 stats socket.每条 logical ingress 只在最终
+node worker 统计一次.
+
+<a id="dns-and-tls"></a>
+
+## DNS / TLS
+
+| 连接 | 需要核实的配置 |
+|---|---|
+| 客户端 → 服务入口 | 生产部署为 `api.<domain>` 和 `*.<domain>` 配置 DNS 与 TLS。独立节点由 Conductor API 和 Proxy data 两个 listener 接入；同用 443 时需不同地址，或由前置负载均衡器按主机名转发。开发 HTTP 用 `E2B_API_URL` 和 `E2B_SANDBOX_URL` 分别指向两个入口。集群由 Router 或其前置负载均衡器终止公开 TLS。 |
+| Router → Node | Router 使用明文 HTTP/CONNECT 访问 Node 通告的私网 APIEndpoint 和 DataEndpoint。核实两个地址均可从 Router 到达，并限制这些 listener 的访问范围。 |
+| Node → Registry | 生产 NodeLink 配置 `cluster.node_link.tls` 和匹配的 Registry listener，使用双向 TLS。开发环境的无 TLS 配置支持 h2c 明文连接。公共入口的证书不能证明此链路已启用双向认证。见[节点接入](cluster_zh.md#node-attachment)。 |
+
 <a id="commands"></a>
 
 ## 命令行接口
@@ -532,6 +577,147 @@ identity并自动写入每个 dynamic sandbox YAML;没有第二个
 
 节点拥有的 vSwitch attachment 首次分配时由 conductor 读取一次 switch `generation_bits`,随后使用进程内单调 attachment sequence 按该 bit 宽度取模,并通过 CLI Attach 与 TAPFD PREPARE 传给 connector。`generation_bits=0` 保持 legacy 行为。该 sequence 不是持久 Sandbox 身份,conductor 重启后允许重新开始;失败 Attach 也可以消耗一个 generation。
 
+<a id="recovery"></a>
+
+## 可靠性
+
+<a id="node-database-recovery"></a>
+
+### 恢复节点数据库
+
+1. 关闭此节点的准入和写入，暂停 Conductor 自动重启。保全原数据库及其 WAL 文件、数据库加密密钥、持久目录和实际配置，并记录当前的 Sandbox/Build 单元、RunID 及进程状态。单元清单只反映运行情况。
+2. **恢复原节点**时，从一致的 SQLite 备份恢复数据库，确保已提交的 WAL 事务在恢复点内。使用与恢复数据匹配的加密密钥、Sandbox/Build 状态和依赖工件。启动 Conductor 前，将数据库中的执行归属和 RunID 与实际单元核对。重启对账会停止无法匹配归属记录的 runner 和 builder。
+3. **建立新节点**时，先处理仍由旧节点负责的执行，确认可以放弃原归属后再初始化空库。空库无法通过枚举 systemd 单元恢复 Sandbox、Build 或租户凭据。
+4. 在隔离准入的条件下启动 Conductor，检查[重启对账](#restart-reconciliation)、资源预留及原对象状态，确认后恢复准入。
+
+<a id="sqlite-state"></a>
+
+### 状态存储(sqlite)
+
+节点通过纯 Go 驱动使用 `paths.db_path` 下的 SQLite 数据库，采用 WAL 模式，文件权限为 0600。旧数据库首次升级时，`Store.Open` 会为沙箱列表和凭据过期查询建立缺失的索引。为索引构建预留磁盘空间和启动时间，所需资源随已有记录数增加。迁移保留原有业务记录和认证凭据。
+
+核心表如下。
+
+```
+sandboxes      id(node-local SandboxID,1..57 bytes DNS-label subset) PK,
+               profile, cluster_group, cluster_route_key, stable_id,
+               template_id, state(starting|running|pausing|paused|deleting|dead), max_checkpoints, deadline_unix, dead_unix,
+               run_id, run_dir, base_dir, envd_uds, ci_uds, floatingip, vswitch_port,
+               inner_ip, port_mac, api_secret_hash, api_secret_enc,
+               manifest_key_hash, manifest_key_enc,
+               resume_source_kind, resume_source_ref, resume_sandbox_ref, auto_pause_memory, launch_mode,
+               service_secret_enc, envd_access_token_enc, traffic_access_token_enc,
+               forward_access_token_enc, metadata_json, env_json,
+               created_unix, sandbox_result_run_id, sandbox_result_json,
+               instance_id, auto_reset, dead_run_id, dead_token, reset_id,
+               reset_state, reset_automatic, reset_error, auto_reset_error
+sandbox_mmds_route_secret_values
+               sandbox_id PK/FK sandboxes(id) ON DELETE CASCADE,
+               routes_digest, revision, ciphertext, updated_unix
+run_pool_ownership          run_id PK, ownership JSON
+sandbox_checkpoints        (sandbox_id, checkpoint_id) PK, source_kind, source_ref, sandbox_ref
+resource_pool_pressure      name PK, record JSON
+resource_recovery_placement sandbox_id PK, placement JSON
+manifest_keys  api_secret_hash PK, api_secret_enc, manifest_key_hash,
+               manifest_key_enc, label, created_unix, expires_unix, registry_auth_enc
+```
+
+`run_pool_ownership` 从 StartUnit 前到确认退出持久化种类、逻辑池/资源池、实际 unit、
+task 与声明 Capacity，也覆盖 idle worker。`resource_pool_pressure` 保存逐池压力记录；
+`resource_recovery_placement` 保存源/目的池、Capacity 与已保存 Budget。
+重启与准入语义见[池恢复](node-resource_zh.md#pool-compatibility-and-recovery)。
+
+
+Build schema、准入与记录权威见 [持久化、恢复与保留](node-build_zh.md#recovery)。
+`resume_source_kind/ref` 是 paused E/S 的 typed root，`resume_sandbox_ref` 保存 Snapshot 的精确关联 E；`auto_pause_memory` 只决定 TTL CaptureKind;
+`launch_mode` 是 starting 中已接受的实际 image/cold/memory 模式。生命周期
+schema 直接替换旧单字符串 lifecycle 模型,不保留双读/双写或迁移 shim;已有开发数据库须重建。
+
+新增 `sandbox_result_run_id`/`sandbox_result_json` 两列，以 additive migration 保存原执行身份和有界结果；dead history 和数据库重开保留它，Reset 成功与新运行开始时清空；未知结果保持缺省。结果随既有 Sandbox row 的 dead-history retention 删除，不另建结果表或任务历史。
+
+`*_enc` 根凭据及 Sandbox service credential 均
+AES-256-GCM、两项 `*_hash` 均为
+完整 SHA-256。`substr(api_secret_hash,1,24)` 仅建候选预筛索引([密钥与归属模型(APISecret + ManifestKey 凭据对,加密存 sqlite)](node-proxy_zh.md#credential-model))。
+MMDS value 表每 owner 最多一行 secretbox ciphertext;AAD/事务/CAS/cleanup 见 [密钥与归属模型(APISecret + ManifestKey 凭据对,加密存 sqlite)](node-proxy_zh.md#credential-model)。Build schema marker、additive migration 与终态时间补入见 [持久化、恢复与保留](node-build_zh.md#recovery)。
+
+<a id="restart-reconciliation"></a>
+
+### 重启对账
+
+任何实际清理前（包括 Build 前置取消/删除）都能按去重后的配置模板枚举并定位实际 unit，
+每个 unit 只对账一次。重启先恢复持久 RunID、逻辑池、资源池和实际 unit 身份，
+再安装放置 drop-in；开放准入前重建 worker 槽位与声明容量账本。无法确定历史逻辑池的
+旧共享模板实例仅在 worker 容量无限时显示为 unattributed；启用有歧义的有限容量会
+拒绝启动。详见[池兼容与恢复](node-resource_zh.md#pool-compatibility-and-recovery)。
+索引缺失不证明进程不存在；枚举错误保留持久归属，不能拼默认模板猜测。
+仍有执行或待清理归属的模板及其逻辑池/资源池身份必须保留配置。判定执行退出前会检查
+持久记录中的实际 unit；移除或重新分配存活身份会拒绝启动。不提供热配置迁移、删除或 drain。
+
+conductor 在开放 API、config-socket routesync 和 node-link 前按配置 runner unit 集合对账:
+
+已接受的 execution result 优先于表面 unit 存活：running owner 进入结果收尾而不被重新接管；
+已接受失败结果的 starting，fresh Create 回到 dead，resume 回到 paused 并保留 checkpoint。
+
+- 库内 `deleting` 是已经接纳、尚未完成的显式删除.Reconcile 先取消同 SID 的 launch owner,
+  fence exact unit;network tuple 非空时在 allocation fence 内 detach exact port 并 full-owner
+  exact-clear 四个 network 字段,tuple 已空则直接跳过 Detach;随后依次删除 canonical
+  RunDir/BaseDir,再 exact hard-delete.任一步失败则启动 fail closed,尚未完成的 owner 保留供重试;
+  已 durable clear 的 network owner 不会因目录重试重新取得.`deleting` 保留在完整管理投影中，
+  拒绝 Wake、Resume、Exec 或任何 activation;
+- 库内 starting 不直接收养为 running。fresh Create 先 Stop/Reset exact runner、detach network、
+  只清理 RunDir、保留已形成的当前磁盘与 BaseDir，再以 exact run-id CAS 到 dead 并登记自动处理责任。带合法 `ResumeSource` 的 starting
+  是已接受 resume:同样先释放旧 ownership,但保持 `state=starting`、source 和 durable
+  `launch_mode`,只删除 RunDir、保留 BaseDir/checkpoint，清空 runtime owner 后排入恢复队列，
+  用原 cold/memory 决定重新启动。任一
+  Stop/Reset/detach/目录 cleanup 失败时 Reconcile 使节点启动失败并保留 ownership,不得先清字段
+  或开放 API;
+- 单元 active/activating、库内 running 且无已接受结束事实 ⇒ **收养**(重挂内存路由、TTL 继续生效,
+  随快照重新推给 Proxy worker;集群下经 node-link 重报);
+- 库内 running 但确认无活单元 ⇒ 先持久保存精确结束事实 dead_run_id，不虚构执行结果；
+  fence unit、detach network、删除 RunDir，再原子提交 dead 和自动 Reset 责任；保留 BaseDir、
+  原 ResumeSource 与用户 checkpoint。systemd 查询错误不等于不存在，已接受结束事实不能再被接管;
+- dead ⇒ 接续 pending 自动操作，包含 dead 提交后尚未启动准备的窗口；failed 不自动重试，
+  到期 dead 进入 deleting 而不补做自动准备；已提交 paused 不倒退;
+- 无 running 行对应的 runner 单元属于上一个 pool 的 idle/orphan run-id ⇒
+  `StopUnit` + `ResetFailedUnit`,随后由新 pool 按配置补足;
+- paused 行无论 RunID/port 是否已清空都重试完整 cleanup：Stop/Reset + inactive fence、Detach、
+  exact CAS、checkpoint 选择性清理和 RunDir RemoveAll；source 与当前 checkpoint 依赖保留。Resume/Wake/Exec 使用相同
+  admission gate，旧 ownership 未完成时不得进入 `starting`。`run_root` 为 tmpfs ⇒ 整机重启后失联 running
+  判 dead;paused E/S 与 sbx/snp template 保留,可被 Connect/Wake 重新拉起(本机制品位于
+  持久 `BaseDir/checkpoint`)。
+
+同一次 startup gate 也按 [Build 恢复契约](node-build_zh.md#recovery) 重建 Builder ownership，完成前不得处理 bootstrap/result。Build 仍受下述共享 reaper 与故障域规则约束。
+
+同一个 conductor reaper 每 5 秒处理终态保留，每类最多 128 条。sandbox.dead_ttl 从本轮
+首次持久提交 dead 起算；查询、Reset 失败、收尾重试及 conductor 停机均不续期。精确父实例、
+dead token 和状态版本 CAS 将到期 dead 转入与显式 Delete 相同的持久 deleting finalizer。
+Reset 先提交则旧 TTL 候选失效，Delete 先提交则 Reset 无法发布 paused。来源使用者完成或被
+隔离后才删除当前磁盘、依赖、用户 checkpoint、Reset 部分产物和版本。失败保留 deleting 并
+重试，全部清理完成后才移除父记录和管理定位；paused 不增加 TTL。Build terminal_ttl 继续
+沿用 finished_unix 与 owner-free exact-delete 合同，不增加自动 VACUUM 或远端 artifact GC。
+
+Export 分别执行 publication 与 finalization，move 删除复用相同的持久接纳与 Node-local
+finalizer。Build 执行保持两级准入及 cgroup 归属。注册后的 Build 投影通过全量同步与实时删除
+收敛，保持已注册 Node 的不可变绑定。Node-local 清理不执行远端 artifact GC，也不维护第二份
+路径权威。
+
+因此 RouteSource.Range 与后续全量同步不会看到遗留 starting 被误发布为 running;初始 starting
+已经持久化 network 但尚未分配 runner 的 crash 也能确定性释放端口并收敛到 dead/paused。
+
+<a id="failure-domains"></a>
+
+### 故障域
+
+| 故障 | 影响 | 自愈 |
+|---|---|---|
+| conductor 崩溃/重启 | 控制面中断;沙箱(microVM/单元)与 running 数据流不受影响 | systemd 重启 → 重启对账收养;Proxy master 仍可用共享路由视图服务 running 流量(Wake 无人应答,paused 唤醒挂起至超时);集群下 node-link 重连重报；MMDS confidential authority 仍按 routesync loss 清空 |
+| Proxy worker 崩溃 | 该 worker 上的连接断;其共享 admission 绝对计数 stale-high,其余 worker 可继续接新连接或保守拒绝 | stats stream fault 先终止该 worker;仅 `cmd.Wait` 确认旧进程退出后 master 才清空该 index,再以同一 index、新 epoch 启动 replacement;不改 route/Sandbox state,不影响 Create |
+| Proxy master 崩溃 | 数据面中断,plugin 租约断开,Create fail closed | systemd 重启 master → 重新注册,重建共享表,启动 worker |
+| runner 单元/CH 崩溃 | 该沙箱死(`Restart=no`,有状态不重试) | 对账标 dead;客户重新 create(或从 paused 快照 resume) |
+| routesync 断流 | Proxy 数据面视图停更;MMDS route/value/service 立即不可用 | Proxy master 清空 confidential heap 并指数退避重连重注册,完整同步 bookmark 后才重开 MMDS；fixed routes 保持原 retention/convergence 行为（node-proxy.md [routesync 与共享路由视图](node-proxy_zh.md#route-synchronization)） |
+| node-link 断流(集群) | registry 暂失本节点视图 | 节点指数退避重连重注册重报沙箱集([集群接入(node-link)](cluster_zh.md#node-attachment)、cluster.md);本节点沙箱不受影响 |
+| sqlite 损坏 | 控制面不可用 | 先停止写入并记录运行实例。按[恢复节点数据库](#node-database-recovery)核对数据库、密钥和执行归属，再启动 Conductor。 |
+
 <a id="systemd-pools"></a>
 
 ## 进程管理(systemd 模板单元,启动时自动生成安装)
@@ -655,8 +841,9 @@ controller 只处理它发起的 reservation 请求。
 节点要求 Linux 5.7+ 且 seccomp 允许 `clone3`;不满足时 sandbox 启动 fail closed,
 不回退到启动后迁移或共享 cgroup。
 
-`KillMode=control-group` 递归覆盖 `ctl/` 与 `vmm/`;StopUnit 后 systemd 回收整个委托
-子树,无需 serve 单独搬迁进程或 rmdir。任何委托、层次、controller 或 FD 校验失败均在
+`KillMode=control-group` 递归覆盖 `ctl/` 与 `vmm/`。Conductor 停止、重置 runner 单元并确认已停用后，
+检查该 RunID 的委托子树。单元已被 systemd 回收时也会检查残留目录。只有 `cgroup.events` 报告 `populated=0`
+才删除空目录；有进程、状态未知或删除失败时保留清理归属，供后续重试。任何委托、层次、controller 或 FD 校验失败均在
 CH 启动前 fail closed。
 
 <a id="numa-deployment-with-multiple-pools"></a>
@@ -834,7 +1021,7 @@ master,或路由观察者如平台 agent)注册其能力并**持挂该 h2c 连�
 覆盖当前通过准入且具有 `route_wake` subscription 与 `proxy` marker 的注册，不依赖 id 或 stats socket。**断连即反注册**;同
 id 二次注册自动反注册(并断链)前者。鉴权:配 `paths.plugin_pidfile` 则 peer pid 须在
 其中,未配则仅靠 socket 0600(同 admin)。InplaceRestart 期间由原主协调进程打开 B 的 conductor 连接并传给 B，保持此 PID 准入。Proxy master,平台 agent 均经此订阅.
-此平面是**节点本地** UDS,与接入集群的 node-link([集群接入(node-link)](cluster_zh.md#node-attachment),跨网 mTLS)正交。
+此平面是**节点本地** UDS,与接入集群的 node-link([集群接入(node-link)](cluster_zh.md#node-attachment),生产环境使用 mTLS)正交。
 
 MMDS confidential 投影要求注册通过连接准入，且同时满足
 `subscribe.kind=route_wake`、`proxy!=nil`、`mmds=true` 的 registration 才收到 conductor
@@ -848,42 +1035,6 @@ Proxy master 在初始 Bookmark 前 fail closed,断流即清空可变 route/valu
 `export-sandbox`/`import-sandbox` CLI 即此平面客户端([Artifact lifecycle、转模板与迁移](sandbox-lifecycle_zh.md#capture-and-pause))。
 
 **信任模型**:host root / daemon uid 可信;租户代码在 guest 内,够不到 host UDS。
-
-<a id="runtime-endpoints"></a>
-
-## 数据面边界
-
-数据面**转发层**——L7 反代:按 `(sid, port)` 路由到 guest envd / floatingip,逐请求
-鉴权,CONNECT 隧道,MMDS,以及 routesync 线格式——自成一文,见 [node-proxy_zh.md](node-proxy_zh.md)。
-conductor 只服务控制 API,生命周期和本节点路由权威;它不构造 proxy,不监听数据口,
-不接收或转发 sandbox data.独立 `node-ctl proxy serve` 的必填 `data_listen` 是唯一节点数据入口.
-
-<a id="endpoint-resolution"></a>
-
-### APIEndpoint 与 DataEndpoint
-
-独立部署和集群部署都必须把两个 endpoint 分开:
-
-| Endpoint | Owner | 用途 |
-|---|---|---|
-| `APIEndpoint` | conductor `api.listen` | Sandbox/Build control HTTP |
-| `DataEndpoint` | Proxy `data_listen` | ordinary HTTP,CONNECT 与 native exec CONNECT |
-
-集群节点注册显式携带两者,不从 bind address 推导.cluster Router 的 control/build 转发只拨
-`APIEndpoint`,data/exec 只拨 `DataEndpoint`;任一缺失都 fail closed,不跨平面回退.native exec
-由 Proxy worker 执行 KAT + ExecRequest gate 和 sandboxer ctl tunnel,并使用 master 冻结的
-EffectiveConfig 中必填的 `paths.run_root` 本地构造
-`<RunRoot>/sandboxes/<NodeSandboxID>/ctl.sock`.该路径不通过 routesync `Policy` 或共享路由视图传递.
-
-当前 Router→node 跳使用明文 HTTP/CONNECT,因此集群注册的两个 endpoint 必须指向不同的
-明文内部 listener,不能指向启用 TLS 的 node listener.随附部署样例使用 conductor `:3000`
-和 Proxy `:3443`,对外 TLS 在 cluster Router 或负载均衡器终止.这不改变 node-link 自身的
-mTLS.
-
-Proxy master 注册可选 `stats_socket`,每个 worker 经独立 socketpair 推送 Prometheus counter
-与 per-sandbox traffic 绝对值;conductor traffic API 只查询当前 trusted Proxy registration 的
-stats endpoint。InplaceRestart 期间返回 `inplaceRestart: true`，提醒 idle 消费方此时统计可能缺少另一实例的在途业务，不构造跨实例汇总。route barrier participation 不依赖 stats socket.每条 logical ingress 只在最终
-node worker 统计一次.
 
 <a id="guest-runtime"></a>
 
@@ -942,159 +1093,15 @@ Runtime readiness 或 envd primary 的 `app_started` 不代表 E2B Running。当
 
 本版本要求 Sandbox bootstrap 版本 9 和 Builder task 版本 9。应随 Conductor 更新 node-ctl worker，并在分配新任务前替换旧预热 worker；旧 worker 不能正确解释新的 Launch 策略。Artifact preparation summary 仍保持版本 5。
 
-<a id="dns-and-tls"></a>
-
-## DNS / TLS
-
-生产:`*.<domain>` + `api.<domain>` 通配 DNS + TLS(operator 提供,on-prem/离线
-友好).控制面由 conductor `api.listen` 承载,数据面由独立 Proxy `data_listen` 承载;
-二者必须是不同 listener.独立模式可让两者直接终止 TLS;若都使用端口 443,必须绑定不同
-地址或由外部负载均衡器按域名转发.dev:`E2B_API_URL`/`E2B_SANDBOX_URL` 分别指向
-明文 http(h2c) listener.集群下 cluster-ctl router 持对外通配证书,Router→node 的
-`APIEndpoint`/`DataEndpoint` 跳当前为明文,node-link 则用独立的
-`cluster.node_link.tls` mTLS([集群接入(node-link)](cluster_zh.md#node-attachment)).
-
-<a id="recovery"></a>
-
-## 可靠性
-
-<a id="sqlite-state"></a>
-
-### 状态存储(sqlite)
-
-节点通过纯 Go 驱动使用 `paths.db_path` 下的 SQLite 数据库，采用 WAL 模式，文件权限为 0600。旧数据库首次升级时，`Store.Open` 会为沙箱列表和凭据过期查询建立缺失的索引。为索引构建预留磁盘空间和启动时间，所需资源随已有记录数增加。迁移保留原有业务记录和认证凭据。
-
-核心表如下。
-
-```
-sandboxes      id(node-local SandboxID,1..57 bytes DNS-label subset) PK,
-               profile, cluster_group, cluster_route_key, stable_id,
-               template_id, state(starting|running|pausing|paused|deleting|dead), max_checkpoints, deadline_unix, dead_unix,
-               run_id, run_dir, base_dir, envd_uds, ci_uds, floatingip, vswitch_port,
-               inner_ip, port_mac, api_secret_hash, api_secret_enc,
-               manifest_key_hash, manifest_key_enc,
-               resume_source_kind, resume_source_ref, resume_sandbox_ref, auto_pause_memory, launch_mode,
-               service_secret_enc, envd_access_token_enc, traffic_access_token_enc,
-               forward_access_token_enc, metadata_json, env_json,
-               created_unix, sandbox_result_run_id, sandbox_result_json,
-               instance_id, auto_reset, dead_run_id, dead_token, reset_id,
-               reset_state, reset_automatic, reset_error, auto_reset_error
-sandbox_mmds_route_secret_values
-               sandbox_id PK/FK sandboxes(id) ON DELETE CASCADE,
-               routes_digest, revision, ciphertext, updated_unix
-run_pool_ownership          run_id PK, ownership JSON
-sandbox_checkpoints        (sandbox_id, checkpoint_id) PK, source_kind, source_ref, sandbox_ref
-resource_pool_pressure      name PK, record JSON
-resource_recovery_placement sandbox_id PK, placement JSON
-manifest_keys  api_secret_hash PK, api_secret_enc, manifest_key_hash,
-               manifest_key_enc, label, created_unix, expires_unix, registry_auth_enc
-```
-
-`run_pool_ownership` 从 StartUnit 前到确认退出持久化种类、逻辑池/资源池、实际 unit、
-task 与声明 Capacity，也覆盖 idle worker。`resource_pool_pressure` 保存逐池压力记录；
-`resource_recovery_placement` 保存源/目的池、Capacity 与已保存 Budget。
-重启与准入语义见[池恢复](node-resource_zh.md#pool-compatibility-and-recovery)。
-
-
-Build schema、准入与记录权威见 [持久化、恢复与保留](node-build_zh.md#recovery)。
-`resume_source_kind/ref` 是 paused E/S 的 typed root，`resume_sandbox_ref` 保存 Snapshot 的精确关联 E；`auto_pause_memory` 只决定 TTL CaptureKind;
-`launch_mode` 是 starting 中已接受的实际 image/cold/memory 模式。生命周期
-schema 直接替换旧单字符串 lifecycle 模型,不保留双读/双写或迁移 shim;已有开发数据库须重建。
-
-新增 `sandbox_result_run_id`/`sandbox_result_json` 两列，以 additive migration 保存原执行身份和有界结果；dead history 和数据库重开保留它，Reset 成功与新运行开始时清空；未知结果保持缺省。结果随既有 Sandbox row 的 dead-history retention 删除，不另建结果表或任务历史。
-
-`*_enc` 根凭据及 Sandbox service credential 均
-AES-256-GCM、两项 `*_hash` 均为
-完整 SHA-256。`substr(api_secret_hash,1,24)` 仅建候选预筛索引([密钥与归属模型(APISecret + ManifestKey 凭据对,加密存 sqlite)](node-proxy_zh.md#credential-model))。
-MMDS value 表每 owner 最多一行 secretbox ciphertext;AAD/事务/CAS/cleanup 见 [密钥与归属模型(APISecret + ManifestKey 凭据对,加密存 sqlite)](node-proxy_zh.md#credential-model)。Build schema marker、additive migration 与终态时间补入见 [持久化、恢复与保留](node-build_zh.md#recovery)。
-
-<a id="restart-reconciliation"></a>
-
-### 重启对账
-
-任何实际清理前（包括 Build 前置取消/删除）都能按去重后的配置模板枚举并定位实际 unit，
-每个 unit 只对账一次。重启先恢复持久 RunID、逻辑池、资源池和实际 unit 身份，
-再安装放置 drop-in；开放准入前重建 worker 槽位与声明容量账本。无法确定历史逻辑池的
-旧共享模板实例仅在 worker 容量无限时显示为 unattributed；启用有歧义的有限容量会
-拒绝启动。详见[池兼容与恢复](node-resource_zh.md#pool-compatibility-and-recovery)。
-索引缺失不证明进程不存在；枚举错误保留持久归属，不能拼默认模板猜测。
-仍有执行或待清理归属的模板及其逻辑池/资源池身份必须保留配置。判定执行退出前会检查
-持久记录中的实际 unit；移除或重新分配存活身份会拒绝启动。不提供热配置迁移、删除或 drain。
-
-conductor 在开放 API、config-socket routesync 和 node-link 前按配置 runner unit 集合对账:
-
-已接受的 execution result 优先于表面 unit 存活：running owner 进入结果收尾而不被重新接管；
-已接受失败结果的 starting，fresh Create 回到 dead，resume 回到 paused 并保留 checkpoint。
-
-- 库内 `deleting` 是已经接纳、尚未完成的显式删除.Reconcile 先取消同 SID 的 launch owner,
-  fence exact unit;network tuple 非空时在 allocation fence 内 detach exact port 并 full-owner
-  exact-clear 四个 network 字段,tuple 已空则直接跳过 Detach;随后依次删除 canonical
-  RunDir/BaseDir,再 exact hard-delete.任一步失败则启动 fail closed,尚未完成的 owner 保留供重试;
-  已 durable clear 的 network owner 不会因目录重试重新取得.`deleting` 保留在完整管理投影中，
-  拒绝 Wake、Resume、Exec 或任何 activation;
-- 库内 starting 不直接收养为 running。fresh Create 先 Stop/Reset exact runner、detach network、
-  只清理 RunDir、保留已形成的当前磁盘与 BaseDir，再以 exact run-id CAS 到 dead 并登记自动处理责任。带合法 `ResumeSource` 的 starting
-  是已接受 resume:同样先释放旧 ownership,但保持 `state=starting`、source 和 durable
-  `launch_mode`,只删除 RunDir、保留 BaseDir/checkpoint，清空 runtime owner 后排入恢复队列，
-  用原 cold/memory 决定重新启动。任一
-  Stop/Reset/detach/目录 cleanup 失败时 Reconcile 使节点启动失败并保留 ownership,不得先清字段
-  或开放 API;
-- 单元 active/activating、库内 running 且无已接受结束事实 ⇒ **收养**(重挂内存路由、TTL 继续生效,
-  随快照重新推给 Proxy worker;集群下经 node-link 重报);
-- 库内 running 但确认无活单元 ⇒ 先持久保存精确结束事实 dead_run_id，不虚构执行结果；
-  fence unit、detach network、删除 RunDir，再原子提交 dead 和自动 Reset 责任；保留 BaseDir、
-  原 ResumeSource 与用户 checkpoint。systemd 查询错误不等于不存在，已接受结束事实不能再被接管;
-- dead ⇒ 接续 pending 自动操作，包含 dead 提交后尚未启动准备的窗口；failed 不自动重试，
-  到期 dead 进入 deleting 而不补做自动准备；已提交 paused 不倒退;
-- 无 running 行对应的 runner 单元属于上一个 pool 的 idle/orphan run-id ⇒
-  `StopUnit` + `ResetFailedUnit`,随后由新 pool 按配置补足;
-- paused 行无论 RunID/port 是否已清空都重试完整 cleanup：Stop/Reset + inactive fence、Detach、
-  exact CAS、checkpoint 选择性清理和 RunDir RemoveAll；source 与当前 checkpoint 依赖保留。Resume/Wake/Exec 使用相同
-  admission gate，旧 ownership 未完成时不得进入 `starting`。`run_root` 为 tmpfs ⇒ 整机重启后失联 running
-  判 dead;paused E/S 与 sbx/snp template 保留,可被 Connect/Wake 重新拉起(本机制品位于
-  持久 `BaseDir/checkpoint`)。
-
-同一次 startup gate 也按 [Build 恢复契约](node-build_zh.md#recovery) 重建 Builder ownership，完成前不得处理 bootstrap/result。Build 仍受下述共享 reaper 与故障域规则约束。
-
-同一个 conductor reaper 每 5 秒处理终态保留，每类最多 128 条。sandbox.dead_ttl 从本轮
-首次持久提交 dead 起算；查询、Reset 失败、收尾重试及 conductor 停机均不续期。精确父实例、
-dead token 和状态版本 CAS 将到期 dead 转入与显式 Delete 相同的持久 deleting finalizer。
-Reset 先提交则旧 TTL 候选失效，Delete 先提交则 Reset 无法发布 paused。来源使用者完成或被
-隔离后才删除当前磁盘、依赖、用户 checkpoint、Reset 部分产物和版本。失败保留 deleting 并
-重试，全部清理完成后才移除父记录和管理定位；paused 不增加 TTL。Build terminal_ttl 继续
-沿用 finished_unix 与 owner-free exact-delete 合同，不增加自动 VACUUM 或远端 artifact GC。
-
-Export 分别执行 publication 与 finalization，move 删除复用相同的持久接纳与 Node-local
-finalizer。Build 执行保持两级准入及 cgroup 归属。注册后的 Build 投影通过全量同步与实时删除
-收敛，保持已注册 Node 的不可变绑定。Node-local 清理不执行远端 artifact GC，也不维护第二份
-路径权威。
-
-因此 RouteSource.Range 与后续全量同步不会看到遗留 starting 被误发布为 running;初始 starting
-已经持久化 network 但尚未分配 runner 的 crash 也能确定性释放端口并收敛到 dead/paused。
-
-<a id="failure-domains"></a>
-
-### 故障域
-
-| 故障 | 影响 | 自愈 |
-|---|---|---|
-| conductor 崩溃/重启 | 控制面中断;沙箱(microVM/单元)与 running 数据流不受影响 | systemd 重启 → 重启对账收养;Proxy master 仍可用共享路由视图服务 running 流量(Wake 无人应答,paused 唤醒挂起至超时);集群下 node-link 重连重报；MMDS confidential authority 仍按 routesync loss 清空 |
-| Proxy worker 崩溃 | 该 worker 上的连接断;其共享 admission 绝对计数 stale-high,其余 worker 可继续接新连接或保守拒绝 | stats stream fault 先终止该 worker;仅 `cmd.Wait` 确认旧进程退出后 master 才清空该 index,再以同一 index、新 epoch 启动 replacement;不改 route/Sandbox state,不影响 Create |
-| Proxy master 崩溃 | 数据面中断,plugin 租约断开,Create fail closed | systemd 重启 master → 重新注册,重建共享表,启动 worker |
-| runner 单元/CH 崩溃 | 该沙箱死(`Restart=no`,有状态不重试) | 对账标 dead;客户重新 create(或从 paused 快照 resume) |
-| routesync 断流 | Proxy 数据面视图停更;MMDS route/value/service 立即不可用 | Proxy master 清空 confidential heap 并指数退避重连重注册,完整同步 bookmark 后才重开 MMDS；fixed routes 保持原 retention/convergence 行为（node-proxy.md [routesync 与共享路由视图](node-proxy_zh.md#route-synchronization)） |
-| node-link 断流(集群) | registry 暂失本节点视图 | 节点指数退避重连重注册重报沙箱集([集群接入(node-link)](cluster_zh.md#node-attachment)、cluster.md);本节点沙箱不受影响 |
-| sqlite 损坏 | 控制面不可用 | 文件级备份/重建;沙箱单元仍可被 ListUnits 发现并由运维处置 |
-
 <a id="ownership-boundaries"></a>
 
 ## 契约边界
 
 | 对象 | 方式 | 说明 |
 |---|---|---|
-| `sandbox-ctl`(runtime) | run-sandbox 保持为单元父进程，以直接子进程启动 `run --ready-fd=<fd> --cgroup-path=fd=<vmm-fd> --config <sid>.yaml --manifest-config … --run-root … --base-root … [--from E\|--restore S] [--connect]`;run-builder 以直接子进程启动 A/B/C，source E 的 C 使用 `run --from E --replace-boot`，经 `exec --env/--stdin-from/--stdout-to` 做平台接力，memory 收尾 `snapshot`/`publish`;顶层 E 则直接调用 sandboxer package assembly/publication API，不启动 sandbox-ctl;serve 的 Capture 调用 `snapshot` 或 `export` | managed launch/build prepare 不启动 `sandbox-ctl info`;readiness wire 固定为 `control_ready`→`ready`→EOF;runner 的 VMM cgroup FD 仅由 node-ctl 本地注入;非密配置文件 + 密钥 env;资源准入在其内部;e2b 语义命令不走它(走 envd,[按目标执行与发布](node-build_zh.md#execution-and-publication)) |
+| `sandbox-ctl`(runtime) | run-sandbox 保持为单元父进程，以直接子进程启动 `run --ready-fd=<fd> --cgroup-path=fd=<vmm-fd> --config <sid>.yaml --manifest-config … --run-root … --base-root … [--from E\|--restore S] [--connect]`;run-builder 以直接子进程启动 A/B/C，source E 的 C 使用 `run --from E --replace-boot`，经 `exec --env/--stdin-from/--stdout-to` 做平台接力，memory 收尾 `snapshot`/`publish`;顶层 E 则直接调用 sandboxer package assembly/publication API，不启动 sandbox-ctl;托管 Pause 的捕获步骤见[Capture 与 Pause](sandbox-lifecycle_zh.md#capture-and-pause) | managed launch/build prepare 不启动 `sandbox-ctl info`;readiness wire 固定为 `control_ready`→`ready`→EOF;runner 的 VMM cgroup FD 仅由 node-ctl 本地注入;非密配置文件 + 密钥 env;资源准入在其内部;e2b 语义命令不走它(走 envd,[按目标执行与发布](node-build_zh.md#execution-and-publication)) |
 | 资源控制器(node-resource.md) | serve 内置(`resource_listen`,调参内联);dynamic sandbox 自动使用同一 canonical `SocketIdentity` 拨号(`pkg/resource` 协议) | `resource_listen` 是唯一 endpoint 来源;每个 runner 的 `vmm/` 是沙箱资源 cgroup,FD 由 run-sandbox 注入;controller disabled = static cgroup |
-| registry(cluster-ctl) | node-link:serve 拨 registry、反向注册为路由权威,上报 register/heartbeat/Sandbox route 与 Build full-sync/upsert/delete，受理 create/connect/delete/key_put/key_drop/build_register 命令([集群接入(node-link)](cluster_zh.md#node-attachment)、cluster.md) | mTLS;cluster kill 走 node-link delete 命令;Build projection 无 Registry-side TTL;空 `cluster.node_link.endpoint` = 独立模式不接入 |
+| registry(cluster-ctl) | node-link:serve 拨 registry、反向注册为路由权威,上报 register/heartbeat/Sandbox route 与 Build full-sync/upsert/delete，受理 create/connect/delete/key_put/key_drop/build_register 命令([集群接入(node-link)](cluster_zh.md#node-attachment)、cluster.md) | 生产 NodeLink 使用 mTLS，其他传输见[链路传输表](#dns-and-tls)。cluster kill 走 node-link delete 命令;Build projection 无 Registry-side TTL;空 `cluster.node_link.endpoint` = 独立模式不接入 |
 | `connector-ctl vswitch`(vswitch) | 不配 `tapfd_socket` 时经 CLI:`attach <switch> --inner-ip [--transit-*]` / `detach --port`;配 `tapfd_socket` 时经常驻 `TAPFD/1 PREPARE` / `OPEN` / `RELEASE`;sandbox 配置仍渲染为 `network.tapfd.socket/request` | 交换机预先起好(`connector-ctl vswitch start/serve`,内核态数据面);port 对外、slot 内部;一个构建复用一个槽 |
 | `flatten-ctl`(builder) | **guest 内**(guest runtime 自带,经 sandbox-ctl exec 驱动):`export --output -`(import 拉取 / steps 导出)、`mountpoint`;宿主侧只用 `info --json --manifest-config` 验证 registry referer hit | 三种 image carrier 的 config 读取和最终发布均走 sandboxer typed opener；租户 `FLATTEN_*` 仅经 exec env 入 guest;tarstream 镜像工件经 exec stdio 接力 |
 | sandboxer `pkg/artifact` + `pkg/sandbox` | Builder 的 image/Sandbox logical source 直接 Manifest ingest 或 single-root Bundle publication；本地 IMG→顶层 E 无中间文件 | typed role、customer key、write admission、root-last、sparse semantics、named-location atomic/reuse validation 均由 sandboxer 统一实现；Build finale 不调用 `manifest-ctl store` |

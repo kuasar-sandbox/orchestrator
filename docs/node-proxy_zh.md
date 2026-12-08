@@ -6,7 +6,7 @@
 
 本篇定义客户端访问、租户凭据、原生 exec 与转发，以及节点 Proxy 的运行方式。后半部分维护路由同步和准入的内部协议。Sandbox 状态变化见[生命周期](sandbox-lifecycle_zh.md)，集群入口见[集群](cluster_zh.md)，自定义应用见[扩展](extensions_zh.md)。
 
-**阅读路径：** [SDK 访问](#sdk-configuration) · [凭据](#credential-model) · [Exec session](#exec-session-api) · [配置](#proxy-configuration) · [部署](#deployment) · [MMDS](#mmds) · [流量准入](#admission) · [路由协议](#route-synchronization)
+[验证新部署](#connect-a-client) · [按目标选择凭据](#authorization) · [部署](#deployment) · [检查就绪](#readiness) · [处理故障](#failure-boundaries) · [流量准入](#admission) · [路由协议与升级](#route-synchronization)
 
 <a id="connect-a-client"></a>
 
@@ -22,7 +22,7 @@
 
 读取已安装服务的实际 listener，端口由部署决定。主项目 node-infra 使用 API 3000、data 3001；独立组件 Proxy 示例可能使用其他数据端口。切换部署时移除残留的 endpoint override。
 
-单节点导出所选配置和 `TEMPLATE_ID` 后执行：
+**验证新部署。** 下面的单节点检测创建临时 Sandbox、执行命令、读写测试文件，并在结束时删除它。先导出所选配置和 `TEMPLATE_ID`。排查已有 Sandbox 时，按[现有对象检查步骤](observability_zh.md#inspect-existing-object)使用原始 SandboxID。
 
 ```python
 import os
@@ -124,8 +124,7 @@ API UDS，不使用 Proxy StatsSocket。
   `guest-runtime/native-deps/Makefile` 将 `ENVD_TARBALL` 固定到 `2026.22` tag，
   并设置匹配的 `ENVD_TARBALL_SHA256`；这是源码输入，不是预编译 envd 下载。
   已记录的 SDK 兼容基线为 JavaScript `e2b` 2.27.x / Python 2.25.x，不代表所有后续版本。
-- 数据面鉴权头 `X-Access-Token`(= `envdAccessToken`):secure 沙箱自 SDK v2.0.0
-  默认开,SDK 每次数据面调用携带。
+- SDK 在访问 envd 时用 `X-Access-Token` 携带 `envdAccessToken`。访问转发端口或 native exec 时，按[目标与凭据表](#authorization)选择对应 token。
 - 内部 Proxy/observer 的帧、消息与兼容版本统一由[路由同步协议](#route-synchronization)维护，不属于 SDK 兼容性定义。
 
 <a id="data-protocols"></a>
@@ -179,6 +178,64 @@ TrafficAccessToken 仅供外部网关及 e2b
 转发层设计见 [node-proxy_zh.md](node-proxy_zh.md)。集群下,数据面由 cluster-ctl router 经
 把公开稳定 SandboxID 转换为当前 NodeSandboxID,再注入 `E2b-Sandbox-Id` +
 `X-Access-Token` 转发进本节点 proxy(cluster.md)。
+
+<a id="authorization"></a>
+
+## 数据面鉴权
+
+先按请求的目标选择凭据。普通请求按节点的鉴权模式检查；native exec 始终执行下述 KAT 校验。签名文件 URL 的例外见本节后文。
+
+| 目标 | 客户端使用的凭据 |
+| --- | --- |
+| e2b 的 49983/49999 或显式 `e2b:envd`、`e2b:code-interpreter` | Create 响应的 `envdAccessToken`，放入 `X-Access-Token` |
+| bare 的 legacy 端口、e2b 的其他 legacy 端口、显式 `forward` | Create 响应的 `forwardAccessToken`，放入 `X-Access-Token` |
+| `exec` CONNECT | `POST /sandboxes/{id}/exec-sessions` 返回的 `execAccessToken`，放入 `X-Access-Token`，绑定 StableID，且 `aud=exec` |
+
+`trafficAccessToken` 供外部网关或 E2B 数据面组件使用。Node Proxy 在上表列出的路径验证各自的凭据。
+
+EnvdAccessToken 是 opaque token；ForwardAccessToken 则是 ServiceSecret 签发、绑定
+`StableID` 且 `aud=forward` 的确定性 `kat1`，不是 opaque envd token。普通请求把传入 token
+与受信 route 中该目标的 expected token 比较，遵循下表模式和 legacy 签名文件例外。
+Exec 独立严格验证 KAT 格式、签名、SID、audience 和可选 expiry，再授权首个 ExecRequest。
+
+`auth` / policy `auth_mode`:
+
+| 模式 | 行为 |
+|---|---|
+| `enforce` | 不匹配返回 401 |
+| `log` | 记录但放行 |
+| `off` | 不校验 |
+
+上表只适用普通数据面。Exec 始终 enforce，不受 `auth_mode` 影响。节点独立使用自身有效
+策略，Router 的 `enforce` 不会改变该策略。在节点 `log`/`off` 模式下，无效普通凭据也可能
+进入 parking、激活和后端拨号。
+
+e2b legacy 49983 上的 `GET/POST /files` 在未携带 `X-Access-Token` 时，可用
+EnvdAccessToken 验证 envd signature query；`enforce` 下 proxy 先验签再转发，envd 收到原始请求
+后再次验证同一 signature。如果请求携带非空但错误的 `X-Access-Token`，不回退 signature。
+这些检查仍遵循节点普通数据面策略：`log` 可放行不匹配请求，`off` 跳过验证。显式逻辑 service
+与 bare 49983 不继承 legacy 签名文件例外。
+
+<a id="request-credentials"></a>
+
+### Create 凭据覆盖
+
+凭据 override 同样支持两种等价入口:
+
+```http
+X-Kuasar-Sandbox-Credentials: {"service_secret":"<64 lowercase hex>","envd_access_token":"...","traffic_access_token":"..."}
+```
+
+```json
+{"metadata":{"kuasar-sandbox.credentials":"{...}"}}
+```
+
+Header 中存在完整 credentials object 时覆盖 metadata object,不做字段级合并。对象只允许
+`service_secret`、`envd_access_token`、`traffic_access_token`;unknown、duplicate、null、
+非字符串及 trailing value 均拒绝。bare 显式指定 Envd/Traffic token 返回 400。
+Envd/Traffic override 必须是有效 UTF-8 且各不超过 256 bytes。
+ServiceSecret 缺省从 APISecret 与 `StableID()` 派生;Forward token 始终由最终
+ServiceSecret 自动签发,不能由请求指定。credentials 在验证后立即从普通 metadata 分离。
 
 <a id="credential-model"></a>
 
@@ -441,11 +498,7 @@ worker 继续使用冻结后的 bootstrap 配置。共享规则见[配置文件�
 node-ctl proxy serve --config /etc/node-ctl/proxy.yaml
 ```
 
-进程端点与 bootstrap 策略(`config_socket`/`data_listen`/`proxy_netns`/
-`stats_socket`/`shm_path`/`workers`/`tls`/`auth`/`park_timeout`)在 `proxy.yaml`;
-MMDS listen 与 service registry 只配置在 conductor。master 在 plugin 平面注册一次,
-由握手取得 MMDS policy,维护共享路由视图并把唯一 Data listener fd 传给 worker.拓扑见
-node-proxy.md [Proxy 命令与配置](#proxy-configuration),[转发路径](#transfers);conductor 与 Proxy 必须成对部署.
+`proxy.yaml` 配置进程端点和启动策略。Conductor 持有 MMDS 策略及服务注册表。master 在 plugin 平面注册，在握手时取得策略并维护共享路由视图。每个 worker 继承 Data listener FD，启用 MMDS 时还继承独立的 MMDS listener FD。安装与 FD 传递见[命名监听与 systemd 部署](#listener-ownership)。
 
 <a id="conductor-access-configuration"></a>
 
@@ -825,64 +878,6 @@ Connection token 支持大小写混合、逗号分隔和多个 Header value。�
 WebSocket 实现，也不重放内部请求。本功能不增加配置、扩展 API、Frame 处理或 HTTP/2
 extended CONNECT。
 
-<a id="authorization"></a>
-
-## 数据面鉴权
-
-数据面请求头统一为 `X-Access-Token`,但期望值按转发目标选择:
-
-- e2b legacy 49983/49999 以及显式 `e2b:envd`/`e2b:code-interpreter` 使用 create
-  响应中的 `envdAccessToken`;
-- bare 的任意 legacy 端口,e2b 的其它 legacy 端口和显式 `forward` 使用
-  `forwardAccessToken`;
-- `trafficAccessToken` 只供外部网关及 e2b 数据面组件验证,node proxy 不消费;
-- `exec` 只接受以 ServiceSecret 直接 HMAC 签名,绑定 `StableID` 且
-  `aud=exec` 的 `kat1` ExecAccessToken.Envd/Forward/Traffic token 不能代替它.
-
-EnvdAccessToken 是 opaque token；ForwardAccessToken 则是 ServiceSecret 签发、绑定
-`StableID` 且 `aud=forward` 的确定性 `kat1`，不是 opaque envd token。普通请求把传入 token
-与受信 route 中该目标的 expected token 比较，遵循下表模式和 legacy 签名文件例外。
-Exec 独立严格验证 KAT 格式、签名、SID、audience 和可选 expiry，再授权首个 ExecRequest。
-
-`auth` / policy `auth_mode`:
-
-| 模式 | 行为 |
-|---|---|
-| `enforce` | 不匹配返回 401 |
-| `log` | 记录但放行 |
-| `off` | 不校验 |
-
-上表只适用普通数据面。Exec 始终 enforce，不受 `auth_mode` 影响。节点独立使用自身有效
-策略，Router 的 `enforce` 不会改变该策略。在节点 `log`/`off` 模式下，无效普通凭据也可能
-进入 parking、激活和后端拨号。
-
-e2b legacy 49983 上的 `GET/POST /files` 在未携带 `X-Access-Token` 时，可用
-EnvdAccessToken 验证 envd signature query；`enforce` 下 proxy 先验签再转发，envd 收到原始请求
-后再次验证同一 signature。如果请求携带非空但错误的 `X-Access-Token`，不回退 signature。
-这些检查仍遵循节点普通数据面策略：`log` 可放行不匹配请求，`off` 跳过验证。显式逻辑 service
-与 bare 49983 不继承 legacy 签名文件例外。
-
-<a id="request-credentials"></a>
-
-### Create 凭据覆盖
-
-凭据 override 同样支持两种等价入口:
-
-```http
-X-Kuasar-Sandbox-Credentials: {"service_secret":"<64 lowercase hex>","envd_access_token":"...","traffic_access_token":"..."}
-```
-
-```json
-{"metadata":{"kuasar-sandbox.credentials":"{...}"}}
-```
-
-Header 中存在完整 credentials object 时覆盖 metadata object,不做字段级合并。对象只允许
-`service_secret`、`envd_access_token`、`traffic_access_token`;unknown、duplicate、null、
-非字符串及 trailing value 均拒绝。bare 显式指定 Envd/Traffic token 返回 400。
-Envd/Traffic override 必须是有效 UTF-8 且各不超过 256 bytes。
-ServiceSecret 缺省从 APISecret 与 `StableID()` 派生;Forward token 始终由最终
-ServiceSecret 自动签发,不能由请求指定。credentials 在验证后立即从普通 metadata 分离。
-
 <a id="mmds"></a>
 
 ## MMDS
@@ -1202,8 +1197,7 @@ connected:  最终 node proxy → sandbox backend 已建立且尚未最终 Close
 Worker 在流量锁内同步采样计数、最后归零 BOOTTIME，并显式区分从未有流量与缺样本。
 Master 异步统计不能替代终检。公开 UTC 条件使用历史 UTC/BOOTTIME 可信区间；
 realtime timerfd 在时钟设置时使区间失效，包括两次采样之间的跳变。时钟能力缺失时
-公开时间证明返回不可用；内部 idle 调度保留原 BOOTTIME 锚。路由协议版本 11
-需要协调升级，混合版本拒绝连接。timerfd 的时钟设置取消无法提供中间 UTC 跳变的高水位，
+公开时间证明返回不可用；内部 idle 调度保留原 BOOTTIME 锚。timerfd 的时钟设置取消无法提供中间 UTC 跳变的高水位，
 因此本轮 Master 观察生命周期内公开时间证明保持不可用；等待墙钟追平不能修复历史。
 新的 Proxy Master 进程从新的观察生命周期与保守基线开始；同一 Master 的
 重连或 Worker/RunID 重建不清除该失效标志。内部自动条件继续使用 BOOTTIME。
@@ -1215,49 +1209,6 @@ realtime timerfd 在时钟设置时使区间失效，包括两次采样之间的
 标识。自动暂停日志记录通知延迟、idle 等待、握手/capture 耗时、结果和重试次数，
 不新增 node-link Pause 命令。
 
-`hold` 服务记录业务请求结束后仍在执行的工作数。两种 profile 都返回
-`services.hold`：`parking` 恒为零，`connected` 是业务登记的数量。
-原生统计的 `inflight.connected` 只合计一次 hold；它不占用连接配额，不是 CONNECT
-目标，也不改变物理连接指标。
-
-使用已有鉴权访问 `GET /sandboxes/{id}/traffic/hold` 可读取当前值，沙箱已暂停时也可读。
-`PUT` 正文 `{"value":1,"ifMatch":0}` 表示仅在当前值为零时替换；省略
-`ifMatch` 则直接赋值。写入成功返回 `200 {"value":1}`，条件不符返回 409
-和比较时的实际值。只有 running 沙箱接受写入；生命周期冲突返回 409，不带数值，也不唤醒沙箱。
-
-让 guest 自行登记时，在直接向节点 Create 的 MMDS 配置中显式声明
-`{"routes":[{"path":"/work/hold","type":"hold-traffic"}]}`。取得 metadata token 后：
-
-```sh
-curl -fsS -X PUT -H "X-metadata-token: $TOKEN" -d '1' \
-  'http://169.254.169.254/work/hold?if-match=0'
-```
-
-MMDS 读写使用十进制文本，只有声明了该路径的沙箱可以访问。应用应在最后一条业务连接
-结束前确认登记总数成功，并在结果可交付后再释放最后一项。正数归零会开始新的空闲区间；
-重复写入同值不会重置计时。hold 没有 TTL，残留计数由业务核对。无条件 Pause 仍可执行。
-同一本地记录的 Pause/Resume 和 Reset 保留计数；新记录（含独立 Import）从零开始。
-跨节点接续工作时，应保持一条已接纳的连接，直到目的节点确认重新登记。
-
-**滚动升级：** routesync 仍使用 v11。新 Proxy 注册时声明 `hold_traffic`，支持它的
-Conductor 在 Hello 中确认 `hold_traffic_v1`。没有确认时，Proxy 继续转发，按真实连接
-返回原有服务统计、判定空闲。已经确认支持 hold 的会话里，单条路由缺少 hold 表示活动未知。
-v0.1.14 发布版使用 v11。如果已经部署了强制使用 v12 的 main 中间构建，应同时替换该节点的 Conductor 和 Proxy。
-
-新 Conductor 只在至少注册了一个流量 Proxy，且所有流量 Proxy 均已就绪并支持 hold 时，
-接受新的正数写入或声明 guest hold 路径的 Create。声明 guest 路径还要求至少一个流量 Proxy 订阅
-MMDS。检查以最终沙箱声明为准，包含集群 Create hook 添加的路径。条件不满足时返回 503。普通 Create、Wake 和按连接自动暂停
-仍可用。给旧 Proxy 的 MMDS 声明仅去掉 hold 路径，保留其他路由。旧 Proxy 后来加入不会清除
-已登记的计数；所属调用方仍可通过节点 API 读取，并在沙箱运行时归零。旧统计源无法反映已有正数时，
-节点返回 503。清零后原生统计恢复 200。若旧 Proxy 的物理空闲时间与 hold 释放时间不同，节点会省略
-顶层可选的 `idleSince`；旧 Proxy 的统计缺少物理事件的启动时钟时间，无法确定两者的先后。
-若要把 **Conductor 本身**降级为不识别 hold 的版本，应先完成或交接已登记的工作，
-或者先关闭相应沙箱的空闲自动暂停；旧 Conductor 不会执行新版本保存的计数。
-即使计数已清零，只要有一条路径声明为 `hold-traffic`，v0.1.14 Conductor 就会忽略该沙箱的
-整份自定义 MMDS 路由声明。如果回滚期间还需要其中的其他路径，请将沙箱留在支持 hold 的
-Conductor 上，或在降级前使用 v0.1.14 支持的声明重新创建沙箱。Import 恢复暂停状态的记录及其
-既有声明；新 Conductor 向旧 Proxy 仅下发其中可识别的路径。
-
 物理 service 包括 `forward`、`e2b:envd`、`e2b:code-interpreter`、`exec`。e2b 返回四项,
 bare 使用 forward/exec。协商支持时，两种 profile 均另含 hold。普通 HTTP 和每条 CONNECT/exec 各是一条逻辑 ingress。dial
 成功时在同一 worker-local entry lock 中原子执行 `parking--/connected++`;activation 或 dial
@@ -1265,74 +1216,7 @@ bare 使用 forward/exec。协商支持时，两种 profile 均另含 hold。普
 的最终 `Close` 以 `sync.Once` 结束 connected。token 或 ExecRequest admission 失败不进入
 parking/connected,也不刷新 sandbox activity/`idleSince`。
 
-bare Sandbox 空闲响应示例（不适用的 e2b 上限为零）：
-
-```json
-{
-  "state": "running",
-  "maxInflight": {
-    "total": 128,
-    "forward": 96,
-    "e2b:envd": 0,
-    "e2b:code-interpreter": 0,
-    "exec": 8
-  },
-  "inflight": {
-    "parking": 0,
-    "connected": 0
-  },
-  "idleSince": "2026-08-12T14:03:21.123456789Z",
-  "services": {
-    "hold": {
-      "parking": 0,
-      "connected": 0,
-      "idleSince": "2026-08-12T14:00:00Z"
-    },
-    "forward": {
-      "parking": 0,
-      "connected": 0,
-      "idleSince": "2026-08-12T14:03:21.123456789Z"
-    },
-    "exec": {
-      "parking": 0,
-      "connected": 0,
-      "idleSince": "2026-08-12T14:00:00Z"
-    }
-  },
-  "platform": {
-    "rxPackets": 57,
-    "rxBytes": 5108,
-    "txPackets": 39,
-    "txBytes": 8042
-  },
-  "transit": {
-    "rxPackets": 2,
-    "rxBytes": 196,
-    "txPackets": 3,
-    "txBytes": 294
-  },
-  "egress": {}
-}
-```
-
-`maxInflight` 由 Proxy master 从当前 applied route 的 effective policy 注入,不从 conductor
-Sandbox row 推导;全零对象明确表示 unlimited。worker stats unavailable 时该 API 仍可返回 503,
-但不影响 master route/admission authority 或 Create barrier。
-
-顶层 `idleSince` 仅在 state=running 且所有 inflight 为零时返回;starting/pausing/paused 即使零连接
-也不返回顶层时间。service 的 `idleSince` 也只在该 service 两项为零时出现。接口不返回
-`idle`、`idleForSeconds`、last-open/close、累计连接数、速率、延迟、端口明细或 worker
-身份;`Cache-Control: no-store`.Proxy route 未完成同步,
-RunID/profile/state 不匹配或 worker 集不可信时返回 503。state 参与 conductor→master
-查询身份,避免 Pause 已提交但异步 route view 仍为 running 时返回旧的顶层 `idleSince`。
-
-响应为平铺结构: `state`、`maxInflight`、`inflight`、`idleSince`、`services`、`platform`、`transit` 和 `egress`. Conductor 拥有该原生 API,按照当前 Sandbox 到 switch/port 的绑定组织既有 Proxy 观测与网络计数. `platform` 映射 connector 的 Mgmt RX/TX 包数和字节数,`transit` 映射 Transit RX/TX;两者都采用沙箱视角. 已配置且当前有效的端口返回全部四项无符号整数,包括合法的 0. 没有 attached port 的沙箱仅在 FloatingIP、inner IP 和 port MAC 也都为空时返回空 `platform`/`transit` 对象,表示没有适用的当前观测. 已附着端口要求上述三个身份字段完整;不完整绑定在读取任一来源前返回 503. `egress: {}` 始终表示尚无可发布的 egress 统计,不是观测到零流量. 不发布 per-service 包计数、来源分组或 network API 别名.
-
-`connected` 替代原生 `inflight.egress` 和 `services[*].egress`,保持后端连接已建立至最终 Close 的原有含义. 顶层 `idleSince` 覆盖 Proxy 已接纳的 ingress 和业务登记的 hold;management 监控包不会刷新它,它不对沙箱计算或整个网络空闲作出结论. packets 是包数而非应用请求数;bytes 是观测帧字节而非吞吐速率. management 使用既有端口/management ingress 帧长度;transit 使用封装前或去除外层 GENEVE 头后的帧长度,保留以太网头. 不把不同观测点相加成总流量. 累计计数属于当前 attachment,端口复用后可以重置;API 不建立网络历史.
-
-Conductor 每个 switch 最多批量读取 64 个当前端口,调用 connector Go `Stats(ports)`,不逐沙箱启动 CLI,不维护第二套生命周期权威. 它复用原有 allocation/detach fence;connector 复用 pin 目录共享锁、当前 pinned-map ID 和清零确认标记. 既有 Proxy stats socket 也支持有界批量. 已配置来源读取失败、清零未确认、控制锁占用、结果不完整或绑定变化时,整个读取返回 503,不会用 0 或旧样本伪装完整响应. 公开 API、可信本机 batch 与 conductor extension 共用相同领域读取. Stats 独立于 telemetry,不参与 Create/Resume readiness.
-
-流量采集需要相互匹配的 connector control binary、TC program 和当前 counter-map ABI. 开启采集前需重建旧 PERCPU_ARRAY/64-byte counter map;当前为带锁的 ARRAY/80-byte value. 清零失败仅影响 stats 可用性. switch 生命周期与部署见 [connector 操作说明](https://github.com/kuasar-sandbox/connector/blob/main/docs/vswitch-operations_zh.md).
+[公开流量响应](observability_zh.md#native-stats-api)给出完整 JSON、字段可用条件、`idleSince` 和 503 的含义。Proxy master 从已应用的路由提供实际 `maxInflight`，并维护各 worker 的贡献；Conductor 将该观测和当前端口计数组成公开响应。
 
 每个 worker 使用一条 Unix socketpair 上报:
 
@@ -1365,6 +1249,86 @@ replacement 以新 epoch 发 hello+ready,在 ready 前不开放 stats,并且 wor
 worker 经 socketpair 把绝对状态交给各自 master；conductor 查询一个已准入的当前 Proxy。InplaceRestart 期间通过 `inplaceRestart` 标记实例本地统计不代表完整服务；读取失败仍不可用，不能计为零。
 route SHM 仍是 master 单写,worker 只读,没有 stats 区或 worker 写入;worker 的 mutable admission
 column 只存在于独立 arena,不进入会因 backshift 移动的 route record。
+
+<a id="traffic-hold"></a>
+
+#### 登记后台工作
+
+`hold` 服务记录业务请求结束后仍在执行的工作数。协商成功后，两种 profile 都返回
+`services.hold`：`parking` 恒为零，`connected` 是业务登记的数量。
+原生统计的 `inflight.connected` 只合计一次 hold；它不占用连接配额，不是 CONNECT
+目标，也不改变物理连接指标。
+
+使用已有鉴权访问 `GET /sandboxes/{id}/traffic/hold` 可读取当前值，沙箱已暂停时也可读。
+`PUT` 正文 `{"value":1,"ifMatch":0}` 表示仅在当前值为零时替换；省略
+`ifMatch` 则直接赋值。写入成功返回 `200 {"value":1}`，条件不符返回 409
+和比较时的实际值。只有 running 沙箱接受写入；生命周期冲突返回 409，不带数值，也不唤醒沙箱。
+
+让 guest 自行登记时，在直接向节点 Create 的 MMDS 配置中显式声明
+`{"routes":[{"path":"/work/hold","type":"hold-traffic"}]}`。取得 metadata token 后：
+
+```sh
+curl -fsS -X PUT -H "X-metadata-token: $TOKEN" -d '1' \
+  'http://169.254.169.254/work/hold?if-match=0'
+```
+
+MMDS 读写使用十进制文本，只有声明了该路径的沙箱可以访问。应用应在最后一条业务连接
+结束前确认登记总数成功，并在结果可交付后再释放最后一项。正数归零会开始新的空闲区间；
+重复写入同值不会重置计时。hold 没有 TTL，残留计数由业务核对。无条件 Pause 仍可执行。
+同一本地记录的 Pause/Resume 和 Reset 保留计数；新记录（含独立 Import）从零开始。
+跨节点接续工作时，应保持一条已接纳的连接，直到目的节点确认重新登记。
+
+**升级与能力协商。** 先按[路由协议版本要求](#route-synchronization)配套部署 Conductor 和 Proxy。协议版本匹配后，Proxy 注册时声明 `hold_traffic`，Conductor 在 Hello 中确认 `hold_traffic_v1`。未确认时照常转发，并按物理连接计算统计与空闲。已确认的会话中，单条路由缺少 hold 表示活动未知。
+
+写入新的正数或通过 Create 声明 guest hold 路径时，至少要有一个流量 Proxy 注册，所有已注册的流量 Proxy 都要就绪并支持 hold。声明 guest 路径还要求其中至少一个 Proxy 订阅 MMDS。Conductor 在集群 Create hook 运行后检查最终声明。条件不满足时返回 503。普通 Create、Wake 和基于连接的空闲检测仍可使用。
+
+在版本匹配但未协商 hold 的连接上，Conductor 从 MMDS 声明中过滤 hold 路径，保留其余路径。此类 Proxy 加入后，原有计数仍可通过节点 API 读取，沙箱运行时也可归零。若统计源缺少 hold，而已保存的计数为正或未知，原生统计返回 503。归零之后，若物理连接空闲时间与 hold 释放时间不同，且缺少比较两者所需的启动时钟时间，响应会省略顶层 `idleSince`。
+
+要将整组对等端回滚到不支持 hold 的版本，先完成或交接已登记的工作，也可先关闭受影响沙箱的空闲自动暂停。旧 Conductor 无法执行已保存的计数。v0.1.14 Conductor 会拒绝任何含有 `hold-traffic` 路径的整份自定义 MMDS 声明，清零不会改变声明。回滚期间需要其他自定义路径的沙箱应留在支持 hold 的节点，或在回滚前用旧版支持的声明重建。Import 会保留原声明。
+
+<a id="failure-boundaries"></a>
+
+## 可靠性
+
+- **worker 崩溃**:stats fault先触发旧 worker 终止;master 等 `cmd.Wait` 后才清其 admission
+  column并以新 epoch重启同 index。等待期间 stale-high 只会保守拒绝;其他 worker 继续
+  accept 同一 listener fd,route/Sandbox state和Create barrier均不改变。崩溃 worker 上的已有
+  连接由 kernel 关闭。
+- **master 崩溃**:plugin 租约断开,Create 和 standalone Connect 无法通过路由 barrier,DataEndpoint 也不可用;
+  systemd 重启 master 后重新注册,重建共享表并启动 worker.已运行沙箱本身不受影响.
+- **routesync 断开**:master 指数退避重连;固定数据面共享表沿用原有保留/Bookmark
+  收敛语义,但 MMDS routes/value/service authority 立即清空并返回 503,完整同步 Bookmark
+  前不服务旧 secret 或执行旧 service route。断连同时使尚未返回的 Create 和 standalone Connect barrier 失败;
+  已 ACK并完成 201/200 响应后的断连按正常运行期 availability failure 处理。
+- **standalone Connect**:成功响应等待先行路由更新已应用并获 ACK,使首个请求能在 starting
+  上 parking,而不会选中旧 running 实例。它不等待 VM ready。barrier 失败返回 503,调用方
+  取消会结束等待;两者都不取消已受理的 resume。cluster CmdConnect 保持独立的受理及归属协议。
+- **park / wake**:Lookup 不发送 Wake;通过有效鉴权策略的 Activate 才能对 pausing/paused sid 发 Wake 并等待
+  共享表更新。starting 只 park、不 Wake,变为 paused/Delete 时立即结束;resume ownership 和
+  当前 launch 的状态推进仍由 conductor 执行。
+- **stats stream**:任一 worker stream EOF、超时或协议错误都会停止该 worker;确认退出前
+  traffic GET 返回 503,确认后删除其贡献并等待 replacement ready。Prometheus counter 在
+  master 生命周期内保持单调,worker epoch 更换不会回退。
+- **失败码**:Create/standalone Connect 无可用 proxy route stream,barrier 超时/断连或 route apply
+  失败 = 503;非法 target = 400;exec 的非 CONNECT method = 405;未知/已删除 sid = 404;
+  鉴权失败 = 401;已识别但 profile 不支持的 service = 501;
+  后端/proxy 未注册或不可达 = 502;CONNECT 接受前的 exec route lookup 错误 = 503;ordinary admission 达限 =
+  429 + `max_inflight_reached`;CONNECT 200 后的 exec activation/backend 失败或达限 = generic ctl error。
+
+<a id="worker-lifetime"></a>
+
+### Worker 生命周期与传输取消
+
+Proxy worker 是专用、单次运行的子进程。内置入口及定制 App 在 `Run` 返回后必须退出该进程；它们不是供常驻进程在内部反复重启 worker 的 API。
+
+成功建立的 route SHM 和 admission arena 映射由 worker 进程拥有。`PreparedWorker.Close`
+关闭继承描述符，但不卸载两份映射。优雅停机先等待业务与扩展结束；强制完成时仍可能有
+handler、扩展和 traffic GC 持有引用。进程退出是最终所有权边界，内核统一回收映射。
+构造函数负责清理初始化失败时分配的资源。
+
+这不改变正常请求的清理。请求或完整隧道结束时仍关闭 backend，并恰好释放一次 inflight 贡献。supervisor 仍必须等待进程退出，才清理该 worker 的共享计数和统计贡献：卸载一个进程的映射不会清零其他进程仍使用的共享内存。master route apply 和 Create barrier 不等待 worker 健康或 handler 退出。
+
+流量限制只决定是否接纳新 flow，不决定已接纳 flow 的转发行为。普通 HTTP 请求取消和 HTTP/2 CONNECT stream 取消，无论是否配置有效限制，都关闭对应 backend。HTTP/1 hijacked CONNECT 保持半关闭语义，原 HTTP request context 不是通用的隧道关闭信号。native exec 保持既有 KAT、首帧、CEL、traffic admission 顺序。
 
 <a id="route-synchronization"></a>
 
@@ -1502,9 +1466,7 @@ MMDS token 签名,不等于 route secret values;后者仅经上述可信投影�
 `MaxInflightPatch` 只在 routesync wire 上携带 Sandbox 显式叶子;master 将目标节点
 `proxy.yaml` 默认值与该 patch 合并后,把 fixed effective value 及
 `{admission slot,generation}` 写入 route SHM,不会把 pointer 写入 SHM 或用于 route equality。
-当前内部兼容边界为 routesync version 12、route SHM schema 10、worker bootstrap/config/FD
-protocol version 3，以及 admission arena version 2。这些都是内部 hard cut；协议版本不匹配的
-conductor/proxy/registry/router 或旧 SHM/bootstrap 不兼容且 fail closed。
+Conductor 与订阅端必须匹配 routesync **v12**。接收端在处理路由或命令帧前校验 Hello，其他版本在握手时即被拒绝。Conductor 与 Proxy 需协调升级；同一协议版本内单独协商 `hold_traffic_v1`。本地 route SHM 为 schema 10，worker bootstrap/config/FD 为 v3，admission arena 为 v2。
 
 升级时同时替换 Proxy master 和 workers。master 会重建不兼容的路由映射，并通过 routesync 重新同步。
 主路由记录为 3,112 字节，可容纳最长 799 字节的 [Snapshot TemplateID](sandbox-lifecycle_zh.md#snapshot-runtime-compatibility)。
@@ -1547,55 +1509,7 @@ Hello policy,不广播给 route observer.Proxy master 原子替换 registry,work
   复核成功后才返回 201并启动 launch,因此 201 后的首个合法请求应直接看到 starting并
   parking,不再把正常 route propagation gap 当作 missing。launch 成功广播 running;create
   失败广播保留的 dead 管理 Upsert,resume 失败广播 paused。
-- **envd 鉴权姿态(`mmds.enabled`)**:该开关决定 create 是否给 envd 下发 token、proxy
-  是否寄宿 MMDS 服务——`false` = envd 非 secure、proxy 单闸门(配置强制
-  `proxy.auth=enforce`);`true` = proxy 组件内起 FC MMDS v2、经 `/init` 安装该身份绑定的
-  EnvdAccessToken，使快照扇出沙箱数据面可用。新身份未显式提供 token 时默认生成；
-  保留身份的恢复或迁移不自动轮换它。姿态对比与 MMDS 两段式协议见 node-proxy.md [MMDS](#mmds).
-
-<a id="failure-boundaries"></a>
-
-## 可靠性
-
-- **worker 崩溃**:stats fault先触发旧 worker 终止;master 等 `cmd.Wait` 后才清其 admission
-  column并以新 epoch重启同 index。等待期间 stale-high 只会保守拒绝;其他 worker 继续
-  accept 同一 listener fd,route/Sandbox state和Create barrier均不改变。崩溃 worker 上的已有
-  连接由 kernel 关闭。
-- **master 崩溃**:plugin 租约断开,Create 和 standalone Connect 无法通过路由 barrier,DataEndpoint 也不可用;
-  systemd 重启 master 后重新注册,重建共享表并启动 worker.已运行沙箱本身不受影响.
-- **routesync 断开**:master 指数退避重连;固定数据面共享表沿用原有保留/Bookmark
-  收敛语义,但 MMDS routes/value/service authority 立即清空并返回 503,完整同步 Bookmark
-  前不服务旧 secret 或执行旧 service route。断连同时使尚未返回的 Create 和 standalone Connect barrier 失败;
-  已 ACK并完成 201/200 响应后的断连按正常运行期 availability failure 处理。
-- **standalone Connect**:成功响应等待先行路由更新已应用并获 ACK,使首个请求能在 starting
-  上 parking,而不会选中旧 running 实例。它不等待 VM ready。barrier 失败返回 503,调用方
-  取消会结束等待;两者都不取消已受理的 resume。cluster CmdConnect 保持独立的受理及归属协议。
-- **park / wake**:Lookup 不发送 Wake;通过有效鉴权策略的 Activate 才能对 pausing/paused sid 发 Wake 并等待
-  共享表更新。starting 只 park、不 Wake,变为 paused/Delete 时立即结束;resume ownership 和
-  当前 launch 的状态推进仍由 conductor 执行。
-- **stats stream**:任一 worker stream EOF、超时或协议错误都会停止该 worker;确认退出前
-  traffic GET 返回 503,确认后删除其贡献并等待 replacement ready。Prometheus counter 在
-  master 生命周期内保持单调,worker epoch 更换不会回退。
-- **失败码**:Create/standalone Connect 无可用 proxy route stream,barrier 超时/断连或 route apply
-  失败 = 503;非法 target = 400;exec 的非 CONNECT method = 405;未知/已删除 sid = 404;
-  鉴权失败 = 401;已识别但 profile 不支持的 service = 501;
-  后端/proxy 未注册或不可达 = 502;CONNECT 接受前的 exec route lookup 错误 = 503;ordinary admission 达限 =
-  429 + `max_inflight_reached`;CONNECT 200 后的 exec activation/backend 失败或达限 = generic ctl error。
-
-<a id="worker-lifetime"></a>
-
-### Worker 生命周期与传输取消
-
-Proxy worker 是专用、单次运行的子进程。内置入口及定制 App 在 `Run` 返回后必须退出该进程；它们不是供常驻进程在内部反复重启 worker 的 API。
-
-成功建立的 route SHM 和 admission arena 映射由 worker 进程拥有。`PreparedWorker.Close`
-关闭继承描述符，但不卸载两份映射。优雅停机先等待业务与扩展结束；强制完成时仍可能有
-handler、扩展和 traffic GC 持有引用。进程退出是最终所有权边界，内核统一回收映射。
-构造函数负责清理初始化失败时分配的资源。
-
-这不改变正常请求的清理。请求或完整隧道结束时仍关闭 backend，并恰好释放一次 inflight 贡献。supervisor 仍必须等待进程退出，才清理该 worker 的共享计数和统计贡献：卸载一个进程的映射不会清零其他进程仍使用的共享内存。master route apply 和 Create barrier 不等待 worker 健康或 handler 退出。
-
-流量限制只决定是否接纳新 flow，不决定已接纳 flow 的转发行为。普通 HTTP 请求取消和 HTTP/2 CONNECT stream 取消，无论是否配置有效限制，都关闭对应 backend。HTTP/1 hijacked CONNECT 保持半关闭语义，原 HTTP request context 不是通用的隧道关闭信号。native exec 保持既有 KAT、首帧、CEL、traffic admission 顺序。
+- **客户端响应与 guest 初始化。** e2b Create 响应会向客户端返回 `envdAccessToken` 和 `trafficAccessToken`。开启 `mmds.enabled` 时，Proxy 提供 FC MMDS v2，Conductor 经 `/init` 把该身份的 envd token 交给 guest。关闭时 guest envd 以非 secure 模式运行，节点必须配置 `proxy.auth=enforce`，由 Proxy 执行数据面鉴权。新身份默认生成 token，保留身份的恢复或迁移沿用已绑定的值。详见 [MMDS](#mmds)。
 
 <a id="performance"></a>
 

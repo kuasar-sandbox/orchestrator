@@ -6,7 +6,7 @@
 
 Configure client access, tenant credentials, native exec and forwarding; then operate the node Proxy. The final sections specify route synchronization and admission internals. Sandbox state transitions remain in [Sandbox lifecycle](sandbox-lifecycle.md), cluster ingress in [cluster](cluster.md), and custom applications in [extensions](extensions.md).
 
-**Read by task:** [SDK access](#sdk-configuration) · [Credentials](#credential-model) · [Exec sessions](#exec-session-api) · [Configure](#proxy-configuration) · [Deploy](#deployment) · [MMDS](#mmds) · [Traffic admission](#admission) · [Route protocol](#route-synchronization)
+[Verify a new deployment](#connect-a-client) · [Choose a credential by target](#authorization) · [Deploy](#deployment) · [Inspect readiness](#readiness) · [Handle failures](#failure-boundaries) · [Traffic admission](#admission) · [Route protocol and upgrades](#route-synchronization)
 
 <a id="connect-a-client"></a>
 
@@ -22,7 +22,7 @@ Obtain a tenant API key and a canonical TemplateID from a completed Build. Choos
 
 Read the actual installed listener values; ports are deployment choices. The main project's node-infra layout uses API 3000 and data 3001. A component Proxy example may use another data port. Remove stale endpoint overrides when switching deployments.
 
-For a standalone node, export the chosen settings and `TEMPLATE_ID`, then run:
+**Verify a new deployment.** This standalone check creates a temporary sandbox, runs a command, writes and reads a test file, then deletes that sandbox. Export the chosen settings and `TEMPLATE_ID` first. For an existing sandbox, use its original SandboxID in the [read-only diagnostic procedure](observability.md#inspect-existing-object).
 
 ```python
 import os
@@ -96,7 +96,7 @@ the live telemetry registration's separate API UDS, not Proxy StatsSocket.
 - Production TLS uses `E2B_DOMAIN` and `E2B_API_KEY`; development can use HTTP/h2c `E2B_API_URL` and `E2B_SANDBOX_URL` for the separate control and data listeners. At cluster Router ingress, only the exact Host `api.<configured domain>` (after stripping the port) selects the control plane, not arbitrary `api.*` hosts. Direct access to the Conductor control listener, including a development `E2B_API_URL`, has no such Host requirement: its API mux routes by method and path, and does not forward sandbox data.
 - API keys are `e2b_` plus 72 hex digits, 76 characters total. SDK syntax checking uses `/^e2b_[0-9a-f]+$/`; server separately checks MAC ([Credentials and ownership: encrypted APISecret/ManifestKey pairs](#credential-model)).
 - Envd is built from `packages/envd` in the `e2b-dev/runtime` source tarball. `guest-runtime/native-deps/Makefile` pins `ENVD_TARBALL` to tag `2026.22` with its matching `ENVD_TARBALL_SHA256`; these are source inputs, not a prebuilt envd download. The recorded SDK compatibility baseline is JavaScript e2b 2.27.x and Python 2.25.x; this is not a claim about every later version.
-- X-Access-Token carries envdAccessToken. Secure Sandbox behavior is enabled by default from SDK v2.0.0, which attaches it to data requests.
+- For envd requests, the SDK sends `envdAccessToken` in `X-Access-Token`. For a forwarded port or native exec, select the matching token from the [target and credential table](#authorization).
 - Internal Proxy/observer frames, messages and compatibility versions are defined in the [route synchronization contract](#route-synchronization); they are separate from SDK compatibility.
 
 <a id="data-protocols"></a>
@@ -125,6 +125,50 @@ Authority port 443 is a transport placeholder, not a guest port. Even an accompa
 Legacy data routing parses `(sid,port)` from `Host` (`<port>-<sid>.<domain>`) or `E2b-Sandbox-Id`/`E2b-Sandbox-Port`. For e2b, ports 49983/49999 authenticate with EnvdAccessToken and dial sandbox-ctl `--connect` host UDS endpoints for envd/CI. For bare, these numbers are ordinary legal ports: ForwardAccessToken authorizes `floatingip:port`. CONNECT may explicitly carry `E2b-Sandbox-Service: forward|e2b:envd|e2b:code-interpreter|exec`; this is the authoritative backend selector. Ordinary HTTP otherwise uses legacy routing, but explicitly naming `exec` returns 405. Native exec uses an explicitly minted ExecAccessToken, verifies KAT before any resume side effects and ultimately reaches `<RunRoot>/sandboxes/<NodeSandboxID>/ctl.sock`.
 
 TrafficAccessToken is for external gateways/e2b data components; node's platform layer does not consume it. Authorized requests to paused sandboxes trigger automatic resume through the shared launch owner ([Lifecycle and state machine](sandbox-lifecycle.md#state-and-ownership)). Independent Proxy is the sole node data plane; see [node-proxy.md](node-proxy.md). In a cluster, Router maps the stable public SandboxID to current NodeSandboxID, injects `E2b-Sandbox-Id` and `X-Access-Token`, and forwards to node Proxy ([cluster.md](cluster.md#client-access)).
+
+<a id="authorization"></a>
+
+## Data-plane authentication
+
+Select the credential for the request target. Ordinary requests follow the node’s configured authentication mode. Native exec always verifies the KAT. The signed-file exception is described below.
+
+| Target | Client credential |
+| --- | --- |
+| e2b ports 49983/49999 or explicit `e2b:envd` / `e2b:code-interpreter` | Create response’s `envdAccessToken` in `X-Access-Token` |
+| Any bare legacy port, other e2b legacy ports, or explicit `forward` | Create response’s `forwardAccessToken` in `X-Access-Token` |
+| `exec` CONNECT | `execAccessToken` from `POST /sandboxes/{id}/exec-sessions` in `X-Access-Token`, bound to StableID with `aud=exec` |
+
+External gateways or E2B data components can consume `trafficAccessToken`. The node Proxy verifies the credentials listed above for the corresponding paths.
+
+EnvdAccessToken is opaque. ForwardAccessToken is a deterministic `kat1` signed by ServiceSecret, bound to `StableID` with `aud=forward`, not an opaque envd token. For ordinary requests, the node compares the supplied token with the target's expected token from the trusted route, subject to the modes below and the legacy signed-file exception. Exec independently validates its KAT format, signature, SID, audience, and optional expiry, then authorizes the first ExecRequest.
+
+`auth` / policy `auth_mode`:
+
+| Mode | Behavior |
+|---|---|
+| `enforce` | A mismatch returns 401 |
+| `log` | Log mismatches but allow forwarding |
+| `off` | Skip validation |
+
+This table applies only to ordinary data traffic. Exec always enforces authentication, regardless of `auth_mode`. The node uses its own effective policy; router `enforce` does not change it. In node `log`/`off`, invalid ordinary credentials can pass into parking, activation, and backend dial.
+
+For e2b legacy 49983 `GET/POST /files` without `X-Access-Token`, the node can verify envd's signature query with EnvdAccessToken. In `enforce`, the proxy verifies before forwarding, and envd independently verifies the same original request. A nonempty wrong `X-Access-Token` never falls back to a signature. These checks follow the ordinary node policy: `log` can forward a mismatch and `off` skips verification. Explicit logical services and bare port 49983 do not inherit the legacy signed-file exception.
+
+<a id="request-credentials"></a>
+
+### Create credential overrides
+
+Credential overrides likewise have two entries:
+
+```http
+X-Kuasar-Sandbox-Credentials: {"service_secret":"<64 lowercase hex>","envd_access_token":"...","traffic_access_token":"..."}
+```
+
+```json
+{"metadata":{"kuasar-sandbox.credentials":"{...}"}}
+```
+
+A complete Header credentials object overrides metadata wholesale. Only service_secret/envd_access_token/traffic_access_token are allowed; unknown/duplicate/null/nonstring/trailing values fail. Bare rejects Envd/Traffic override with 400. Each opaque token must be valid UTF-8 and at most 256 bytes. Absent ServiceSecret derives from APISecret and StableID(); Forward token is always generated from final ServiceSecret and cannot be caller-supplied. Credentials are removed from ordinary metadata immediately after validation.
 
 <a id="credential-model"></a>
 
@@ -284,7 +328,7 @@ This is the independent data-plane master, deployed separately on the conductor'
 node-ctl proxy serve --config /etc/node-ctl/proxy.yaml
 ```
 
-`proxy.yaml` configures process endpoints/bootstrap policy: `config_socket`, `data_listen`, `proxy_netns`, `stats_socket`, `shm_path`, `workers`, `tls`, `auth` and `park_timeout`. Only conductor configures MMDS listening and the service registry. Master registers once on the plugin plane, receives MMDS policy in the handshake, maintains the shared route view and passes the sole Data listener FD to workers. See [node-proxy.md](node-proxy.md) [Proxy command and configuration](#proxy-configuration) and [Forwarding paths](#transfers); conductor and Proxy must be deployed together.
+`proxy.yaml` configures the process endpoints and bootstrap policy. Conductor owns the MMDS policy and service registry. The master registers on the plugin plane, receives the policy in the handshake and maintains the shared route view. Each worker inherits the Data listener FD and, when MMDS is enabled, a separate MMDS listener FD. See [named listeners and systemd deployment](#listener-ownership) for installation and FD ownership.
 
 <a id="conductor-access-configuration"></a>
 
@@ -670,47 +714,6 @@ there is no second WebSocket implementation or replay of the inner request.
 No new configuration, extension API, frame processing, or HTTP/2 extended CONNECT
 is introduced.
 
-<a id="authorization"></a>
-
-## Data-plane authentication
-
-All data-plane requests use `X-Access-Token`, with the expected value selected by target:
-
-- e2b legacy ports 49983/49999 and explicit `e2b:envd` / `e2b:code-interpreter` use the create response's `envdAccessToken`.
-- Every bare legacy port, other e2b legacy ports, and explicit `forward` use `forwardAccessToken`.
-- `trafficAccessToken` is for verification by external gateways and e2b data-plane components; the node proxy does not consume it.
-- `exec` accepts only a `kat1` ExecAccessToken directly HMAC-signed with ServiceSecret, bound to `StableID`, with `aud=exec`. Envd/Forward/Traffic tokens cannot replace it.
-
-EnvdAccessToken is opaque. ForwardAccessToken is a deterministic `kat1` signed by ServiceSecret, bound to `StableID` with `aud=forward`, not an opaque envd token. For ordinary requests, the node compares the supplied token with the target's expected token from the trusted route, subject to the modes below and the legacy signed-file exception. Exec independently validates its KAT format, signature, SID, audience, and optional expiry, then authorizes the first ExecRequest.
-
-`auth` / policy `auth_mode`:
-
-| Mode | Behavior |
-|---|---|
-| `enforce` | A mismatch returns 401 |
-| `log` | Log mismatches but allow forwarding |
-| `off` | Skip validation |
-
-This table applies only to ordinary data traffic. Exec always enforces authentication, regardless of `auth_mode`. The node uses its own effective policy; router `enforce` does not change it. In node `log`/`off`, invalid ordinary credentials can pass into parking, activation, and backend dial.
-
-For e2b legacy 49983 `GET/POST /files` without `X-Access-Token`, the node can verify envd's signature query with EnvdAccessToken. In `enforce`, the proxy verifies before forwarding, and envd independently verifies the same original request. A nonempty wrong `X-Access-Token` never falls back to a signature. These checks follow the ordinary node policy: `log` can forward a mismatch and `off` skips verification. Explicit logical services and bare port 49983 do not inherit the legacy signed-file exception.
-
-<a id="request-credentials"></a>
-
-### Create credential overrides
-
-Credential overrides likewise have two entries:
-
-```http
-X-Kuasar-Sandbox-Credentials: {"service_secret":"<64 lowercase hex>","envd_access_token":"...","traffic_access_token":"..."}
-```
-
-```json
-{"metadata":{"kuasar-sandbox.credentials":"{...}"}}
-```
-
-A complete Header credentials object overrides metadata wholesale. Only service_secret/envd_access_token/traffic_access_token are allowed; unknown/duplicate/null/nonstring/trailing values fail. Bare rejects Envd/Traffic override with 400. Each opaque token must be valid UTF-8 and at most 256 bytes. Absent ServiceSecret derives from APISecret and StableID(); Forward token is always generated from final ServiceSecret and cannot be caller-supplied. Credentials are removed from ordinary metadata immediately after validation.
-
 <a id="mmds"></a>
 
 ## MMDS
@@ -916,8 +919,7 @@ The Master never substitutes its asynchronous counters for this final check.
 Public UTC thresholds use a historical UTC/BOOTTIME interval; realtime timerfd
 cancellation invalidates proof across clock steps, including steps between
 periodic samples. Missing clock support fails public time proof closed. Internal
-idle scheduling retains the original BOOTTIME anchor. Route protocol version 11
-requires coordinated upgrades and rejects mixed peers. A timerfd clock-set cancellation cannot reveal an intermediate UTC excursion,
+idle scheduling retains the original BOOTTIME anchor. A timerfd clock-set cancellation cannot reveal an intermediate UTC excursion,
 so public time proof remains unavailable for that Master observation lifetime;
 waiting for wall time to catch up does not repair it. A new Proxy Master process
 starts a new conservative observation lifetime and baseline; reconnecting or
@@ -934,7 +936,37 @@ Conductor restart. The policy is heap-only route data, not part of SHM activatio
 identity. Automatic Pause logs receipt lag, idle wait, handshake/capture duration,
 result and retry count for diagnosis; it creates no node-link Pause command.
 
-The `hold` traffic service counts unfinished work that outlives its request. Both
+The physical services are `forward`, `e2b:envd`, `e2b:code-interpreter`, and `exec`. e2b uses all four; bare uses forward/exec. Both profiles also report hold when negotiated. Each ordinary HTTP request and each CONNECT/exec tunnel counts as one logical ingress. Successful dial atomically performs `parking--/connected++` under the same worker-local entry lock. Activation/dial failure only ends parking. `CloseWrite` propagates half-close without ending connected; only the tracked backend's final `Close`, guarded by `sync.Once`, ends connected. Token or ExecRequest rejection does not enter parking/connected or refresh sandbox activity/`idleSince`.
+
+The [public traffic response](observability.md#native-stats-api) documents the JSON, field availability, `idleSince` and 503 responses. The Proxy master supplies effective `maxInflight` from its applied route and keeps each worker’s contribution. Conductor combines that observation with the current port counters.
+
+Each worker reports through one Unix socketpair:
+
+```text
+worker hot path
+  update sharded local absolute state + revision
+  mark SID/counter dirty + nonblocking notify
+        │
+        ▼ async single sender
+[4-byte LE length][JSON hello/ready/update/remove/goodbye]
+        │ absolute Prometheus counters + absolute per-SID traffic
+        ▼
+master: workerID/epoch/sequence/contribution → per-SID aggregate cache
+        ├─ counter absolute delta → existing metrics.M
+        └─ stats UDS batchGet → conductor public GET
+```
+
+The hot path never writes the socket. One sender may coalesce arbitrary intermediate changes and clears dirty only if revision has not changed again after a successful write. Coalesced notifications and backpressure therefore cannot lose final absolute state. Frames have a 1 MiB limit plus bounds on SID/counter counts and identifier lengths. Within an epoch, backward/skipped sequence numbers, sequence reuse with different content, counter regression/omission, and malformed frames are protocol errors.
+
+Master queries read a continuously maintained aggregate cache, without GET-time fan-out to workers. It compares `idleSince` using Linux boottime and emits only UTC wall time. The effective timestamp is the maximum of worker idle time, the trust start of the current master/worker set, and the first observation of current RunID as running. A disconnected worker stats stream immediately starts a 503 window and terminates that worker. Only after `Wait` confirms exit and kernel closure of backend FDs does the master remove all of its contributions. A replacement sends hello+ready with a new epoch. Stats remains unavailable until ready, and the worker starts serving data listeners only after stats readiness.
+
+Workers send absolute state to their master over socketpairs; the conductor queries one live admitted Proxy. During InplaceRestart, `inplaceRestart` marks its instance-local statistics as incomplete service traffic. Failed reads remain unavailable and do not count as zero. Route SHM remains master-write/worker-read-only, without a stats area or worker writes. Mutable worker admission columns exist only in the separate arena, never in route records that can move during backshift.
+
+<a id="traffic-hold"></a>
+
+#### Report background work
+
+The `hold` traffic service counts unfinished work that outlives its request. When negotiated, both
 profiles expose it in `services.hold`: `parking` is zero and `connected` is the
 reported count. Native `inflight.connected` includes it once. It does not use
 a connection slot, select a CONNECT target, or change physical connection metrics.
@@ -965,123 +997,54 @@ retain the value; a new local row (including Import) starts at zero. To continue
 work across nodes, keep an admitted connection until the destination confirms
 the new count.
 
-**Rolling upgrades:** routesync remains v11. A new Proxy requests
-`hold_traffic` when it registers and a supporting Conductor confirms
-`hold_traffic_v1` in Hello. Without confirmation, the Proxy forwards traffic,
-reports physical services and uses the original connection-based idle policy.
-A missing hold on a route in a *confirmed* session means activity is unknown.
-The v0.1.14 release uses v11. If you deployed an intermediate main build that
-requires v12, replace that Conductor and its Proxies together.
+**Upgrade and capability negotiation.** First deploy matching Conductor and Proxy binaries under the [route protocol version requirement](#route-synchronization). After the protocol version matches, Proxy requests `hold_traffic` at registration and Conductor confirms `hold_traffic_v1` in Hello. Without confirmation, Proxy forwards and uses physical connections for service statistics and idle detection. A missing hold on a route in a confirmed session means activity is unknown.
 
-A new Conductor accepts a new positive count or a Create that declares a guest
-hold path only when at least one traffic Proxy is registered and all such peers
-are ready and support hold. For a guest path, at least one of these Proxies must
-also subscribe to MMDS. This applies to the final sandbox declaration, including
-paths added by a cluster Create hook. Otherwise the operation returns 503. Ordinary Create, Wake,
-and connection-based idle still work. Legacy proxies receive their familiar
-MMDS routes; only the hold path is omitted. A legacy Proxy joining later cannot
-erase a confirmed count. The owner can still read it and, while the sandbox is
-running, clear it through the node API. If a legacy statistics source would
-report an active hold as idle, the node returns 503. After release, native
-stats return 200. If the legacy Proxy reports a different wall time for physical
-idle, the node omits the optional top-level `idleSince`: v11 does not provide
-the physical boot-clock timestamp needed to order those two events.
-Before downgrading the
-**Conductor** itself to a build without hold, finish or hand off outstanding
-work, or disable idle auto-pause for the affected sandboxes. The old authority
-cannot enforce a count saved by its replacement. A v0.1.14 Conductor also
-rejects an entire sandbox MMDS declaration if any path has type
-`hold-traffic`. Clearing the count leaves that declaration in place. If a
-sandbox needs its other custom MMDS paths during rollback, keep it on a
-hold-aware Conductor or recreate it with a v0.1.14-compatible declaration
-before the downgrade. Import restores a paused row and its existing paths;
-on a new Conductor a legacy Proxy receives only the compatible paths.
+To accept a new positive count or a Create with a guest hold path, Conductor requires at least one registered traffic Proxy. All registered traffic Proxies must be ready and support hold. A guest path also requires at least one of them to subscribe to MMDS. Conductor checks the final declaration after the cluster Create hook. An unmet requirement returns 503. Ordinary Create, Wake and connection-based idle detection remain available.
 
-The physical services are `forward`, `e2b:envd`, `e2b:code-interpreter`, and `exec`. e2b uses all four; bare uses forward/exec. Both profiles also report hold when negotiated. Each ordinary HTTP request and each CONNECT/exec tunnel counts as one logical ingress. Successful dial atomically performs `parking--/connected++` under the same worker-local entry lock. Activation/dial failure only ends parking. `CloseWrite` propagates half-close without ending connected; only the tracked backend's final `Close`, guarded by `sync.Once`, ends connected. Token or ExecRequest rejection does not enter parking/connected or refresh sandbox activity/`idleSince`.
+Over a matching session without hold, Conductor projects the other declared MMDS paths and omits the hold path. A Proxy joining on such a session leaves the saved count intact. The owner can read it through the node API and clear it while the sandbox is running. If a statistics source omits hold and the saved count is positive or unknown, native stats return 503. After release, if the physical idle time differs from the hold release time and their boot-clock ordering is unavailable, the response omits the top-level `idleSince`.
 
-Example idle response for a bare sandbox (inapplicable e2b limits are zero):
+Before rolling back the peers together to a version without hold support, finish or hand off outstanding work, or disable idle auto-pause for the affected sandboxes. The older Conductor cannot enforce the saved count. A v0.1.14 Conductor rejects an entire custom MMDS declaration containing a `hold-traffic` path, even after the count is cleared. If other custom paths must remain available during rollback, keep the sandbox on a hold-aware node or recreate it with a compatible declaration before downgrading. Import retains the original declaration.
 
-```json
-{
-  "state": "running",
-  "maxInflight": {
-    "total": 128,
-    "forward": 96,
-    "e2b:envd": 0,
-    "e2b:code-interpreter": 0,
-    "exec": 8
-  },
-  "inflight": {
-    "parking": 0,
-    "connected": 0
-  },
-  "idleSince": "2026-08-12T14:03:21.123456789Z",
-  "services": {
-    "hold": {
-      "parking": 0,
-      "connected": 0,
-      "idleSince": "2026-08-12T14:00:00Z"
-    },
-    "forward": {
-      "parking": 0,
-      "connected": 0,
-      "idleSince": "2026-08-12T14:03:21.123456789Z"
-    },
-    "exec": {
-      "parking": 0,
-      "connected": 0,
-      "idleSince": "2026-08-12T14:00:00Z"
-    }
-  },
-  "platform": {
-    "rxPackets": 57,
-    "rxBytes": 5108,
-    "txPackets": 39,
-    "txBytes": 8042
-  },
-  "transit": {
-    "rxPackets": 2,
-    "rxBytes": 196,
-    "txPackets": 3,
-    "txBytes": 294
-  },
-  "egress": {}
-}
-```
+<a id="failure-boundaries"></a>
 
-The Proxy master injects `maxInflight` from the current applied route's effective policy, not the conductor Sandbox row. An all-zero object explicitly means unlimited. Unavailable worker stats can still make this API return 503, without affecting master route/admission authority or the Create barrier.
+## Reliability
 
-Top-level `idleSince` appears only for state=running with all inflight counts zero. Starting/pausing/paused omits it even with zero connections. A service's `idleSince` likewise appears only when both of its counts are zero. The API returns no `idle`, `idleForSeconds`, last-open/close, cumulative connection counts, rates, latency, port breakdown, or worker identity, and sets `Cache-Control: no-store`. Unsynchronized Proxy routes, RunID/profile/state mismatches, or an untrusted worker set return 503. State participates in the conductor→master query identity, preventing a stale top-level `idleSince` after Pause commits while the asynchronous route view still says running.
+- **Worker crash:** a stats fault first terminates the old worker. The master waits for `cmd.Wait`, clears its admission column, and restarts the same index with a new epoch. Stale-high counts only conservatively reject while waiting. Other workers keep accepting on the same listener FD. Routes, sandbox state, and Create barriers do not change. The kernel closes existing connections on the crashed worker.
+- **Master crash:** the plugin lease disconnects, Create and standalone Connect cannot pass their route barriers, and DataEndpoint becomes unavailable. systemd restart registers a new master, rebuilds shared tables, and starts workers. Already running sandboxes themselves are unaffected.
+- **routesync disconnect:** the master reconnects with exponential backoff. Fixed data-plane routes retain their existing retention/Bookmark convergence semantics, but MMDS route/value/service authority clears immediately and returns 503. Old secrets and service routes are not served before a full-sync Bookmark. Disconnect also fails pending Create and standalone Connect barriers. A disconnect after ACK and a completed 201/200 response is an ordinary runtime availability failure.
+- **Standalone Connect:** success waits for preceding route updates to be applied and acknowledged, so the first request can park on Starting instead of selecting the old running incarnation. It does not wait for VM readiness. Barrier failure returns 503 and caller cancellation ends the wait; neither cancels an already accepted resume. Cluster CmdConnect retains its separate acceptance/ownership protocol.
+- **Park/wake:** Lookup sends no Wake. Only Activate admitted by the effective authentication policy may wake a pausing/paused SID and wait for shared-table updates. Starting only parks, never wakes; paused/Delete immediately ends that wait. Resume ownership and current-launch progression remain with the conductor.
+- **Stats stream:** EOF, timeout, or protocol error on any worker stream stops that worker. Traffic GET returns 503 until confirmed exit; then contributions are removed and readiness waits for the replacement. Prometheus counters remain monotone throughout the master's lifetime and do not regress on worker epoch changes.
+- **Failure codes:** unavailable Create/standalone Connect proxy stream, barrier timeout/disconnect, or route-apply failure = 503; invalid target = 400; non-CONNECT exec = 405; unknown/deleted SID = 404; rejected authentication = 401; recognized service unsupported by the profile = 501; unregistered/unreachable backend or proxy = 502; exec route lookup error before CONNECT acceptance = 503; ordinary admission exhaustion = 429 plus `max_inflight_reached`; exec activation/backend failure or exhaustion after CONNECT 200 = generic ctl error.
 
-The response is flat: `state`, `maxInflight`, `inflight`, `idleSince`, `services`, `platform`, `transit`, and `egress`. Conductor owns this native API and composes the existing Proxy observation with the current Sandbox-to-switch/port binding. `platform` maps connector Mgmt RX/TX packets/bytes; `transit` maps Transit RX/TX. Both use the sandbox viewpoint. Each configured current port supplies all four unsigned integer counters, including valid zero. A sandbox without an attached port has empty `platform`/`transit` objects only when its FloatingIP, inner IP and port MAC are also absent, meaning no applicable current observation. An attached port requires all three identity fields; a partial binding returns 503 before querying either source. `egress: {}` always means no publishable egress statistics; it does not mean observed zero traffic. There are no per-service packet counters, source groups or network API alias.
+<a id="worker-lifetime"></a>
 
-`connected` replaces the former native `inflight.egress` and `services[*].egress`, preserving the established-backend-until-final-Close meaning. Top-level `idleSince` covers admitted Proxy ingress and declared hold activity; management monitoring packets do not refresh it and it makes no claim about sandbox computation or network idleness. Packets are packet counts, not application request counts; bytes are observed frame bytes, not throughput. Management uses the existing port/management ingress frame length; transit uses the frame before encapsulation or after removal of outer GENEVE headers, retaining Ethernet. Different observation points are not added into a traffic total. The cumulative counters belong to the current attachment and can reset on reuse; the API creates no network history.
+### Worker lifetime and transport cancellation
 
-Conductor batches at most 64 current ports per switch through connector's Go `Stats(ports)` API, with no per-sandbox CLI processes or second lifecycle authority. It reuses its allocation/detach fence; connector reuses the pin-directory shared lock, current pinned-map ID and reset-confirmation flag. The existing Proxy stats socket also accepts a bounded batch. Configured-source read errors, unconfirmed reset, control contention, incomplete results or changed bindings return 503 for the whole read, never zero or an older complete-looking response. The same domain reads serve the public API, trusted local batch and conductor extension. Stats remains available independently of telemetry and does not participate in Create/Resume readiness.
+A Proxy worker is a dedicated one-shot subprocess. The built-in and custom App
+entry points must exit that process after `Run` returns; they are not an API for
+restarting workers inside an otherwise long-lived process.
 
-Traffic collection requires the matching connector control binary, TC programs and current counter-map ABI. Recreate older PERCPU_ARRAY/64-byte counter maps before enabling collection; the current map is a locked ARRAY/80-byte value. A failed reset affects stats availability only. See [connector operations](https://github.com/kuasar-sandbox/connector/blob/main/docs/vswitch-operations.md) for switch lifecycle and deployment.
+Successful route SHM and admission arena mappings belong to the worker process.
+`PreparedWorker.Close` closes inherited descriptors but does not unmap either
+mapping. Existing handlers, extensions and traffic GC may still hold references
+when a forced `Run` completion returns. Graceful draining waits for business and
+extension completion first; process exit remains the final mapping ownership
+boundary. The kernel reclaims mappings when the subprocess exits. Constructors release their own resources if initialization fails.
 
-Each worker reports through one Unix socketpair:
+This does not change normal request cleanup. A finished request or complete tunnel
+still closes its backend and releases its inflight contribution exactly once.
+The supervisor must still wait for process exit before clearing that worker's
+shared counters and stats contribution: unmapping a process does not zero shared
+memory used by surviving processes. Master route apply and Create barriers do not
+wait for worker health or handler shutdown.
 
-```text
-worker hot path
-  update sharded local absolute state + revision
-  mark SID/counter dirty + nonblocking notify
-        │
-        ▼ async single sender
-[4-byte LE length][JSON hello/ready/update/remove/goodbye]
-        │ absolute Prometheus counters + absolute per-SID traffic
-        ▼
-master: workerID/epoch/sequence/contribution → per-SID aggregate cache
-        ├─ counter absolute delta → existing metrics.M
-        └─ stats UDS batchGet → conductor public GET
-```
-
-The hot path never writes the socket. One sender may coalesce arbitrary intermediate changes and clears dirty only if revision has not changed again after a successful write. Coalesced notifications and backpressure therefore cannot lose final absolute state. Frames have a 1 MiB limit plus bounds on SID/counter counts and identifier lengths. Within an epoch, backward/skipped sequence numbers, sequence reuse with different content, counter regression/omission, and malformed frames are protocol errors.
-
-Master queries read a continuously maintained aggregate cache, without GET-time fan-out to workers. It compares `idleSince` using Linux boottime and emits only UTC wall time. The effective timestamp is the maximum of worker idle time, the trust start of the current master/worker set, and the first observation of current RunID as running. A disconnected worker stats stream immediately starts a 503 window and terminates that worker. Only after `Wait` confirms exit and kernel closure of backend FDs does the master remove all of its contributions. A replacement sends hello+ready with a new epoch. Stats remains unavailable until ready, and the worker starts serving data listeners only after stats readiness.
-
-Workers send absolute state to their master over socketpairs; the conductor queries one live admitted Proxy. During InplaceRestart, `inplaceRestart` marks its instance-local statistics as incomplete service traffic. Failed reads remain unavailable and do not count as zero. Route SHM remains master-write/worker-read-only, without a stats area or worker writes. Mutable worker admission columns exist only in the separate arena, never in route records that can move during backshift.
+Traffic limits decide whether a new flow is admitted, not how an admitted flow
+is transported. Ordinary HTTP cancellation and HTTP/2 CONNECT stream cancellation
+close the associated backend with or without an effective limit. HTTP/1 hijacked
+CONNECT retains half-close semantics; its original HTTP request context is not a
+universal tunnel-close signal. Native exec keeps its existing KAT / first-frame /
+CEL / traffic-admission ordering.
 
 <a id="route-synchronization"></a>
 
@@ -1158,7 +1121,7 @@ On a dead or deleting Upsert, the Proxy removes the primary route, admission bin
 
 Protected `RouteEntry` states are `starting|running|pausing|paused|dead|deleting`. Entries explicitly carry `StableID`, `APISecret`, `APISecretFingerprint`, `ManifestKeyFingerprint`, `ServiceSecret`, `EnvdAccessToken`, `TrafficAccessToken`, and `ForwardAccessToken`. Raw ManifestKey never enters routes. Node forwarding selects only EnvdAccessToken or ForwardAccessToken for its target. TrafficAccessToken is projected in the protected view for external gateways and e2b data-plane components, but the node platform layer does not consume it. `StableID + ServiceSecret` verifies exec KATs; shared-table keys and local run directories still use NodeSandboxID exclusively. Existing `MmdsSecret` independently signs MMDS tokens and is not a route secret value; route secret values enter only the master's heap through the trusted projection described above.
 
-On the routesync wire, `MaxInflightPatch` carries only explicit sandbox leaves. The master merges it with destination-node `proxy.yaml` defaults and writes fixed effective values plus `{admission slot,generation}` into route SHM. Pointers enter neither SHM nor route equality. Current internal boundaries are routesync version 12, route SHM schema 10, worker bootstrap/config/FD protocol version 3, and admission arena version 2. These are hard compatibility cuts: mismatched conductor/proxy/registry/router protocol versions or old SHM/bootstrap formats fail closed.
+On the routesync wire, `MaxInflightPatch` carries only explicit sandbox leaves. The master merges it with destination-node `proxy.yaml` defaults and writes fixed effective values plus `{admission slot,generation}` into route SHM. Pointers enter neither SHM nor route equality. Conductor and its subscribers require routesync **v12**. Each recipient validates Hello before processing route or command frames and rejects other versions. Upgrade Conductor and Proxy together; `hold_traffic_v1` is negotiated separately within a matching session. Locally, the route SHM uses schema 10, worker bootstrap/config/FD uses v3, and the admission arena uses v2.
 
 Upgrade the Proxy master and workers together. The master recreates incompatible route mappings and resynchronizes them through routesync. Each primary record occupies 3,112 bytes and can carry the 799-byte [Snapshot TemplateID](sandbox-lifecycle.md#snapshot-runtime-compatibility). At the default 65,536 slots, upgrading from 2,664-byte records adds 28 MiB of mapped space. Resident memory depends on usage.
 
@@ -1176,48 +1139,7 @@ Server-side projection precedes broadcast. Trusted MMDS proxies receive mmds_rou
 
 - **Auto-resume launch owner:** requests reaching paused Sandboxes send routesync Wake upstream. Connect, Proxy Wake, ExecSession and other launch entries for one SID share one attempt ([Lifecycle and state machine](sandbox-lifecycle.md#state-and-ownership)).
 - **Starting projection:** broadcast immediately after durable insertion of `starting,run_id=""`, before any FloatingIP or usable endpoint exists. Publish enriched starting after network ownership is durably CAS-written and YAML/ready.sock are prepared, allowing Proxy MMDS to support envd /init. Starting permits neither ordinary data access nor Wake. Each Create follows its initial Upsert with an ordered route barrier. Master validates and merges node defaults with explicit patches, then transactionally publishes admission bindings and route SHM before ACK. The barrier does not wait for worker readiness, statistics or a healthy-worker count: successful master apply can ACK with no serving workers. Admission/route apply failure neither ACKs nor leaves half-published state. Only successful apply+ACK and a lease recheck permit 201 and launch. Thus the first valid request after 201 should see starting and park, without treating the normal propagation gap as missing. Launch success broadcasts running; failed Create broadcasts retained dead, while failed Resume broadcasts paused.
-- **Envd authentication posture (`mmds.enabled`):** determines whether Create supplies an envd token and Proxy hosts MMDS. False means non-secure envd and one proxy gate, with `proxy.auth=enforce` required. True enables FC MMDS v2 inside Proxy and installs the identity-bound EnvdAccessToken through /init, making snapshot fan-out data access possible. A new identity gets a generated token by default unless explicitly supplied; identity-preserving restore or migration does not automatically rotate it. See node-proxy.md [MMDS](#mmds) for the posture comparison and two-stage MMDS protocol.
-
-<a id="failure-boundaries"></a>
-
-## Reliability
-
-- **Worker crash:** a stats fault first terminates the old worker. The master waits for `cmd.Wait`, clears its admission column, and restarts the same index with a new epoch. Stale-high counts only conservatively reject while waiting. Other workers keep accepting on the same listener FD. Routes, sandbox state, and Create barriers do not change. The kernel closes existing connections on the crashed worker.
-- **Master crash:** the plugin lease disconnects, Create and standalone Connect cannot pass their route barriers, and DataEndpoint becomes unavailable. systemd restart registers a new master, rebuilds shared tables, and starts workers. Already running sandboxes themselves are unaffected.
-- **routesync disconnect:** the master reconnects with exponential backoff. Fixed data-plane routes retain their existing retention/Bookmark convergence semantics, but MMDS route/value/service authority clears immediately and returns 503. Old secrets and service routes are not served before a full-sync Bookmark. Disconnect also fails pending Create and standalone Connect barriers. A disconnect after ACK and a completed 201/200 response is an ordinary runtime availability failure.
-- **Standalone Connect:** success waits for preceding route updates to be applied and acknowledged, so the first request can park on Starting instead of selecting the old running incarnation. It does not wait for VM readiness. Barrier failure returns 503 and caller cancellation ends the wait; neither cancels an already accepted resume. Cluster CmdConnect retains its separate acceptance/ownership protocol.
-- **Park/wake:** Lookup sends no Wake. Only Activate admitted by the effective authentication policy may wake a pausing/paused SID and wait for shared-table updates. Starting only parks, never wakes; paused/Delete immediately ends that wait. Resume ownership and current-launch progression remain with the conductor.
-- **Stats stream:** EOF, timeout, or protocol error on any worker stream stops that worker. Traffic GET returns 503 until confirmed exit; then contributions are removed and readiness waits for the replacement. Prometheus counters remain monotone throughout the master's lifetime and do not regress on worker epoch changes.
-- **Failure codes:** unavailable Create/standalone Connect proxy stream, barrier timeout/disconnect, or route-apply failure = 503; invalid target = 400; non-CONNECT exec = 405; unknown/deleted SID = 404; rejected authentication = 401; recognized service unsupported by the profile = 501; unregistered/unreachable backend or proxy = 502; exec route lookup error before CONNECT acceptance = 503; ordinary admission exhaustion = 429 plus `max_inflight_reached`; exec activation/backend failure or exhaustion after CONNECT 200 = generic ctl error.
-
-<a id="worker-lifetime"></a>
-
-### Worker lifetime and transport cancellation
-
-A Proxy worker is a dedicated one-shot subprocess. The built-in and custom App
-entry points must exit that process after `Run` returns; they are not an API for
-restarting workers inside an otherwise long-lived process.
-
-Successful route SHM and admission arena mappings belong to the worker process.
-`PreparedWorker.Close` closes inherited descriptors but does not unmap either
-mapping. Existing handlers, extensions and traffic GC may still hold references
-when a forced `Run` completion returns. Graceful draining waits for business and
-extension completion first; process exit remains the final mapping ownership
-boundary. The kernel reclaims mappings when the subprocess exits. Constructors release their own resources if initialization fails.
-
-This does not change normal request cleanup. A finished request or complete tunnel
-still closes its backend and releases its inflight contribution exactly once.
-The supervisor must still wait for process exit before clearing that worker's
-shared counters and stats contribution: unmapping a process does not zero shared
-memory used by surviving processes. Master route apply and Create barriers do not
-wait for worker health or handler shutdown.
-
-Traffic limits decide whether a new flow is admitted, not how an admitted flow
-is transported. Ordinary HTTP cancellation and HTTP/2 CONNECT stream cancellation
-close the associated backend with or without an effective limit. HTTP/1 hijacked
-CONNECT retains half-close semantics; its original HTTP request context is not a
-universal tunnel-close signal. Native exec keeps its existing KAT / first-frame /
-CEL / traffic-admission ordering.
+- **Client response and guest initialization.** An e2b Create returns `envdAccessToken` and `trafficAccessToken` to the client. With `mmds.enabled`, Proxy hosts FC MMDS v2 and Conductor supplies the identity-bound envd token to the guest through `/init`. With MMDS disabled, guest envd runs in non-secure mode and `proxy.auth=enforce` is required at the node. New identities receive generated tokens by default; identity-preserving restore and migration retain their bound values. See [MMDS](#mmds).
 
 <a id="performance"></a>
 

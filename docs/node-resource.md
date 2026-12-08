@@ -6,9 +6,7 @@
 
 `node-ctl conductor serve` optionally embeds the node resource controller. It owns node-side reservation, admission, pools, watermarks, recovery inventory, pressure episodes and statistics projection. The pressure worker coordinates the existing full memory Pause/Resume lifecycle through the orchestrator. Sandboxer owns the sandbox-local loop for guest memory observations, Cloud Hypervisor ballooning, `memory.high` and cold/restore/snapshot lifecycle; those operations do not belong to the node controller.
 
-Begin with units and configuration, then request patches. Capacity, allocatable memory, startup target and host reservations have different owners. The model, wire protocol and recovery sections preserve the implementation contract needed to extend or diagnose the controller.
-
-**Read by task:** [Terms](#units-and-terms) · [Configure](#resource-policy) · [Request resources](#request-resources) · [Resource pools](#resource-pools) · [Cache grants](#elastic-cache-memory) · [Model](#resource-model) · [Protocol](#controller-protocol) · [Admission](#admission-and-pressure) · [Recover](#recovery)
+[Check capacity and waiting work](#operate-resources) · [Resource units and ownership](#units-and-terms) · [Set request resources](#request-resources) · [Choose a pool](#resource-pools) · [Diagnose admission and pressure](#admission-and-pressure) · [Recover reservations](#recovery) · [Reservation protocol](#controller-protocol)
 
 <a id="operate-resources"></a>
 
@@ -49,6 +47,33 @@ Headroom is not the total Budget. CPU `allocatable` expresses the relative sched
 
 Sandbox-local state also includes `TargetBudget`, `CurrentBudget`, `ObservedBudget` and `DemandMemory`; the node neither needs nor stores them. On the normal controlled path, the sandbox obtains enough NodeReservation before increasing Budget and releases reservation only after shrink converges. Emergency guest `deflate_on_oom` is an exception to the phased soft guarantee: it changes neither target nor reservation. Existing `memory.high` continues throttling host VMM charges above its threshold, while the sandbox marks target/current unstable and prohibits shrink. Snapshot still computes BudgetAtSnapshot from the safe upper bound of both sides.
 
+<a id="controller-design"></a>
+
+## Overview
+
+<a id="responsibility-boundaries"></a>
+
+### Responsibility boundaries
+
+Memory control comprises two independent flows:
+
+```text
+sandbox-local loop
+  guest MemAvailable + CH target/current
+    -> RequestedBudget
+    -> optional RequestBudget reservation RPC
+    -> memory.high / vm.resize / convergence
+
+node reservation loop
+  Admit / RequestBudget / StateSync / Release
+    -> NodeReservation
+    -> node aggregate / pool / zone / recovery
+```
+
+The normal reservation loop neither samples nor writes sandbox cgroups, calls CH APIs, receives guest `MemReport`, nor sends balloon targets. Recovery inventory does read process/cgroup identity, liveness and conservative limits ([Inventory and controller restart](#inventory-and-controller-restart)); it does not use those reads to implement the guest Budget loop. The controller atomically handles sandbox-initiated reservation requests. Heartbeat returns a reservation echo, not an execution command.
+
+Builder registration/execution ledgers remain separate from these per-Sandbox reservations. Each actual Build phase uses ordinary sandbox-ctl admission and release. Build.Resources configures A/B resources; final Sandbox resources resolve independently. Generated Builder service/slice supplies ownership, delegation and group cleanup without deriving outer CPU/memory limits from Build business quotas. Explicit pool-placement drop-ins remain governed by [systemd placement](#pool-systemd-placement). The existing VMM leaf policy and conservative recovery inventory remain unchanged.
+
 <a id="resource-command"></a>
 
 ## Command-line interface
@@ -71,6 +96,83 @@ no safe running candidate; the worker waits without releasing another owner's
 charge.
 
 There is no `resource grant` or `resource reclaim`. Headroom is a sandbox-policy input: select it through supported sandbox configuration/lifecycle inputs, and let the sandbox's existing loop converge from observations. This does not introduce a node command for live policy reload or direct balloon/cgroup adjustment.
+
+<a id="request-resources"></a>
+
+## Request resource schema and precedence
+
+Resource and traffic merge by leaf. Public resource JSON permits only:
+
+```json
+{
+  "capacity": {"cpu": 2, "memory": "8GiB"},
+  "allocatable": {"cpu": 0.5, "memory": "256MiB"},
+  "startup": {"memory": "1GiB"},
+  "network": {"bandwidth": "100MiB", "pps": 100000},
+  "diff_cow": {
+    "discard": "auto",
+    "cache_size": "32MiB",
+    "cache_idle_after": "10s",
+    "max_dirty_size": "32MiB",
+    "read_bandwidth": "50MiB",
+    "write_bandwidth": "20MiB",
+    "read_iops": 0,
+    "write_iops": 0,
+    "max_dirty_size_per_disk": "32MiB",
+    "read_bandwidth_per_disk": "50MiB",
+    "write_bandwidth_per_disk": "20MiB",
+    "read_iops_per_disk": 0,
+    "write_iops_per_disk": 0
+  }
+}
+```
+
+The value must be one JSON object. Unknown fields, null, arrays/scalars, trailing JSON, explicit zero/negative CPU, empty/invalid/nonpositive memory return 400 with full kuasar-sandbox.resource path. Requests/templates/groups/headers/migration tokens cannot carry allocatable.deflate_on_oom, overhead, watermark_high, control or sensor. Node/runtime own them, including injected watermark_high.ratio. Valid patches persist as compact canonical JSON.
+
+Resource leaf priority is fixed:
+
+```text
+node resource policy
+  < cluster group defaults
+  < create / reserve body resource
+  < X-Kuasar-Sandbox-Resource
+  < E2B first-class cpuCount / memoryMB (Override only the corresponding capacity leaf)
+  < portable artifact capacity constraint
+```
+
+Each resource leaf overlays independently. For example, group capacity.memory and Create allocatable.memory both survive. Every layer is validated before merging. Group/reserve, standalone/cluster and Build registration share the helper. Other namespaces follow the rules in [Sandbox configuration propagation](sandbox-lifecycle.md#request-configuration).
+
+`X-Kuasar-Sandbox-Resource: {"diff_cow":{"cache_size":"64MiB"}}` changes shared cache capacity without adding a dirty ceiling when the node omitted it. Use `"max_dirty_size":"16MiB"` to choose a finite aggregate ceiling, or `"max_dirty_size":"0"` to clear an inherited one. Other aggregate and per-disk limits overlay independently. Raw policy, request metadata and migration tokens retain only configured leaves. Restore resolves the target host's diffstore policy independently of portable artifact capacity. Build execution inherits the node policy, and the target Sandbox also applies the target request.
+
+To defer filesystem discard on a new cold start, set
+`sandbox.resources.diff_cow.discard: manual` on the node, or send
+`X-Kuasar-Sandbox-Resource: {"diff_cow":{"discard":"manual"}}` for the
+instance. `auto` preserves the default automatic discard mounts; `manual`
+explicitly uses `nodiscard` on the writable ext4 root and data disks, including
+overlay upper filesystems. The value must be exactly `auto` or `manual`.
+Both modes retain the block device's DISCARD capability. Manual mode schedules
+no trim job; explicit trim requires access to the underlying ext4 filesystem,
+not its visible overlayfs mount. Until blocks are trimmed or reused, deleted
+payload can continue to occupy local storage and new exports. See the
+[sandboxer mount-policy contract](https://github.com/kuasar-sandbox/sandboxer/blob/main/docs/configuration.md#diff-cow-policy)
+for the mount scope and runtime compatibility requirement: a manual cold launch
+requires a Guest runtime that advertises this capability, and fails explicitly
+with an older runtime.
+
+This leaf applies to image boots and cold launches from Sandbox E. Memory
+restore from Snapshot S preserves the captured mounts: the renderer omits
+`discard` from the restore host document while retaining both cache limits.
+Changing node policy or a retained resource patch does not remount a restored
+Guest. Request metadata and migration tokens retain the explicitly requested
+mode for a later cold launch; node defaults come from the node performing that
+launch. This leaf does not enter Portable E as a resource field. Runtime cache
+budgets and their ownership are unchanged.
+
+<a id="resource-resolution"></a>
+
+### Resolving capacity, startup and policy
+
+Resolver determines capacity, then allocatable/startup, then adds node-only overhead/watermark/deflate/controller. Inherited node allocatable memory may clamp to final capacity; explicit node/request values cannot. Startup is independent: explicit request startup must be in `(0,capacity.memory]`; node startup exceeding final capacity clamps; if both absent, use capacity. Static/dynamic both render startup, with static omitting controller only. When settled policy needs ballooning (capacity memory exceeds allocatable), YAML writes deflate_on_oom=true. A nonzero cold startup target alone also creates a balloon device using sandboxer's effective-true default.
 
 <a id="resource-policy"></a>
 
@@ -249,12 +351,7 @@ Older strict binaries reject new fields and zero dirty limits. Before a
 rollback, remove new fields and replace an explicit zero aggregate dirty limit
 with a positive limit accepted by the older binary.
 
-Deploy matching Conductor and `node-ctl` runner/builder binaries, and replace
-prestarted units still running an older binary. BuildTask schema v8 rejects
-older builders at both bootstrap and prepare completion: their older resource
-decoder could otherwise discard the new limits before starting an upgraded
-sandboxer. Mixed-version builders fail the task request; they do not run with
-partially applied QoS. A sandboxer-only upgrade does not update those builders.
+Upgrade Conductor and its `node-ctl` runner/Builder binaries together, including prewarmed units. Both bootstrap and prepare completion enforce the [current BuildTask schema](node-build.md#task-handoff). A version mismatch rejects the request before an older Builder can discard new disk limits and start a task.
 Before rolling back Conductor, finish or drain in-flight Builds, or retain a
 compatible newer Conductor to recover them. Durable Build preparation records
 also contain the new resource fields; removing node configuration fields does
@@ -311,86 +408,7 @@ snapshot may contain the source limiter configuration; restore replaces it with
 the current host policy, including clearing either or both limits. This does not
 hot-update a running sandbox.
 
-BuildTask remains v9. New binaries accept old configurations and task data with
-no network-resource fields and preserve unrestricted behavior for those fields.
-Optional network policy does not introduce a new wire-version gate.
-
-<a id="request-resources"></a>
-
-## Request resource schema and precedence
-
-Resource and traffic merge by leaf. Public resource JSON permits only:
-
-```json
-{
-  "capacity": {"cpu": 2, "memory": "8GiB"},
-  "allocatable": {"cpu": 0.5, "memory": "256MiB"},
-  "startup": {"memory": "1GiB"},
-  "network": {"bandwidth": "100MiB", "pps": 100000},
-  "diff_cow": {
-    "discard": "auto",
-    "cache_size": "32MiB",
-    "cache_idle_after": "10s",
-    "max_dirty_size": "32MiB",
-    "read_bandwidth": "50MiB",
-    "write_bandwidth": "20MiB",
-    "read_iops": 0,
-    "write_iops": 0,
-    "max_dirty_size_per_disk": "32MiB",
-    "read_bandwidth_per_disk": "50MiB",
-    "write_bandwidth_per_disk": "20MiB",
-    "read_iops_per_disk": 0,
-    "write_iops_per_disk": 0
-  }
-}
-```
-
-The value must be one JSON object. Unknown fields, null, arrays/scalars, trailing JSON, explicit zero/negative CPU, empty/invalid/nonpositive memory return 400 with full kuasar-sandbox.resource path. Requests/templates/groups/headers/migration tokens cannot carry allocatable.deflate_on_oom, overhead, watermark_high, control or sensor. Node/runtime own them, including injected watermark_high.ratio. Valid patches persist as compact canonical JSON.
-
-Resource leaf priority is fixed:
-
-```text
-node resource policy
-  < cluster group defaults
-  < create / reserve body resource
-  < X-Kuasar-Sandbox-Resource
-  < E2B first-class cpuCount / memoryMB (Override only the corresponding capacity leaf)
-  < portable artifact capacity constraint
-```
-
-Each resource leaf overlays independently. For example, group capacity.memory and Create allocatable.memory both survive. Every layer is validated before merging. Group/reserve, standalone/cluster and Build registration share the helper. Other namespaces follow the rules in [Sandbox configuration propagation](sandbox-lifecycle.md#request-configuration).
-
-`X-Kuasar-Sandbox-Resource: {"diff_cow":{"cache_size":"64MiB"}}` changes shared cache capacity without adding a dirty ceiling when the node omitted it. Use `"max_dirty_size":"16MiB"` to choose a finite aggregate ceiling, or `"max_dirty_size":"0"` to clear an inherited one. Other aggregate and per-disk limits overlay independently. Raw policy, request metadata and migration tokens retain only configured leaves. Restore resolves the target host's diffstore policy independently of portable artifact capacity. Build execution inherits the node policy, and the target Sandbox also applies the target request.
-
-To defer filesystem discard on a new cold start, set
-`sandbox.resources.diff_cow.discard: manual` on the node, or send
-`X-Kuasar-Sandbox-Resource: {"diff_cow":{"discard":"manual"}}` for the
-instance. `auto` preserves the default automatic discard mounts; `manual`
-explicitly uses `nodiscard` on the writable ext4 root and data disks, including
-overlay upper filesystems. The value must be exactly `auto` or `manual`.
-Both modes retain the block device's DISCARD capability. Manual mode schedules
-no trim job; explicit trim requires access to the underlying ext4 filesystem,
-not its visible overlayfs mount. Until blocks are trimmed or reused, deleted
-payload can continue to occupy local storage and new exports. See the
-[sandboxer mount-policy contract](https://github.com/kuasar-sandbox/sandboxer/blob/main/docs/configuration.md#diff-cow-policy)
-for the mount scope and runtime compatibility requirement: a manual cold launch
-requires a Guest runtime that advertises this capability, and fails explicitly
-with an older runtime.
-
-This leaf applies to image boots and cold launches from Sandbox E. Memory
-restore from Snapshot S preserves the captured mounts: the renderer omits
-`discard` from the restore host document while retaining both cache limits.
-Changing node policy or a retained resource patch does not remount a restored
-Guest. Request metadata and migration tokens retain the explicitly requested
-mode for a later cold launch; node defaults come from the node performing that
-launch. This leaf does not enter Portable E as a resource field. Runtime cache
-budgets and their ownership are unchanged.
-
-<a id="resource-resolution"></a>
-
-### Resolving capacity, startup and policy
-
-Resolver determines capacity, then allocatable/startup, then adds node-only overhead/watermark/deflate/controller. Inherited node allocatable memory may clamp to final capacity; explicit node/request values cannot. Startup is independent: explicit request startup must be in `(0,capacity.memory]`; node startup exceeding final capacity clamps; if both absent, use capacity. Static/dynamic both render startup, with static omitting controller only. When settled policy needs ballooning (capacity memory exceeds allocatable), YAML writes deflate_on_oom=true. A nonzero cold startup target alone also creates a balloon device using sandboxer's effective-true default.
+Configurations and compatible tasks that omit optional network limits retain unrestricted networking. Builders must meet the [BuildTask version requirement](node-build.md#task-handoff).
 
 <a id="resource-pools"></a>
 
@@ -615,21 +633,7 @@ operator files. Reserve that namespace for Conductor. Files must be absolute
 paths. With `units.install: false`, all template and drop-in installation remains
 externally managed and referenced files are not read.
 
-For example, after inspecting `lscpu -e` and
-`/sys/devices/system/node/node0/cpulist`, a node-0 file might contain:
-
-```ini
-[Service]
-CPUAffinity=
-CPUAffinity=0-7
-AllowedCPUs=
-AllowedCPUs=0-7
-NUMAPolicy=bind
-NUMAMask=
-NUMAMask=0
-AllowedMemoryNodes=
-AllowedMemoryNodes=0
-```
+Use the [node NUMA deployment procedure](node.md#numa-deployment-with-multiple-pools) to write the drop-in for the actual topology and verify the template and live unit CPU/memory node sets.
 
 CPU numbering is host-specific. Ancestor cgroups must allow the requested sets.
 These constraints belong on the unit template before prewarming. Reloading does
@@ -715,34 +719,120 @@ protocol and portable artifacts carry no host-specific pool IDs.
 
 ### Verify NUMA placement
 
-Use the [two-NUMA-node case](../test/e2e/manual/resource-pools.sh) with `RESOURCE_POOL_NUMA_NODES="0 1"` naming two actual memory-bearing nodes. Run with prepared E2E products and helpers on an isolated host with KVM, systemd, cgroup v2 and disk-backed temporary storage. Inspect the VMM CPU and memory masks, both pool ledgers after a Conductor restart, and guest process and disk state after a cross-pool Resume. The [deployment procedure](node.md#numa-deployment-with-multiple-pools) gives the production configuration and inspection commands.
+Follow the [deployment procedure](node.md#numa-deployment-with-multiple-pools) to compare the live VMM’s CPU and memory-node sets with the owning pool’s NUMA topology. After a Conductor restart, inspect each pool’s reservations with `node-ctl resource list` and `node-ctl resource pressure`. After a cross-pool Resume, check the reservation and the VMM’s actual placement in the destination pool.
 
-<a id="controller-design"></a>
+<a id="admission-and-pressure"></a>
 
-## Overview
+## Admission and scheduling projection
 
-<a id="responsibility-boundaries"></a>
+<a id="admission"></a>
 
-### Responsibility boundaries
+### Admission
 
-Memory control comprises two independent flows:
+Cold starts use StartupBudgetMemory; memory restore uses the unchanged
+AllocatableAtSnapshot wire field, whose value is sandboxer's authoritative
+BudgetAtSnapshot. No RSS, compressed length, guest peak, or expected task
+completion substitutes for that value. Initial memory is always admitted in
+full under the same State mutex as aggregate mutation and runtime grants.
 
-```text
-sandbox-local loop
-  guest MemAvailable + CH target/current
-    -> RequestedBudget
-    -> optional RequestBudget reservation RPC
-    -> memory.high / vm.resize / convergence
+The orchestrator assigns operation class from the final durable source and
+resolved launch mode. Its in-process launch lookup verifies the resource
+connection's peer PID against the current runner pidfile and its live POSIX
+lock on the same open file. RPC fields,
+metadata, template kind, urgency and Origin cannot grant recovery authority.
+A fresh snapshot-template create remains Create. A durable starting operation
+retains its accepted identity and asynchronous lifecycle if Zone changes; a
+later resource wait is not reported as a no-effect rejection of that operation.
 
-node reservation loop
-  Admit / RequestBudget / StateSync / Release
-    -> NodeReservation
-    -> node aggregate / pool / zone / recovery
-```
+Ordinary creates require `I <= StartupPool`, sufficient `P-R-E`, available
+startup budget and a rate token. Legitimate memory resumes retain a serialized
+complete-budget lane: no other startup may be in flight, the actual I is
+charged without truncation, and no concurrent startup enters until Settled
+or confirmed Release. This permits `I > StartupPool` and, when necessary,
+`I > P-E`, provided `R+I <= P` after other protections. Host/operational margin
+is outside P and is never granted. The capability belongs to a validated saved
+source and survives explicit Pause adoption; the critical exemption belongs
+only to the current resource memory-recovery obligation. An explicit cold
+resume follows ordinary resume policy and receives no saved-memory budget
+exception. `I>P` remains an explicit
+capacity failure with the saved source retained.
 
-The normal reservation loop neither samples nor writes sandbox cgroups, calls CH APIs, receives guest `MemReport`, nor sends balloon targets. Recovery inventory does read process/cgroup identity, liveness and conservative limits ([Inventory and controller restart](#inventory-and-controller-restart)); it does not use those reads to implement the guest Budget loop. The controller atomically handles sandbox-initiated reservation requests. Heartbeat returns a reservation echo, not an execution command.
+Memory budgets, startup concurrency, competing demands and protections in these
+checks belong to the selected resource pool. The request admission token bucket
+remains node-wide. A scheduling-capacity claim and an available worker slot do
+not replace exact runtime memory Admit.
 
-Builder registration/execution ledgers remain separate from these per-Sandbox reservations. Each actual Build phase uses ordinary sandbox-ctl admission and release. Build.Resources configures A/B resources; final Sandbox resources resolve independently. Generated Builder service/slice supplies ownership, delegation and group cleanup without deriving outer CPU/memory limits from Build business quotas. Explicit pool-placement drop-ins remain governed by [systemd placement](#pool-systemd-placement). The existing VMM leaf policy and conservative recovery inventory remain unchanged.
+The bounded admission queue revisits all entries in FIFO age order rather
+than stopping behind a newly ineligible create or a memory-blocked head.
+Every recheck resolves the current launch identity. Timeout or stale work can
+cancel only that identity's unused protection. Startup/rate waits preserve
+resume protection without accumulating memory-failure rounds. Replay and
+StateSync replace the existing charge atomically; disconnect, TTL or ambiguous
+cleanup cannot turn a charged consumer into free memory.
+
+<a id="resourceprobe-and-cluster-load"></a>
+
+### ResourceProbe and cluster load
+
+ResourceProbe.Allocated and cluster projected memory load use reservedMemory, not host charge. E2B memoryMB still means Capacity/SKU.
+
+Per-sandbox resource statistics use the current sandbox-ctl owner independently of the controller's heartbeat/reservation path:
+
+- `cpuCapacity`: effective capacity in cores; `cpuAllocatable`: the relative scheduling specification mapped to `cpu.weight`, without a hard fractional-core quota or performance guarantee.
+- `memoryCapacity`: effective Capacity in bytes; `memoryHeadroom`: final `resources.allocatable.memory`, the balloon headroom, not Budget, guest free memory or NodeReservation.
+- `memoryReserved`: current NodeReservation when the dynamic controller has an observation; omitted otherwise.
+- `memoryUsed`: host VMM `memory.current`; `cpuSeconds`: the same cgroup's `cpu.stat.usage_usec / 1e6`. No ctl/guest CPU addition, inactive-file/balloon subtraction or guest-capacity clipping occurs.
+- `timestampUnix`: actual observation time; missing host fields are independently omitted and valid zeros remain visible. A source rebuild may reset CPU seconds; native usage owns lifecycle accumulation.
+
+These reads work in static/dynamic mode with usage or telemetry disabled. They do not alter RequestBudget, admission, recovery charge, heartbeat sampling or the existing build-phase reservation release fence. The native API removes `cpuCount`/`memTotal`/`memAllocatable`/`memUsed`; reservation and headroom now have separate explicit names. [Instantaneous resource and traffic stats](observability.md#native-stats-api) defines response validity, errors and numeric precision. E2B compatibility metrics keep their own field names and meanings.
+
+<a id="recovery"></a>
+
+## Reliability
+
+<a id="inventory-and-controller-restart"></a>
+
+### Inventory and controller restart
+
+Lifecycle leases retain sandbox identity, Capacity, headroom, cold-start headroom, cgroup identity and feature information. At startup, inventory scans leases, managed pidfiles and configured cgroup roots:
+
+Before this inventory, Conductor restores durable logical/resource-pool identities,
+worker slots and declared-capacity claims. Inventory then charges the appropriate
+runtime pool; ambiguous or unknown managed consumers cannot be treated as free.
+The full compatibility rules are in [pool recovery](#pool-compatibility-and-recovery).
+
+1. Provisionally charge known leases at Capacity.
+2. Charge live cgroups with incomplete identity at a provable conservative upper bound.
+3. Receive StateSync when each sandbox reconnects.
+4. Within one State critical section, remove provisional charge and insert the reported NodeReservation.
+
+The controller does not read the old persistent state schema or reconstruct guest Budget from memory.current. Read-only recovery checks include cgroup.events, cgroup.procs, process cgroup identity and memory.max; these establish liveness/conservative accounting, not a second guest-memory controller.
+
+<a id="lost-responses-and-reconnects"></a>
+
+### Lost responses and reconnects
+
+- If a growth response is lost, the sandbox has not raised high/deflated based on that response and retains its old local baseline. StateSync atomically replaces provisional node charge without undercounting.
+- If a shrink-commit response is lost, balloon current has already converged and memory.high is lower, so the sandbox uses the completed smaller baseline. If the node committed, both agree; otherwise StateSync completes the release. Reusing the old larger baseline could let the sandbox reuse headroom the node already released and reassigned.
+- A heartbeat mismatch triggers reconnect/StateSync; its echo is not an execution command.
+- Stale heartbeats and host charge can update diagnostic times/values only, never reservation.
+
+<a id="reservation-lifecycle"></a>
+
+### Reservation lifecycle
+
+Startup TTL marks an unfinished startup as `startup_expired`; it is not permission
+to release a live consumer's charge. The sweeper retains the reservation while a
+connection is live or inventory finds a locked lease/managed pidfile or populated
+cgroup. Non-disappearance inspection errors also retain the charge conservatively.
+Only an expired startup or stale disconnected heartbeat whose consumer is gone
+can be swept. Confirmed Release and eligible cleanup remove indices and aggregate
+charge atomically by reservation identity/token. Unknown or provisional
+reservations cannot use ordinary growth transactions.
+
+<a id="resource-model"></a>
+
+## Node reservation model
 
 <a id="memory-multiplexing-model"></a>
 
@@ -838,10 +928,6 @@ guarantee when capacity, available grants or control-loop response time are insu
 - `Settled` is a lifecycle fact; it does not derive or rewrite reservation from memory.current.
 - Controller restart provisionally charges Capacity, then atomically replaces that charge after StateSync.
 - Stale heartbeats, host charge and node administrative commands cannot alter an individual sandbox's reservation.
-
-<a id="resource-model"></a>
-
-## Node reservation model
 
 <a id="pool"></a>
 
@@ -1130,115 +1216,6 @@ State.mu. The admission queue precedes State; lifecycle callbacks never run
 under State. Low-frequency lifecycle/zone commits persist; grants/heartbeats
 do not rewrite whole durable state. Local routesync, SHM and extension
 projections carry reason, obligation, version and running interval as facts.
-
-<a id="admission-and-pressure"></a>
-
-## Admission and scheduling projection
-
-<a id="admission"></a>
-
-### Admission
-
-Cold starts use StartupBudgetMemory; memory restore uses the unchanged
-AllocatableAtSnapshot wire field, whose value is sandboxer's authoritative
-BudgetAtSnapshot. No RSS, compressed length, guest peak, or expected task
-completion substitutes for that value. Initial memory is always admitted in
-full under the same State mutex as aggregate mutation and runtime grants.
-
-The orchestrator assigns operation class from the final durable source and
-resolved launch mode. Its in-process launch lookup verifies the resource
-connection's peer PID against the current runner pidfile and its live POSIX
-lock on the same open file. RPC fields,
-metadata, template kind, urgency and Origin cannot grant recovery authority.
-A fresh snapshot-template create remains Create. A durable starting operation
-retains its accepted identity and asynchronous lifecycle if Zone changes; a
-later resource wait is not reported as a no-effect rejection of that operation.
-
-Ordinary creates require `I <= StartupPool`, sufficient `P-R-E`, available
-startup budget and a rate token. Legitimate memory resumes retain a serialized
-complete-budget lane: no other startup may be in flight, the actual I is
-charged without truncation, and no concurrent startup enters until Settled
-or confirmed Release. This permits `I > StartupPool` and, when necessary,
-`I > P-E`, provided `R+I <= P` after other protections. Host/operational margin
-is outside P and is never granted. The capability belongs to a validated saved
-source and survives explicit Pause adoption; the critical exemption belongs
-only to the current resource memory-recovery obligation. An explicit cold
-resume follows ordinary resume policy and receives no saved-memory budget
-exception. `I>P` remains an explicit
-capacity failure with the saved source retained.
-
-Memory budgets, startup concurrency, competing demands and protections in these
-checks belong to the selected resource pool. The request admission token bucket
-remains node-wide. A scheduling-capacity claim and an available worker slot do
-not replace exact runtime memory Admit.
-
-The bounded admission queue revisits all entries in FIFO age order rather
-than stopping behind a newly ineligible create or a memory-blocked head.
-Every recheck resolves the current launch identity. Timeout or stale work can
-cancel only that identity's unused protection. Startup/rate waits preserve
-resume protection without accumulating memory-failure rounds. Replay and
-StateSync replace the existing charge atomically; disconnect, TTL or ambiguous
-cleanup cannot turn a charged consumer into free memory.
-
-<a id="resourceprobe-and-cluster-load"></a>
-
-### ResourceProbe and cluster load
-
-ResourceProbe.Allocated and cluster projected memory load use reservedMemory, not host charge. E2B memoryMB still means Capacity/SKU.
-
-Per-sandbox resource statistics use the current sandbox-ctl owner independently of the controller's heartbeat/reservation path:
-
-- `cpuCapacity`: effective capacity in cores; `cpuAllocatable`: the relative scheduling specification mapped to `cpu.weight`, without a hard fractional-core quota or performance guarantee.
-- `memoryCapacity`: effective Capacity in bytes; `memoryHeadroom`: final `resources.allocatable.memory`, the balloon headroom, not Budget, guest free memory or NodeReservation.
-- `memoryReserved`: current NodeReservation when the dynamic controller has an observation; omitted otherwise.
-- `memoryUsed`: host VMM `memory.current`; `cpuSeconds`: the same cgroup's `cpu.stat.usage_usec / 1e6`. No ctl/guest CPU addition, inactive-file/balloon subtraction or guest-capacity clipping occurs.
-- `timestampUnix`: actual observation time; missing host fields are independently omitted and valid zeros remain visible. A source rebuild may reset CPU seconds; native usage owns lifecycle accumulation.
-
-These reads work in static/dynamic mode with usage or telemetry disabled. They do not alter RequestBudget, admission, recovery charge, heartbeat sampling or the existing build-phase reservation release fence. The native API removes `cpuCount`/`memTotal`/`memAllocatable`/`memUsed`; reservation and headroom now have separate explicit names. [Instantaneous resource and traffic stats](observability.md#native-stats-api) defines response validity, errors and numeric precision. E2B compatibility metrics keep their own field names and meanings.
-
-<a id="recovery"></a>
-
-## Reliability
-
-<a id="inventory-and-controller-restart"></a>
-
-### Inventory and controller restart
-
-Lifecycle leases retain sandbox identity, Capacity, headroom, cold-start headroom, cgroup identity and feature information. At startup, inventory scans leases, managed pidfiles and configured cgroup roots:
-
-Before this inventory, Conductor restores durable logical/resource-pool identities,
-worker slots and declared-capacity claims. Inventory then charges the appropriate
-runtime pool; ambiguous or unknown managed consumers cannot be treated as free.
-The full compatibility rules are in [pool recovery](#pool-compatibility-and-recovery).
-
-1. Provisionally charge known leases at Capacity.
-2. Charge live cgroups with incomplete identity at a provable conservative upper bound.
-3. Receive StateSync when each sandbox reconnects.
-4. Within one State critical section, remove provisional charge and insert the reported NodeReservation.
-
-The controller does not read the old persistent state schema or reconstruct guest Budget from memory.current. Read-only recovery checks include cgroup.events, cgroup.procs, process cgroup identity and memory.max; these establish liveness/conservative accounting, not a second guest-memory controller.
-
-<a id="lost-responses-and-reconnects"></a>
-
-### Lost responses and reconnects
-
-- If a growth response is lost, the sandbox has not raised high/deflated based on that response and retains its old local baseline. StateSync atomically replaces provisional node charge without undercounting.
-- If a shrink-commit response is lost, balloon current has already converged and memory.high is lower, so the sandbox uses the completed smaller baseline. If the node committed, both agree; otherwise StateSync completes the release. Reusing the old larger baseline could let the sandbox reuse headroom the node already released and reassigned.
-- A heartbeat mismatch triggers reconnect/StateSync; its echo is not an execution command.
-- Stale heartbeats and host charge can update diagnostic times/values only, never reservation.
-
-<a id="reservation-lifecycle"></a>
-
-### Reservation lifecycle
-
-Startup TTL marks an unfinished startup as `startup_expired`; it is not permission
-to release a live consumer's charge. The sweeper retains the reservation while a
-connection is live or inventory finds a locked lease/managed pidfile or populated
-cgroup. Non-disappearance inspection errors also retain the charge conservatively.
-Only an expired startup or stale disconnected heartbeat whose consumer is gone
-can be swept. Confirmed Release and eligible cleanup remove indices and aggregate
-charge atomically by reservation identity/token. Unknown or provisional
-reservations cannot use ordinary growth transactions.
 
 <a id="performance"></a>
 

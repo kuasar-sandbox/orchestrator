@@ -15,7 +15,7 @@ Registry 在 SQLite、PostgreSQL 和 FoundationDB 上使用同一套元数据实
 | 后端 | 部署方式 | 必需的持久输入 |
 |---|---|---|
 | SQLite | 一个 Registry 服务多个计算 Node | 私有、持久的本地数据库文件；不能由多个 Registry 进程共享，也不要放到网络文件系统 |
-| PostgreSQL | 一个或多个 Registry peer | 同一个数据库和 namespace，以及保存 DSN 的服务环境变量 |
+| PostgreSQL | 一个或多个 Registry peer | 同一个数据库、SQL schema/表与 Registry namespace，以及保存 DSN 的服务环境变量 |
 | FoundationDB（默认） | 一个或多个 Registry peer | 可达的数据库、可读的 cluster file 和相同 namespace |
 
 用 `run-cluster-ctl config registry --template` 生成完整角色配置，再选择后端。下面是**单 Registry** 配置的存储部分：
@@ -39,7 +39,7 @@ foundationdb:
 EnvironmentFile=/etc/cluster-ctl/storage.env
 ```
 
-执行 `systemctl daemon-reload`，再按正常维护流程启动或重启该 Registry。操作员 shell 中的 `export` 不会配置已由 systemd 管理的服务。诊断输出不得打印 DSN，也不要通过命令行参数传递它。所有 peer 必须连接同一数据库和 namespace。后端、namespace 和连接设置的变更需要重启。membership 中的 `https://` 通告必须配套 listener 的证书、私钥和 peer 信任；URL 本身不会启用 TLS。
+执行 `systemctl daemon-reload`，再按正常维护流程启动或重启该 Registry。操作员 shell 中的 `export` 不会配置已由 systemd 管理的服务。诊断输出不得打印 DSN，也不要通过命令行参数传递它。各 peer 的实际连接见[后端身份检查](#verify-storage-identity)。后端、namespace 和连接设置的变更需要重启。membership 中的 `https://` 通告必须配套 listener 的证书、私钥和 peer 信任；URL 本身不会启用 TLS。
 
 SQLite 要求持久本地文件，每个已配置 membership version 都只能有一个 Registry member；使用 WAL、`synchronous=FULL` 和 immediate write transaction。PostgreSQL 使用 serializable transaction 与 `synchronous_commit=on`，启动时拒绝 `fsync=off`。数据库复制、故障切换、备份及一致历史恢复由部署方负责。FoundationDB 验证版本为 7.3.77，API 730。
 
@@ -51,6 +51,23 @@ CGO_ENABLED=0 go build -o cluster-ctl ./cmd/cluster-ctl
 ```
 
 原生发布包仍包含支持 FDB 的二进制和固定运行库，支持的构建/启动入口仍是 `make build-cluster-native` / `run-cluster-ctl`。在纯 Go 构建中选择 FDB 会明确报错。
+
+<a id="verify-storage-identity"></a>
+
+### 以 Registry 服务身份核对后端
+
+开放准入前，逐一核对各 Registry 服务实际加载的配置，包括最终生效的 `storage.namespace`。
+
+- **SQLite。** 确认唯一的 Registry 服务能打开预期的持久本地 `storage.sqlite_path`，并能在其父目录写入 WAL 文件。在该服务看到的文件系统中核对挂载路径。
+- **PostgreSQL。** 各 peer 须使用同一 PostgreSQL 部署、数据库、**SQL schema 和表**，以及同一 Registry namespace。启动与事务读写均使用未限定 schema 的表名 `kuasar_storage_v2`，服务角色的 `search_path` 决定实际解析到哪张表。为首次建表和后续读写配置相应权限。初始化完成后，使用每个 peer 实际的服务角色、连接选项和数据库，执行下面的只读查询。各连接返回的数据库、schema 和表应相同。空结果表示该连接无法解析表名。
+- **FoundationDB。** 以服务身份核实配置的 cluster file 可读并指向预期的 FDB 部署。使用匹配版本的 FDB 客户端执行 `fdbcli -C /path/to/fdb.cluster --exec "status minimal"`，另行核对配置中的 namespace。
+
+```sql
+SELECT current_database() AS database_name, n.nspname AS schema_name, c.relname AS table_name
+FROM pg_catalog.pg_class AS c
+JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+WHERE c.oid = pg_catalog.to_regclass('kuasar_storage_v2');
+```
 
 <a id="storage-restore-boundary"></a>
 <a id="schema-and-upgrade-boundary"></a>
