@@ -276,6 +276,25 @@ go test ./internal/orch -run '^$' -bench '^BenchmarkNativeUsageBatch$' -benchmem
 此 benchmark 在每批 1/16/64 个对象下读取真实 SQLite 对象和原生 saved 文件,
 报告分配量及保留 FD/goroutine 的变化; 不代表 guest 采样或远端导出吞吐.
 
+<a id="cardinality-benchmarks"></a>
+
+### 不同数据规模下的基准测试
+
+在源码 CI 使用的 Go 工作区中，从 Orchestrator 仓库根目录运行以下基准测试。
+覆盖 SQLite 对象清单与密钥过期清理、文件 Group 导入、NodeLink Group 上报，
+以及 SQLite 认证根查找。
+
+```sh
+GOMAXPROCS=1 go test -p 1 ./internal/store ./internal/placer ./internal/nodelink \
+  -run '^$' -bench '^Benchmark(SandboxQueryScaling|KeyExpiryScaling|FileGroupImportPass|GroupStreamSnapshot)$' \
+  -benchtime=1x -count=1 -benchmem
+GOMAXPROCS=1 go test ./internal/cluster/metastore -run '^$' \
+  -bench '^BenchmarkGroupAuthCandidates$/^sqlite$' -benchtime=1x -count=1 -benchmem
+```
+
+测试数据规模分别为 1,000、10,000 和 100,000 条。比较变更前后的结果时，
+两次运行使用相同的主机、Go 版本、依赖修订和记录数。测量结果对应各项操作。
+
 <a id="e2e-execution-requirements"></a>
 
 ## E2E 执行要求

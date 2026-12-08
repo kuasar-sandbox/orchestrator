@@ -338,6 +338,26 @@ This benchmark uses real SQLite object reads and native saved files at
 1/16/64 objects per batch. It reports allocations and retained FD/goroutine
 deltas; it does not represent guest sampling or remote export throughput.
 
+<a id="cardinality-benchmarks"></a>
+
+### Cardinality benchmarks
+
+From the Orchestrator checkout in the source CI Go workspace, run the maintained
+benchmarks for SQLite inventory and key expiry, file Group import, NodeLink
+Group reports, and SQLite authentication-root lookup.
+
+```sh
+GOMAXPROCS=1 go test -p 1 ./internal/store ./internal/placer ./internal/nodelink \
+  -run '^$' -bench '^Benchmark(SandboxQueryScaling|KeyExpiryScaling|FileGroupImportPass|GroupStreamSnapshot)$' \
+  -benchtime=1x -count=1 -benchmem
+GOMAXPROCS=1 go test ./internal/cluster/metastore -run '^$' \
+  -bench '^BenchmarkGroupAuthCandidates$/^sqlite$' -benchtime=1x -count=1 -benchmem
+```
+
+The fixtures contain 1,000, 10,000 and 100,000 records. For a change comparison,
+use the same host, Go version, dependency revisions and record counts for both
+runs. The results measure these individual operations.
+
 <a id="e2e-execution-requirements"></a>
 
 ## E2E execution requirements

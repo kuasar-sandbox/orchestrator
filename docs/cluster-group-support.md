@@ -36,11 +36,3 @@ transaction, including when one Group has many entries. Reverse indexes,
 material references, support and progress commit together. Node reaping cannot
 finish with support rows still present; an old cleanup claim cannot remove a
 new registration's state.
-
-Validation uses the same repository contract on real SQLite, PostgreSQL 16.15
-and FoundationDB 7.3.77, with Go race instrumentation. Cases cover incomplete
-snapshots, stable publication, ordered deltas, reconnect/reap races, unknown
-commits, retained object authentication and bounded cleanup. Existing repository
-conformance also runs on all three backends. End-to-end Create/Build/Router,
-failure and performance results are recorded in the
-[activation acceptance report](node-group-runtime-acceptance.md).
