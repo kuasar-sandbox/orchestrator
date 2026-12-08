@@ -38,10 +38,3 @@ commit. Context replacement is complete, not a patch; absent/null templateID
 means no default, while an explicitly empty or invalid template fails. Nonempty
 sandbox_config requires a default; image_repo and resolved registry_auth remain
 valid without one. Placement is a request field and is rejected in Group defaults.
-
-The SQLite tests cover real transaction rollback after pair insertion, competing
-CAS writers, no-op renewal, expiry and binding failures, authenticated tombstone
-handling, owner-scoped pagination, encryption, and reading a committed result
-after closing/reopening the database without consuming its reply. Native
-transaction, transport and real VM results are recorded in the
-[activation acceptance report](node-group-runtime-acceptance.md).
