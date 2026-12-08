@@ -114,10 +114,14 @@ func TestPauseCheckpointModeAndPolicyArgv(t *testing.T) {
 			cfg.Checkpoint.MergeRef = tc.node.MergeRef
 			cfg.Checkpoint.DropCaches = tc.node.DropCaches
 			o, sb, apiKey, launcher, vs, argsPath := newCheckpointPauseFixture(t, cfg, tc.metadata)
+			launch := o.sandboxFinalLaunchSpec(sb, types.TemplateID{}, sandboxcfg.SandboxSpec{}, nil)
+			if !hasArgPair(launch.Args, "--checkpoint-mode", tc.mode) {
+				t.Fatalf("checkpoint mode missing from instance startup: %v", launch.Args)
+			}
 			if _, err := o.Pause(context.Background(), sb.ID, apiKey, orchSnapshotCapture(tc.action)); err != nil {
 				t.Fatal(err)
 			}
-			want := []string{"checkpoint", "create", "--json", "--path-id", sb.ID, "--mode", tc.mode, "--run-root", nodepath.SandboxRunRoot(cfg.Paths.RunRoot), "--snapshot=true"}
+			want := []string{"checkpoint", "create", "--json", "--path-id", sb.ID, "--run-root", nodepath.SandboxRunRoot(cfg.Paths.RunRoot), "--snapshot=true"}
 			want = append(want, tc.wantTail...)
 			if got, _ := splitNamedCheckpointArgs(t, readCheckpointArgs(t, argsPath)); !reflect.DeepEqual(got, want) {
 				t.Fatalf("snapshot argv = %#v, want %#v", got, want)

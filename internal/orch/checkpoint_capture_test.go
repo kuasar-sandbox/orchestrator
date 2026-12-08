@@ -71,9 +71,6 @@ func TestCaptureUnsupportedNeverRetriesOrdinaryCopy(t *testing.T) {
 				}
 				args, _ := splitNamedCheckpointArgs(t, readCheckpointArgs(t, trace+".1"))
 				want := []string{"checkpoint", "create", "--json", "--path-id", sb.ID}
-				if kind == types.CaptureSnapshot {
-					want = append(want, "--mode", mode)
-				}
 				want = append(want, "--run-root", nodepath.SandboxRunRoot(o.cfg.Paths.RunRoot), fmt.Sprintf("--snapshot=%t", kind == types.CaptureSnapshot))
 				if !reflect.DeepEqual(args, want) {
 					t.Fatalf("argv=%v want=%v", args, want)

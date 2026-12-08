@@ -88,8 +88,13 @@ func TestSandboxLaunchSpecColdBootHasNoRestoreArg(t *testing.T) {
 
 func assertSandboxPathArgs(t *testing.T, cfg *config.Config, sb *types.Sandbox, spec *configsock.LaunchSpec) {
 	t.Helper()
+	mode := cfg.Checkpoint.Mode
+	if mode == "" {
+		mode = config.CheckpointLocal
+	}
 	if spec.Workdir != sb.RunDir ||
 		!hasArg(spec.Args, "--enable-checkpoint") ||
+		!hasArgPair(spec.Args, "--checkpoint-mode", mode) ||
 		!hasArgPair(spec.Args, "--path-id", sb.ID) ||
 		!hasArgPair(spec.Args, "--run-root", nodepath.SandboxRunRoot(cfg.Paths.RunRoot)) ||
 		!hasArgPair(spec.Args, "--base-root", nodepath.SandboxBaseRoot(cfg.Paths.BaseRoot)) {

@@ -16,10 +16,12 @@ for ((i=0; i<BUILD_SNAPSHOT_COUNT; i++)); do
 done
 echo "==> PASS: builder snapshots received checkpoint.mode=local without Pause-only policy flags"
 
+CHECKPOINT_COLD_RUN=$(run_argv_count)
 create_guest
 EXEC_TOKEN="$(issue_exec_session "$SID" "$AK")"
 exec_through_connect "$SID" "$EXEC_TOKEN" "READY_$RANDOM"
 wait_sandbox_state "$SID" running 1200 || fail "sandbox did not reach running"
+assert_run_option_value "$CHECKPOINT_COLD_RUN" "$SID" --checkpoint-mode local || fail "cold run checkpoint mode"
 MARK="STATE_$RANDOM"
 . "$SCRIPT_DIR/guest_service.sh"
 start_freeze_service
@@ -125,7 +127,7 @@ assert_native_usage "$SID" paused
 # this host wall-clock interval.
 sleep 3
 assert_snapshot_argv "$UNSET_CALL" \
-    checkpoint create --json --path-id "$SID" --mode local --run-root "$EXECUTE_RUN_ROOT/sandboxes" --snapshot=true \
+    checkpoint create --json --path-id "$SID" --run-root "$EXECUTE_RUN_ROOT/sandboxes" --snapshot=true \
     || fail "all-unset local Pause did not pass the configured mode"
 B_LOCAL="$CHECKPOINT_ROOT/$SID/checkpoint/$SID.snapshot"
 [ -f "$B_LOCAL" ] || fail "local Pause did not create $B_LOCAL"
@@ -278,7 +280,7 @@ code=$(req POST "/sandboxes/$SID/pause" "$AK" \
 unset REQ_CHECKPOINT_HEADER
 [ "$code" = "204" ] || { cat "$WORK/resp.body"; sed 's/^/  orch| /' "$WORK/orch-node-policy.log"; fail "policy pause=$code (want 204)"; }
 assert_snapshot_argv "$POLICY_CALL" \
-    checkpoint create --json --path-id "$SID" --mode local --run-root "$EXECUTE_RUN_ROOT/sandboxes" --snapshot=true \
+    checkpoint create --json --path-id "$SID" --run-root "$EXECUTE_RUN_ROOT/sandboxes" --snapshot=true \
     --merge-ref=false --drop-caches=false \
     || fail "Pause body/header policy did not reach sandbox-ctl exactly"
 W_POLICY="$CHECKPOINT_ROOT/$SID/checkpoint/$SID.snapshot"
@@ -475,7 +477,7 @@ done
 [ -n "$AUTO_PAUSED" ] || { sed 's/^/  orch| /' "$WORK/orch-node-policy.log"; fail "reaper did not auto-pause policy sandbox (last state=$state)"; }
 wait_paused_cleanup "$SID" || fail "auto-paused runtime ownership did not durably clear"
 assert_snapshot_argv "$AUTO_CALL" \
-    checkpoint create --json --path-id "$SID" --mode local --run-root "$EXECUTE_RUN_ROOT/sandboxes" --snapshot=true \
+    checkpoint create --json --path-id "$SID" --run-root "$EXECUTE_RUN_ROOT/sandboxes" --snapshot=true \
     --merge-ref=false --drop-caches=false \
     || fail "auto-pause did not resolve metadata > node fieldwise"
 [ -f "$CHECKPOINT_ROOT/$SID/checkpoint/$SID.snapshot" ] || fail "auto-pause did not create local W"
@@ -509,7 +511,7 @@ code=$(req POST "/sandboxes/$SID/pause" "$AK" '{}')
 [ "$code" = "204" ] || { cat "$WORK/resp.body"; fail "autoPauseMemory=false explicit Pause({})=$code"; }
 wait_paused_cleanup "$SID" || fail "explicit paused runtime ownership did not durably clear"
 assert_snapshot_argv "$AUTO_E_EXPLICIT_S_CALL" \
-    checkpoint create --json --path-id "$SID" --mode local --run-root "$EXECUTE_RUN_ROOT/sandboxes" --snapshot=true \
+    checkpoint create --json --path-id "$SID" --run-root "$EXECUTE_RUN_ROOT/sandboxes" --snapshot=true \
     --merge-ref=true --drop-caches=false \
     || fail "explicit Pause({}) inherited AutoPauseMemory=false instead of capturing Snapshot S"
 python3 - "$WORK/lib/node-ctl.db" "$SID" <<'PY' \

@@ -2644,9 +2644,14 @@ func (o *Orchestrator) sandboxFinalLaunchSpec(sb *types.Sandbox, tmpl types.Temp
 	// --run-root pins sandbox-ctl's socket/staging dir (ch.sock, ctl.sock, …) to the
 	// ordinary Sandbox roots, so the persisted RunDir/BaseDir match the exact
 	// directories sandbox-ctl owns and local control commands find ctl.sock.
+	checkpointMode := o.cfg.Checkpoint.Mode
+	if checkpointMode == "" {
+		checkpointMode = config.CheckpointLocal
+	}
 	args := []string{
 		"run", "--sandbox-id", sb.ID,
 		"--enable-checkpoint",
+		"--checkpoint-mode", checkpointMode,
 		"--retain-instance", sb.InstanceID,
 		"--run-id", sb.RunID,
 		"--path-id", sb.ID,
@@ -3306,9 +3311,6 @@ func (o *Orchestrator) snapshotLocalWithCheckpointID(ctx context.Context, sb *ty
 	run := func(checkpointID string) (types.ResumeSource, error) {
 		// Managed capture always creates a checkpoint; Checkpoint controls registration.
 		args := []string{"checkpoint", "create", "--json", "--path-id", sb.ID}
-		if request.Kind == types.CaptureSnapshot {
-			args = append(args, "--mode", o.cfg.Checkpoint.Mode)
-		}
 		args = append(args, "--run-root", nodepath.SandboxRunRoot(o.cfg.Paths.RunRoot), fmt.Sprintf("--snapshot=%t", request.Kind == types.CaptureSnapshot))
 		if checkpointID != "" {
 			args = append(args, "--checkpoint", checkpointID)
@@ -3328,7 +3330,7 @@ func (o *Orchestrator) snapshotLocalWithCheckpointID(ctx context.Context, sb *ty
 			return types.ResumeSource{}, errors.Join(errCaptureNotStarted, fmt.Errorf("orch: start checkpoint create for %s: %w", sb.ID, err))
 		}
 		if err := cmd.Wait(); err != nil {
-			return types.ResumeSource{}, fmt.Errorf("orch: checkpoint create for %s (%s, mode %s): %w: %s", sb.ID, kind, o.cfg.Checkpoint.Mode, err, errb.String())
+			return types.ResumeSource{}, fmt.Errorf("orch: checkpoint create for %s (%s): %w: %s", sb.ID, kind, err, errb.String())
 		}
 		return decodeCaptureSource(out.Bytes(), kind, checkpointID)
 	}
