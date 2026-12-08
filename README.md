@@ -8,6 +8,8 @@
 
 Start with the project [Quick Start](https://github.com/kuasar-sandbox/kuasar-sandbox/blob/main/docs/quickstart.md): pull the **node-infra** image with Docker, run it with a dedicated data volume, and execute your first Guest command. The image supplies compatible runtime, network, storage and orchestration components. Then configure a persistent site Node and build your own application template. Use this repository's guides for the operations and configuration below.
 
+[Node HTTP API reference](docs/node-api.md) · [Export a sandbox](docs/node-api.md#sandbox-export) · [Export one workspace](docs/node-api.md#workspace-export)
+
 <a id="documentation"></a>
 
 ## Recommended path

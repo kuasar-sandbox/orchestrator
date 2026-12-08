@@ -6,7 +6,7 @@
 
 Use this contract to create, inspect, pause, resume, reset, delete, export and import a Sandbox. Public acceptance, durable identity and retained data are defined here; host service setup belongs to [node operation](node.md), credentials and guest access to [access and proxy](node-proxy.md), and template production to [Build](node-build.md).
 
-**Read by task:** [Capture and resume choices](#lifecycle-decisions) · [API](#sandbox-api) · [Identity](#create-identity) · [Pause](#capture-and-pause) · [Resume](#resume) · [Reset and retention](#reset-and-retention) · [Export and migrate](#publication-and-migration) · [Request inputs](#request-configuration) · [State ownership](#state-and-ownership)
+**Read by task:** [Capture and resume choices](#lifecycle-decisions) · [Node HTTP API reference](node-api.md) · [Lifecycle details](#sandbox-api) · [Identity](#create-identity) · [Pause](#capture-and-pause) · [Resume](#resume) · [Reset and retention](#reset-and-retention) · [Export and migrate](#publication-and-migration) · [Request inputs](#request-configuration) · [State ownership](#state-and-ownership)
 
 <a id="recommended-workflow"></a>
 
@@ -44,6 +44,8 @@ Base URL is `https://api.<domain>`. Authentication accepts **X-API-KEY** for SDK
 <a id="sandbox-api"></a>
 
 ## Control plane: sandbox lifecycle
+
+The [Node HTTP API reference](node-api.md) lists every control-plane method, path, request and response. To export data, choose [the entire sandbox](node-api.md#sandbox-export) or [one workspace](node-api.md#workspace-export).
 
 | Operation | Method and path | Contract |
 |---|---|---|
@@ -251,6 +253,8 @@ The cold-image background path retains its single-stage fast path: prepare resou
 
 ## Workspace storage
 
+The [Workspace HTTP API](node-api.md#workspace-api) covers listing, attaching and exporting disks. See [Export one workspace](node-api.md#workspace-export) for a complete HTTP request.
+
 A workspace gives one named data disk one or more paths inside the guest. An application can write to these paths, pause sandbox A and pass the disk to sandbox B. B can use different guest paths. Each consumer gets its own writable layer.
 
 Declare workspaces in the existing `POST /sandboxes` or `POST /v3/templates` request. Send a JSON array in `X-Kuasar-Sandbox-Workspace`, or encode the same array as the string value of `metadata["kuasar-sandbox.workspace"]`. The header takes precedence. For example, send this array as a single-line header to reserve a device before assigning work:
@@ -298,11 +302,11 @@ Both fixed and dynamic slots need autofs in the guest kernel to mount the disk o
 
 On an SBX or SNP template, select an existing empty device by name, for example `[{"name":"project","disk":{}}]`. Omit `mounts` to inherit its topology. The conductor completes each requested host bind and waits for any pending lookup on its mount paths before reporting `running`. Use a captured attached device as it stands. When building a template that declares or inherits a workspace, specify `builder.target` at registration. For example, send `{"target":{"kind":"sandbox","memory":false}}` in the `X-Kuasar-Sandbox-Builder` header or as the string value of `metadata["kuasar-sandbox.builder"]` to produce SBX. Set `memory` to `true` for SNP. Omitting `target` fails even if a start or ready command is present.
 
-| Operation | API | node-ctl |
-|---|---|---|
-| Inspect current devices | `GET /sandboxes/{id}/workspaces` | `node-ctl workspace list B --json` |
-| Attach to an empty device in a running sandbox | `POST /sandboxes/{id}/workspaces/attach?name=project` with `{"disk":{}}`, a complete disk in `disk` or `{"disk":{"migrationToken":"…"}}` | `node-ctl workspace attach B --name project`; use `--disk-spec FILE` or `--token-file FILE` to select another source |
-| Export an attached device from a paused sandbox | `POST /sandboxes/{id}/workspaces/export?name=project` with `{}` returns `result` (kwt1), `refs`, `diskRefs` and `removedRefs` | `node-ctl workspace export A --name project`; default stdout is one token, `--json` returns the same API object |
+| Operation | node-ctl |
+|---|---|
+| List devices | `node-ctl workspace list B --json` |
+| Attach to an empty slot on a running sandbox | `node-ctl workspace attach B --name project` uses the default disk. Use `--disk-spec FILE` for a disk specification or `--token-file FILE` to read a migration token. |
+| Export a named disk from a paused sandbox | `node-ctl workspace export A --name project` prints one line containing the token. Add `--json` for the full API result. |
 
 Use the owner's `E2B_API_KEY`. Once A has synced application writes and paused, B can receive the disk through stdin:
 
@@ -847,7 +851,7 @@ Ordinary Proxy ingress and native exec activation call OnWake with ResumeTrigger
 
 ## `node-ctl export-sandbox` / `import-sandbox`
 
-These clients use conductor's local **API plane** for `POST /sandboxes/{id}/export` and `POST /sandboxes/import`. `E2B_API_KEY` must authenticate the owner. See [Artifact capture, templates and migration](#capture-and-pause).
+Use the sandbox owner's `E2B_API_KEY` with the [node export endpoint](node-api.md#sandbox-export). The following `node-ctl` commands reach the same export and import endpoints over the local control socket.
 
 ```
 node-ctl export-sandbox <sid> [--checkpoint ID] [--to-template] [--keep-source] [--json] [--timeout D] [--socket S]

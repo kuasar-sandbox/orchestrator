@@ -6,7 +6,7 @@
 
 本篇定义 Sandbox 的创建、查询、暂停、恢复、重置、删除、导出与导入，维护公共受理语义、持久身份及数据保留。宿主服务配置见[节点运行](node_zh.md)，凭据与 guest 访问见[访问与代理](node-proxy_zh.md)，模板生产见 [Build](node-build_zh.md)。
 
-**阅读路径：** [保存与恢复选择](#lifecycle-decisions) · [API](#sandbox-api) · [身份](#create-identity) · [Pause](#capture-and-pause) · [Resume](#resume) · [Reset 与保留](#reset-and-retention) · [发布与迁移](#publication-and-migration) · [请求输入](#request-configuration) · [状态所有权](#state-and-ownership)
+**阅读路径：** [保存与恢复选择](#lifecycle-decisions) · [节点 HTTP API 清单](node-api_zh.md) · [生命周期详解](#sandbox-api) · [身份](#create-identity) · [Pause](#capture-and-pause) · [Resume](#resume) · [Reset 与保留](#reset-and-retention) · [发布与迁移](#publication-and-migration) · [请求输入](#request-configuration) · [状态所有权](#state-and-ownership)
 
 <a id="recommended-workflow"></a>
 
@@ -48,6 +48,8 @@ APISecret+ManifestKey 凭据对在白名单,否则 **403**。
 <a id="sandbox-api"></a>
 
 ## 控制面:沙箱生命周期
+
+节点控制面的完整方法、路径、请求和响应见[节点 HTTP API 清单](node-api_zh.md)。导出时按交付对象选择[整个沙箱](node-api_zh.md#sandbox-export)或[单个 Workspace](node-api_zh.md#workspace-export)。
 
 | 操作 | 方法 + 路径 | 要点 |
 |---|---|---|
@@ -279,6 +281,8 @@ runtime 严格完成 readiness wire→(e2b)直接 `POST /init` 置 env/默认用
 
 ## Workspace 存储
 
+[Workspace HTTP API](node-api_zh.md#workspace-api) 列出查看、接盘和导出操作。[导出单个 Workspace](node-api_zh.md#workspace-export) 提供可直接调用的 HTTP 示例。
+
 一个 workspace 将一块具名数据盘映射到 Guest 的一个或多个目录。任务可写入这些目录，暂停沙箱 A，然后把盘交给沙箱 B。B 可以选择不同的挂载路径。每个使用该盘的实例均有独立的可写层。
 
 通过现有的 `POST /sandboxes` 或 `POST /v3/templates` 声明 workspace。在 `X-Kuasar-Sandbox-Workspace` 请求头中传 JSON 数组，或将同一数组编码为 `metadata["kuasar-sandbox.workspace"]` 的字符串值。同时提供时以请求头为准。例如，以下单行数组为任务预留盘位和两个挂载目录：
@@ -320,11 +324,11 @@ runtime 严格完成 readiness wire→(e2b)直接 `POST /init` 置 env/默认用
 
 从 SBX 或 SNP 模板创建时，可按名字选择模板中的空盘位，例如 `[{"name":"project","disk":{}}]`。省略 `mounts` 即继承其挂载拓扑。conductor 完成本次请求的 Host 接盘，等待挂载路径上已开始的查找结束，再提交 `running`。已绑定的设备按捕获状态继承。构建声明或继承 workspace 的模板时，须在注册时显式指定 `builder.target`。例如，要生成 SBX，可将 `{"target":{"kind":"sandbox","memory":false}}` 放在 `X-Kuasar-Sandbox-Builder` 请求头中，或作为 `metadata["kuasar-sandbox.builder"]` 的字符串值传入。将 `memory` 设为 `true` 即可生成 SNP。即使存在 start 或 ready 命令，省略 `target` 也会报错。
 
-| 操作 | API | node-ctl |
-|---|---|---|
-| 查看设备 | `GET /sandboxes/{id}/workspaces` | `node-ctl workspace list B --json` |
-| 对运行中沙箱的空位接盘 | `POST /sandboxes/{id}/workspaces/attach?name=project`，正文为 `{"disk":{}}`、以 `disk` 包裹的完整磁盘，或 `{"disk":{"migrationToken":"…"}}` | `node-ctl workspace attach B --name project` 使用默认盘，也可用 `--disk-spec FILE` 或 `--token-file FILE` 选择来源 |
-| 导出已暂停沙箱的一个已启用盘 | `POST /sandboxes/{id}/workspaces/export?name=project`，正文为 `{}`，返回 `result`（kwt1）、`refs`、`diskRefs`、`removedRefs` | `node-ctl workspace export A --name project` 默认输出单行 token；加 `--json` 输出相同 API 对象 |
+| 操作 | node-ctl |
+|---|---|
+| 查看设备 | `node-ctl workspace list B --json` |
+| 向运行中沙箱的空盘位接盘 | `node-ctl workspace attach B --name project` 使用默认盘。可用 `--disk-spec FILE` 指定磁盘，或用 `--token-file FILE` 读取迁移 token。 |
+| 从已暂停的沙箱导出具名盘 | `node-ctl workspace export A --name project` 输出一行 token。加 `--json` 返回完整的 API 结果。 |
 
 命令使用沙箱所有者的 `E2B_API_KEY`。A 同步应用写入并暂停后，可通过标准输入将盘交给 B：
 
@@ -767,8 +771,7 @@ proxy SHM 不携 source kind 或 cold gate。已鉴权的首个 E 请求保持 p
 
 ## `node-ctl export-sandbox` / `import-sandbox`
 
-serve daemon **api 平面**的客户端(经本机控制 socket 调 `POST /sandboxes/{id}/export`
-与 `POST /sandboxes/import`),鉴权 `E2B_API_KEY` env(须属主)。语义见 [Artifact lifecycle、转模板与迁移](#capture-and-pause)。
+用沙箱属主的 `E2B_API_KEY` 调用[节点导出接口](node-api_zh.md#sandbox-export)。下面的 `node-ctl` 命令通过本机控制 socket 使用相同的导出和导入接口。
 
 ```
 node-ctl export-sandbox <sid> [--checkpoint ID] [--to-template] [--keep-source] [--json] [--timeout D] [--socket S]

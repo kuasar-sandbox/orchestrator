@@ -4,6 +4,8 @@
 
 首次安装请按主项目的[快速开始](https://github.com/kuasar-sandbox/kuasar-sandbox/blob/main/docs/quickstart_zh.md)执行第一个 Guest 命令。请求已经失败时，从[原 Sandbox 或 Build 的排查入口](#diagnose-existing-work)开始。升级服务或遇到数据库故障时，参见[升级与恢复](#upgrade-and-recovery)。
 
+[节点 HTTP API 清单](node-api_zh.md) · [导出整个沙箱](node-api_zh.md#sandbox-export) · [导出单个 Workspace](node-api_zh.md#workspace-export)
+
 <a id="node-and-sandbox"></a>
 
 ## 运维节点与工作负载

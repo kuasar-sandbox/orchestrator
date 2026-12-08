@@ -145,6 +145,8 @@ transient templateID = transient-<registration-id>  Retain for Build status, can
 
 ## Build API
 
+For all Build methods, paths and responses on a node, see the [Node HTTP API reference](node-api.md#build-api).
+
 The Node API implements these e2b Build endpoints for SDK `Template.build` and the CLI. The cluster Router supports registration, trigger, status, cancel and deletion. Use the owning Node for COPY upload negotiation or to list its ready templates. See [cluster client access](cluster.md#client-access) and [target-aware execution](#execution-and-publication).
 
 | Operation | Method and path | Contract |
