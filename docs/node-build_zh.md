@@ -26,7 +26,7 @@ Trigger 允许重发完全相同的 `X-Kuasar-Sandbox-Network`，以及仅含已
 | 保留磁盘及可移植配置的冷启动模板 E | `sbx` | 选择不带内存的 Sandbox 目标。声明或继承的 workspace 可随模板保留。 |
 | 恢复已初始化内存的快照 S | `snp` | 设置 `APP_START` 和 `APP_READY`，供构建阶段启动应用并等待就绪。 |
 
-本例在注册时显式指定目标。调用方省略目标且无 workspace 时，任一有效 start 或 ready 命令非空即生成 S，两者均为空则生成 Image。声明或继承 workspace 的构建需使用显式 Sandbox 目标。本例申请 2 vCPU 和 6,144 MiB 执行内存，请按工作负载调整并核对节点准入预算。
+本例使用 `e2b` profile 并在注册时显式指定目标。该 profile 省略目标且无 workspace 时，任一有效 start 或 ready 命令非空即生成 S，两者均为空则生成 Image。声明或继承 workspace 的构建需使用显式 Sandbox 目标。本例申请 2 vCPU 和 6,144 MiB 执行内存，请按工作负载调整并核对节点准入预算。
 
 原生 egress 或非默认 transit 路径需要在运行前将 `KUASAR_NETWORK_JSON` 设为
 部署的[网络对象](sandbox-lifecycle_zh.md#network-and-egress)。例如 Area 7 使用
@@ -36,19 +36,32 @@ Trigger 允许重发完全相同的 `X-Kuasar-Sandbox-Network`，以及仅含已
 不携带通用配置头。Sandbox E/S 产物保留逻辑网络；Image 目标中的网络用于 Build
 执行，不会成为镜像级的 Sandbox 默认网络。
 
+检查上表要求的本地输入后再发起注册。注册即占用节点注册额度。保存返回的两个句柄，即使客户端随后退出，也可凭它们查询或清理此次注册。
+
 ```python
 import json, os, time, urllib.request
 if not __debug__:
     raise RuntimeError("Run this recipe without Python optimization (-O/-OO or PYTHONOPTIMIZE).")
 
-api = os.environ["E2B_API_URL"].rstrip("/")
-key = os.environ["E2B_API_KEY"]
+def required(name):
+    value = os.environ.get(name)
+    if value is None or not value.strip():
+        raise ValueError(f"Set {name} before registering a Build")
+    return value
+
+api = required("E2B_API_URL").rstrip("/")
+key = required("E2B_API_KEY")
 targets = {
     "img": {"kind": "image"},
     "sbx": {"kind": "sandbox", "memory": False},
     "snp": {"kind": "sandbox", "memory": True},
 }
-kind = os.environ["BUILD_KIND"]  # img, sbx, snp
+kind = required("BUILD_KIND")
+if kind not in targets:
+    raise ValueError("BUILD_KIND must be img, sbx or snp")
+trigger = {"fromImage": required("APP_IMAGE")}
+if kind == "snp":
+    trigger.update(startCmd=required("APP_START"), readyCmd=required("APP_READY"))
 
 def call(method, path, body=None, extra=None):
     headers = {"X-API-KEY": key, "Content-Type": "application/json"}
@@ -71,10 +84,9 @@ registered = call("POST", "/v3/templates",
     {"name": "explicit-example", "profile": "e2b", "cpuCount": 2, "memoryMB": 6144},
     register_headers)
 tid, bid = registered["templateID"], registered["buildID"]
-print("Keep registration/build handles:", tid, bid)
-trigger = {"fromImage": os.environ["APP_IMAGE"]}
-if kind == "snp":
-    trigger.update(startCmd=os.environ["APP_START"], readyCmd=os.environ["APP_READY"])
+print("Registration:", tid, "Build:", bid, flush=True)
+print(f"Status: GET /templates/{tid}/builds/{bid}/status", flush=True)
+print(f"Remove an unused registration: DELETE /templates/{tid}", flush=True)
 call("POST", f"/v2/templates/{tid}/builds/{bid}", trigger)
 deadline = time.monotonic() + 900
 while True:
@@ -105,6 +117,13 @@ DELETE 等待所有权清理完成。结果不明时不要盲目重复 Trigger�
 
 ## 模板 ID 与工件权威
 
+| 手中的身份 | 在哪里使用 |
+|---|---|
+| Register 返回的 transient TemplateID 和 BuildID | Trigger、查询状态与取消操作使用原来的两个 ID。注册后决定放弃时，用 transient TemplateID 删除注册。 |
+| 成功状态返回的 canonical TemplateID | 用来创建 Sandbox。保存此 ID 及其依赖的工件和密钥；Build 记录可独立删除。 |
+
+Trigger 或轮询超时后，先用原句柄查询状态。仍在执行时可取消，或显式请求取消并删除。处理 `202` 和最终状态的方法见[取消与删除 Build 记录](#cancel-and-delete-a-build-record)。
+
 ```
 persist  templateID = <profile>-<kind>-<base64url(canonical-portable-ref)>
                                             profile∈{e2b,bare}; kind∈{img,sbx,snp}
@@ -128,15 +147,14 @@ transient templateID = transient-<registration-id>  保留以查询、取消和�
 
 ## Build API
 
-实现 e2b **v2 build system** 的端点族(SDK `Template.build` / CLI 走它);构建语义与
-资源池见 [按目标执行与发布](#execution-and-publication)。
+Node 提供下列 e2b Build 端点，供 SDK `Template.build` 和 CLI 使用。集群 Router 支持注册、触发、状态查询、取消和删除。COPY 上传协商以及列出本节点的就绪模板需要直连相应 Node。参见[集群客户端接入](cluster_zh.md#client-access)与[按目标执行与发布](#execution-and-publication)。
 
 | 操作 | 方法 + 路径 | 要点 |
 |---|---|---|
 | register | `POST /v3/templates` → 202 | body `{name, tags, profile?, cpuCount, memoryMB, metadata?, envVars?}`;CPU/memory 定义用于准入和 A/B 阶段沙箱规格的不可变 **Build.Resources**,最终目标 Sandbox 资源独立解析. `X-Kuasar-Sandbox-Builder.resources` 可声明同值并补 storage;同维度不等即 400. Builder `target` 是 register-only immutable 定义; `X-Kuasar-Sandbox-Resource` 则定义最终 Sandbox template resources, 不供 A/B 使用. `profile∈{e2b,bare}`,省略取 `e2b`;响应返回请求的 `target`。声明了 workspace 时须显式指定 Sandbox 目标 |
 | trigger | `POST /v2/templates/{tid}/builds/{bid}` → 202 | body 兼容 `{fromImage, fromTemplate, fromImageRegistry{username,password}, steps[], startCmd, readyCmd}`;只允许一次 `registered→waiting`。兼容的 `cpuCount/memoryMB` 仅可断言等于注册值,放大或缩小均在 credential/COPY/queue 副作用前 400。Trigger 可重发已注册 Network 或仅含已注册 target 的 Builder 头作为等值断言；注册时未给值或值不同，在 Hook/COPY/credential/queue 副作用前返回 400。其他 Builder 选项、Resource 等配置头和非空 Trigger metadata 仍拒绝;execution 不足时留在固定节点 FIFO waiting |
 | status | `GET /templates/{tid}/builds/{bid}/status` | 回基本 SDK 字段, requested `target`, 终态 derived `kind`, 及规范化 `resources{cpuMilli,memoryBytes,storageBytes}`, `cancelRequested`, `deleteRequested`, `executionClaimed`, `runID`, `storageEnforcement` 和当前 `phase{name,sandboxID}`;进行中 SDK status 仍统一为 `building`,内部 phase/claim 不丢失 |
-| files | `GET /templates/{tid}/files/{hash}` → 201 | COPY context 上传协商:`tid→build→归属`校验后回 `{present, url}`——present 即对象已在桶(客户端跳过上传),url 为**直传桶的 presigned PUT**(字节不过控制面);未配 `files_storage`→**501**,未知/非属主 tid→**404**。详见 [按目标执行与发布](#execution-and-publication) |
+| files | `GET /templates/{tid}/files/{hash}` → 201 | 仅 Node API 提供此路由。COPY context 上传协商:`tid→build→归属`校验后回 `{present, url}`——present 即对象已在桶(客户端跳过上传),url 为**直传桶的 presigned PUT**(字节不过控制面);未配 `files_storage`→**501**,未知/非属主 tid→**404**。详见 [按目标执行与发布](#execution-and-publication) |
 | list | `GET /templates` | 本租户 ready 模板;`templateID` 列为持久 id,同时回不可变 `profile`、requested `target` 和 resolved artifact `kind` |
 
 <a id="cancel-and-delete-a-build-record"></a>
@@ -224,7 +242,7 @@ resolved execution。仅缺少当前 schema marker 的不兼容开发数据库�
 
 构建声明了至少一个 workspace，或从来源模板继承了 workspace 时，须在注册时显式指定 `builder.target`。要生成仅含磁盘的模板，使用 `{"kind":"sandbox","memory":false}`；要保存内存，使用 `{"kind":"sandbox","memory":true}`。即使存在 start/ready 命令，省略 `target` 或选择 Image 都会报错。传入空 workspace 数组且来源也没有 workspace 时，仍可使用自动选择。
 
-无 workspace 的构建省略目标时，会计入来源 E 的默认命令。任一有效 start/ready 命令非空时生成内存 Sandbox，否则生成 Image。显式选择 Sandbox 时，省略 `memory` 等同于 false。显式 `null`、未知或重复字段、`image+memory:true` 均无效。显式 Image 与本次 trigger 显式 start/ready 冲突，并忽略来源 E 的命令。
+`e2b` Build 省略目标且无 workspace 时，会计入来源 E 的默认命令。任一有效 start/ready 命令非空时生成内存 Sandbox，否则生成 Image。`bare` profile 省略目标时，Register 按 Image 校验；该 profile 的 Trigger 拒绝非空的 `startCmd` 和 `readyCmd`。显式选择 Sandbox 时，省略 `memory` 等同于 false。显式 `null`、未知或重复字段、`image+memory:true` 均无效。显式 Image 与本次 trigger 显式 start/ready 冲突，并忽略来源 E 的命令。
 
 其中 `resources` 只定义 Build execution/admission resources,referer/registry 只控制本次模板构建。
 target 和这些 build-only 字段解析后均从模板 metadata 中剥离,
@@ -275,168 +293,6 @@ Build 临时 VM 与最终模板使用同一 NetworkSpec resolver；未声明 hos
   Create/restore 仍可恢复逻辑网络。IMG 没有 Sandbox metadata 通道，只使用当前 Create/group/node
   配置，绝不从 retention 内旧 Build row 回填；SBX/SNP 长期权威是自身 E。
 
-<a id="task-handoff"></a>
-
-## 任务交接
-
-复用已认证的 [节点 config socket/run 平面](node_zh.md#local-control-channels)。业务身份、exact RunID 与已锁定 task pidfile 在解密 provider 前验证。共享平面维护分配、phase/result envelope；下述为 Build 专属 payload。
-
-- **run-builder**:取得 bid 后锁
-  `<BuildRunDir>/builder.pid`,以 bid + exact run-id 取 bootstrap。
-  fromImage 与 IMG fromTemplate 在这一次 RPC 中直接取得最终 BuildSpec；SBX/SNP fromTemplate
-  则安装 authoritative `MANIFEST_KEY`,在本进程执行 cold/E-selection Artifact prepare；SNP
-  只以 S 定位 E，完整 E/source-image config 与已过滤的 sorted ref-location 留在 task 内，
-  向 conductor 只提交非秘密 bounded summary 并等待最终 BuildSpec。reader/fetcher
-  在提交前已显式关闭，conductor 不读取任何 tenant artifact。run-builder 将本地保留结果合入
-  final spec 后**驻留**驱动 target-aware、最多三阶段的构建流水线([按目标执行与发布](#execution-and-publication)):各阶段沙箱(`sandbox-ctl run`)是它的直接子进程,
-  整个构建计入本单元 cgroup;结束把结果
-  `{target, exactly-one-of image_ref|sandbox_ref|snapshot_ref, start_cmd, ready_cmd, error, failure_stage}` 经 config-socket 回传。根cfg读取、
-  prepare RPC、phase report与pipeline统一在同一个absolute deadline内预留最多最后5秒用于持久
-  回传结果；剩余预算不足10秒时预留其一半，避免短timeout在工作开始前即过期，同时不会重置
-  或延长总预算。只有最终result POST可使用这段尾窗。
-  BuildID 始终是持久业务身份并原样作为目录 leaf；48-byte 上限保证最深 phase UDS 在
-  支持的 RunRoot 下仍不超过 Linux `sun_path`。
-
-- `POST /internal/task/build/bootstrap`(run-builder;req `{build_id,run_id,version}`)
-  当前 BuildTask schema 为 v9（v9 要求 systemd 策略以及基于完整来源和最终镜像默认值的产品 envd 环境投影；v8 在执行与目标资源中携带整体及单盘 diffstore QoS；v7 携带当前节点的 runtime 启动超时策略；v6 要求来源命令存在性摘要以按实际目标准备配置;v5 分离 checkpoint-location 与 image-class Bundle publication，
-  删除旧 broad `publish_location_parent`；v4 增加 register-time requested target，并把 SBX/SNP
-  source 收敛为通用 cold Sandbox E；v3 以 `run_dir`/`base_dir` 替代混合语义 workdir，
-  `checkpoint_mode` 自 v2 起必需),sandbox ArtifactPrepare
-  schema 独立为 v5（v5 返回精确根 S/E 对，并以 RunID 与 resolution digest 绑定；v4 增加 Build-only image Bundle publication preflight；v3 增加只供 Build source 使用的 image-config 读取 capability、同一
-  Bundle 内 E/image 的 carrier scope，以及 portable allocatable/deflate resource defaults；v2 以 typed E/S、durable
-  LaunchMode 和 bounded network/disk summary 取代旧 v1 Snapshot-only wire),两个版本号独立演进；bootstrap 和 build prepare 的版本不匹配均在读取
-  secret-bearing provider 前返回 400,
-  防止旧 task 静默忽略 QoS 或必需的 publication 语义。部署配套 node-ctl 与 Conductor 时须替换旧预启动 builder 单元，参见 [QoS 升级与回退](node-resource_zh.md#diff-cow-qos)。参见 [build_task.go](../internal/configsock/build_task.go)
-  与 [sandbox_task.go](../internal/configsock/sandbox_task.go)。v6 引入的可选 Build-only 命令存在性摘要与 digest 字段仍受当前 BuildTask gate 保护,不回传命令文本;普通 Sandbox preparation 不使用该 Build-only 字段。认证后返回 task env 与 exactly one of
-  `Final|Prepare`。Final 是
-  **BuildSpec(构建工作单)**:`{build_id, profile, run_dir, base_dir, from_image | from_template
-  (+kind), requested_target?, checkpoint_mode, steps[], start_cmd, ready_cmd, paths, net,
-  resources, sandbox_resources, sandbox_spec/namespaces/env, mmds_enabled, envd_token,
-  insecure, platform, runtime_timeouts, timeouts}`；task env 含
-  `MANIFEST_KEY`、可信节点的 `KUASAR_SECRET_PLUGINS` 配置，以及租户 `FLATTEN_*` 拉取凭据。artifact Prepare 含 RunID、source kind/ref、恢复已准备 Snapshot 时的受理 E、LaunchMode、manifest config、
-  ref-location parent、ref 上限和从 execution claim 起算的绝对 deadline。task 读取根 cfg 后向
-  `POST /internal/task/build/prepare` 提交 `{build_id,run_id,version,summary}`；相同对与 digest replay 返回同一 final result，
-  冲突返回 409，HTTP waiter 取消不撤销已接受 summary。`paths` 是宿主侧工件与工具
-  (kernel / runtime / 两个 diff template / sandbox-ctl /
-  仅用于 referrer-hit 校验的宿主 flatten-ctl / manifest_config);`net` 是 serve 预先 attach 的
-  网络槽(tapfd transport、mac、inner_ip、nexthop、hostname、dns),全构建复用。
-  SBX task 直接读取 E；SNP task 只读取 S 的 `sandbox_ref` 来定位并读取 E，丢弃 S memory
-  payload/from-refs。返回 conductor 的 bounded summary 包含精确根 S/E 对；完整 E config
-  与选中的 runtime argv source ref 留在 run-builder 进程内，随后强制 Phase B materialize。
-  run-builder 据此自建阶段沙箱([按目标执行与发布](#execution-and-publication));仅在该构建单元运行期间可取(serve 持挂
-  pending 状态,单元退出即失效)。
-
-<a id="builder-unit-and-process-lifecycle"></a>
-
-### Builder unit 与进程生命周期
-
-单元安装、共享 pool 分配与 cgroup 基础设施见 [进程管理(systemd 模板单元,启动时自动生成安装)](node_zh.md#systemd-pools)；日志 target、身份与发送限制见 [Journal 输出](observability_zh.md#logs)。
-
-**builder 单元**(`%i` = run-id):
-
-```ini
-# sandbox-builder@.service (生成内容)
-[Unit]
-Description=kuasar image build runner %i
-CollectMode=inactive-or-failed
-
-[Service]
-Type=exec
-WorkingDirectory=/run/sandbox
-StandardError=journal
-# 关闭此单元日志限流以保留构建细节；不保证 journal 故障下零丢失（日志:journald 单汇 + 标签词表）
-LogRateLimitIntervalSec=0
-ExecStart=<node-ctl> run-builder --pidfile=/run/sandbox/runners/%i.pid \
-          --config-socket=/run/sandbox/node-ctl.socket --run-id=%i
-ExecStopPost=/bin/rm -f /run/sandbox/runners/%i.pid
-KillMode=control-group
-Slice=sandbox-builder.slice
-# phase ctl/vmm 子 cgroup 与可信 VMM cgroup FD
-Delegate=yes
-```
-
-builder 取得 bid 后再锁
-`<BuildRunDir>/builder.pid`,取 exact-run bootstrap；artifact source
-完成 task-local root prepare 和第二阶段后再取最终 BuildSpec,image 路径在 bootstrap 内直接取 final,
-**驻留**驱动 target-aware、最多三阶段的流水线([按目标执行与发布](#execution-and-publication)),阶段沙箱(`sandbox-ctl run` + cloud-hypervisor)是其
-直接子进程、整个构建计入本单元 cgroup,结果经 config-socket 回传。`KillMode=control-group`
-保证 StopUnit/超时连阶段 VM 一并回收。
-
-全局 execution 准入成功后，按资源容量、权限、供给及使用率选资源池，再按优先级选择
-builder pool，同级随机。size 保持 idle 目标含义。制品准备取得权威容量后可以在最终
-启动前更换准备实例。单个 Build 实际执行的全部阶段
-仍由同一 builder 驱动，不进入普通 runner pool。全局 registration/execution ledger、
-FIFO/claim 与清理释放顺序不变。共享模板仅安装/枚举去重，pool 不去重。
-
-资源池调度预留先覆盖潜在串行阶段中的最大容量；实际阶段开始时，在同一资源池中以
-该阶段 Capacity 替换。前一阶段完成先持久化，再确认 VM/运行预留已释放，下一阶段才
-能开始；该预留不构成额外 Builder 业务配额或外层 cgroup 限额。准备 worker 不启动 VM。
-准备需要换池时，先停止旧 worker，再解除绑定，由替代 worker 重新准备并核对 summary，
-最后发布运行配置。
-
-StartUnit 前登记 RunID 的创建池；assignment 后保留实际 unit 归属，直到原生命周期清理。
-重启按配置模板恢复实际 unit，保留先查持久 Build 绑定的 WaitAssignment 重试路径。
-取消、终态删除、失败、已接受结果与待清理归属均使用实际 unit；枚举失败不能清空归属。
-仍有执行或待清理归属的模板必须保留配置，旧未分配预热进程按 orphan 清理，新 pool 独立补齐。
-
-Builder service 和 sandbox-builder.slice 负责进程归属, 委托与整组回收,orchestrator 不增加
-由 Builder 业务配额派生的外层 CPUQuota/MemoryMax/MemoryHigh 或 weight 强制策略；
-显式[资源池放置 drop-in](node-resource_zh.md#pool-systemd-placement) 另行安装。有限 execution 准入资源允许非零 builder_pool_size;
-idle 单元不持有 Build claim. idle 与按需 worker 都必须先有持久 execution claim,再成功
-绑定 exact run-id,最后发布 assignment. 绑定失败不发布 assignment,未分配 worker 与 Build
-沿用既有 pool 和归属清理规则.
-
-不可变 Build.Resources 同时用于准入/记账以及 resolveBuildExecutionResources 的 A/B 阶段
-规格. resolveBuildTargetResources 独立解析目标 Sandbox. sandbox-ctl 负责 VMM 的
-memory.max, memory.high, CPU capacity ceiling 和 weight;ctl 保留独立的同级 cgroup.
-恢复继续核对执行身份, 存活, 持久 preparation, 已接受结果, deadline, phase 和清理归属,
-不读取 service/slice 资源属性.
-
-<a id="upgrading-an-existing-deployment"></a>
-
-#### 既有部署的一次性升级
-
-外层 systemd enforcement 契约直接删除,不替换为父级 quota, weight, memory.high, overhead
-预算或后台清理器。新 unit instance 不接收自动派生的 Builder 业务配额属性；显式资源池
-drop-in 仍生效。更新项目生成的
-sandbox-builder.slice 会删除 CPUQuota/MemoryMax 行并 reload systemd;既有 live service
-仍可能保留旧进程写入的 runtime properties,daemon-reload 不会删除这些属性的来源文件.
-
-一次性操作步骤:
-
-1. 安排维护窗口,暂缓新 Build 提交,让已有 Build 按正常生命周期完成. 核对 exact Build
-   状态, execution claim 和 runtime/phase 归属;不得为清理主动终止 live Build 或释放未完成
-   claim. 升级 writer 前保留一致的数据库/配置备份. 如带 live Build 升级,先保留其旧 runtime
-   设置直至完成;恢复不再以这些属性裁决执行有效性.
-2. `units.install=true` 由新 conductor 更新项目生成的 slice 文件;`units.install=false` 的
-   文件调整属于运维. 先核对 FragmentPath, DropInPaths 和文件内容,仅移除已确认由旧项目
-   生成的 CPUQuota/MemoryMax 指令,保留 operator drop-in 及其它单元属性.
-3. 逐个以 exact unit name 检查已经完成的旧 run. 旧 SetResources 经 D-Bus 写 runtime-only
-   属性,通常对应下列两份文件. 删除前确认来源,并确认 Build/unit 不再有执行或清理归属.
-   缺失或不同名称的文件需要检查,不得改为通配符或 systemctl revert,不得对模板, 所有
-   instance 或祖先 slice 批量执行.
-
-```bash
-unit='sandbox-builder@<completed-run-id>.service'
-systemctl show "$unit" -p ActiveState -p SubState -p ControlGroup -p FragmentPath -p DropInPaths
-systemctl cat "$unit"
-# Only after exact ownership and source confirmation:
-rm -- "/run/systemd/system.control/$unit.d/50-CPUQuota.conf" \
-      "/run/systemd/system.control/$unit.d/50-MemoryMax.conf"
-systemctl daemon-reload
-```
-
-4. 使用 `systemctl show --value -p ControlGroup <exact-unit>` 定位更新后的 slice 与新执行,
-   实际检查 cgroup 文件. 在没有运维附加策略的隔离环境中,父 service/slice 的 cpu.max 首字段
-   为 max, memory.max=max,ctl 不进入 VMM 限额. VMM memory.max, memory.high, CPU capacity
-   ceiling/weight 继续由 sandbox-ctl 管理. 已完成 service 可能已无 cgroup,不能据此证明后续
-   instance 的值;残留设置只能按已确认来源处理,不覆盖运维策略或任意祖先 slice.
-
-Store.Open 独立处理受支持 schema:存在才删除 builds.enforcement_status 单列,保留业务行,
-凭据, 已接受结果, claim 和全部真实归属,迁移错误使启动失败. 缺少 `builds.instance_config_enc` 的开发数据库须重建。新 schema/API/BuildView 不含 systemd enforcement 字段,独立的
-storageEnforcement: admission-only 语义保留. 旧 writer 仍引用已删除列,不支持混用或直接
-回退旧二进制;writer 版本协同和回退必须结合升级前的一致备份.
-
 <a id="execution-and-publication"></a>
 
 ## 按目标执行与发布
@@ -449,7 +305,7 @@ storageEnforcement: admission-only 语义保留. 旧 writer 仍引用已删除�
 Register-time `builder.target` 明确三种结果：`{kind:"image"}`、
 `{kind:"sandbox",memory:false}`、`{kind:"sandbox",memory:true}`。前两者不运行 C；
 顶层 Sandbox E 由 final image + 普通 Create config 无 VM 组装。只有 memory Sandbox
-冷启动 C 并捕获 Snapshot。run-builder 读取来源 E 时，继承的 workspace 要求注册时已显式选择 Sandbox 目标。带 workspace 的构建省略目标会报错。无 workspace 的构建省略目标时，任一有效 start/ready 命令非空即生成内存 Sandbox，否则生成 Image。有效命令包括来源 E 的默认值。
+冷启动 C 并捕获 Snapshot。run-builder 读取来源 E 时，继承的 workspace 要求注册时已显式选择 Sandbox 目标。带 workspace 的构建省略目标会报错。无 workspace 时，省略目标的解析方式见[各 profile 的命令与目标规则](#request-scoped-builder-input)。
 
 来源统一先收敛为 image 或 cold Sandbox E，再由 A/B 得到本次 Build 的顶层 image。
 Build 从不恢复来源 Snapshot S 的 memory/VMM 状态；S 只用于找到它的 E。RUN/COPY 输出扁平化的根镜像。最终 Sandbox 保留目标磁盘的初始内容，包括继承的原生数据盘。步骤对挂载盘的写入只存在于 B 的私有写层。从 E 派生沙箱时，阶段 B 为新声明的空 slot 路径挂载临时文件系统。RUN 和 COPY 可以写入这些路径，扁平化根镜像时会排除其中的内容，发布的 slot 保持未绑定。最终 S 与本次构建的 E 配对。
@@ -585,8 +441,9 @@ run-builder 对每阶段调用
   不因断流杀进程，进程以 **envd 管理进程**身份冻入快照。readyCmd 以 2s 间隔轮询至
   成功(预算 `ready_timeout_sec`)；没有 readyCmd 时，无论有无 startCmd，都执行受 Build
   absolute deadline/取消约束的固定 20 秒等待。C 没有 startCmd 也合法。随后先断
-  startCmd 流(已败则构建失败)，再 `sandbox-ctl snapshot --path-id c
-  --output <BuildBaseDir>/checkpoint` 出本地快照 bundle。
+  startCmd 流(已败则构建失败)，再执行
+  `sandbox-ctl snapshot --json --path-id c --output <BuildBaseDir>/checkpoint --mode <local|bundle> --run-root <BuildRunDir>`。
+  `c` 是此 Build 的阶段目录，`bp-c-…` 是该阶段的逻辑 SandboxID。发布使用 JSON 返回的实际快照引用。
 
 **两类 guest 信道,刻意分离**:e2b 语义命令(steps/startCmd/readyCmd)走 envd,
 与 e2b 自家模板构建逐项同形;平台机制(flatten-ctl 拉取/导出、运行时配置注入、
@@ -620,11 +477,12 @@ rootfs"——文件系统操作,不是 e2b 进程语义,故走 sandbox-ctl exec 
 envd),且**镜像无需自带 tar/gzip**(flatten-ctl 纯 Go 解包,scratch/distroless 亦可
 COPY)。三段:
 
-1. **上传协商(files 端点,[Build API](#build-api))**:客户端先 `GET /templates/{tid}/files/{hash}`,
+1. **上传协商(files 端点,[Build API](#build-api))**：客户端向持有 Build 的 Node 请求 `GET /templates/{tid}/files/{hash}`。集群 Router 的 [Build 路由](cluster_zh.md#client-access)未提供这个上传协商端点。
    服务端校验归属后回 `{present, url}`;`present=false` 时客户端把 **gzip(tar)** 上下文
-   经 presigned PUT **直传桶**(字节不过控制面,e2b SDK 同款裸 PUT)。对象 key =
-   `{prefix}/files/{aaaa}/{bb}/{uuid}/{hash}`(uuid=tid 的 uuidv7 部分;aaaa=uuid[0:4]
-   ~50 天、bb=uuid[4:6] ~5 小时,时间分桶散列前缀 + 便于按日期 GC)。隔离靠端点归属
+   经 presigned PUT **直传桶**(字节不过控制面,e2b SDK 同款裸 PUT)。对象 key 为
+   `{prefix}/files/{aaaa}/{bb}/{id}/{hash}`，其中 `id` 为去掉 `transient-` 的注册 ID，
+   `aaaa=id[0:4]`，`bb=id[4:6]`。单节点生成 UUIDv7，集群 Router 通常生成随机十六进制 ID。
+   这些前缀用于分片；回收时按对象实际年龄或明确的保留策略判断。隔离靠端点归属
    校验:只为属主签当前 tid 路径的 URL,桶私有、客户端无凭据。
 2. **触发校验**:trigger 时每个 COPY 的 (tid,hash) 经 HeadObject 确认已上传——未配
    `files_storage`→501,未上传→400,失败快。
@@ -779,6 +637,162 @@ env/files 自身可含敏感值，应与这些平台根凭据区分。
 
 **不支持**:多源 COPY(e2b executor 亦只取 src+dst)、step 级缓存(`force` 字段
 接受但忽略,总是全量执行)、服务端 Dockerfile 解析(CLI 已在客户端展开为 steps)。
+
+<a id="task-handoff"></a>
+
+## 任务交接
+
+Conductor 和所有活动、预启动的 `run-builder` 必须使用配套版本。BuildTask 当前为 v9；bootstrap 与 prepare completion 都校验精确版本。升级前排空仍在执行的工作，在接收新 Build 前替换旧的待命 builder。当前协议包含 systemd 策略、产品 envd 环境，以及 Build 执行和目标资源的整体及单盘 diffstore QoS。
+
+复用已认证的 [节点 config socket/run 平面](node_zh.md#local-control-channels)。业务身份、exact RunID 与已锁定 task pidfile 在解密 provider 前验证。共享平面维护分配、phase/result envelope；下述为 Build 专属 payload。
+
+- **run-builder**:取得 bid 后锁
+  `<BuildRunDir>/builder.pid`,以 bid + exact run-id 取 bootstrap。
+  fromImage 与 IMG fromTemplate 在这一次 RPC 中直接取得最终 BuildSpec；SBX/SNP fromTemplate
+  则安装 authoritative `MANIFEST_KEY`,在本进程执行 cold/E-selection Artifact prepare；SNP
+  只以 S 定位 E，完整 E/source-image config 与已过滤的 sorted ref-location 留在 task 内，
+  向 conductor 只提交非秘密 bounded summary 并等待最终 BuildSpec。reader/fetcher
+  在提交前已显式关闭，conductor 不读取任何 tenant artifact。run-builder 将本地保留结果合入
+  final spec 后**驻留**驱动 target-aware、最多三阶段的构建流水线([按目标执行与发布](#execution-and-publication)):各阶段沙箱(`sandbox-ctl run`)是它的直接子进程,
+  整个构建计入本单元 cgroup;结束把结果
+  `{target, exactly-one-of image_ref|sandbox_ref|snapshot_ref, start_cmd, ready_cmd, error, failure_stage}` 经 config-socket 回传。根cfg读取、
+  prepare RPC、phase report与pipeline统一在同一个absolute deadline内预留最多最后5秒用于持久
+  回传结果；剩余预算不足10秒时预留其一半，避免短timeout在工作开始前即过期，同时不会重置
+  或延长总预算。只有最终result POST可使用这段尾窗。
+  BuildID 始终是持久业务身份并原样作为目录 leaf；48-byte 上限保证最深 phase UDS 在
+  支持的 RunRoot 下仍不超过 Linux `sun_path`。
+
+- `POST /internal/task/build/bootstrap` 接收 `{build_id, run_id, version}`。该接口与 `POST /internal/task/build/prepare` 均在访问携带秘密的 provider 之前校验 BuildTask 版本，不匹配时返回 HTTP 400。工件准备载荷采用独立的 v5 协议，将精确的根 S/E 对绑定到 RunID 和解析摘要。Build 专用的可选命令摘要只报告命令是否存在，不含命令正文。参见 [BuildTask](../internal/configsock/build_task.go)、[ArtifactPrepare](../internal/configsock/sandbox_task.go) 和 [QoS 升级与回退](node-resource_zh.md#diff-cow-qos)。
+
+  认证后返回 task env 与 exactly one of
+  `Final|Prepare`。Final 是
+  **BuildSpec(构建工作单)**:`{build_id, profile, run_dir, base_dir, from_image | from_template
+  (+kind), requested_target?, checkpoint_mode, steps[], start_cmd, ready_cmd, paths, net,
+  resources, sandbox_resources, sandbox_spec/namespaces/env, mmds_enabled, envd_token,
+  insecure, platform, runtime_timeouts, timeouts}`；task env 含
+  `MANIFEST_KEY`、可信节点的 `KUASAR_SECRET_PLUGINS` 配置，以及租户 `FLATTEN_*` 拉取凭据。artifact Prepare 含 RunID、source kind/ref、恢复已准备 Snapshot 时的受理 E、LaunchMode、manifest config、
+  ref-location parent、ref 上限和从 execution claim 起算的绝对 deadline。task 读取根 cfg 后向
+  `POST /internal/task/build/prepare` 提交 `{build_id,run_id,version,summary}`；相同对与 digest replay 返回同一 final result，
+  冲突返回 409，HTTP waiter 取消不撤销已接受 summary。`paths` 是宿主侧工件与工具
+  (kernel / runtime / 两个 diff template / sandbox-ctl /
+  仅用于 referrer-hit 校验的宿主 flatten-ctl / manifest_config);`net` 是 serve 预先 attach 的
+  网络槽(tapfd transport、mac、inner_ip、nexthop、hostname、dns),全构建复用。
+  SBX task 直接读取 E；SNP task 只读取 S 的 `sandbox_ref` 来定位并读取 E，丢弃 S memory
+  payload/from-refs。返回 conductor 的 bounded summary 包含精确根 S/E 对；完整 E config
+  与选中的 runtime argv source ref 留在 run-builder 进程内，随后强制 Phase B materialize。
+  run-builder 据此自建阶段沙箱([按目标执行与发布](#execution-and-publication));仅在该构建单元运行期间可取(serve 持挂
+  pending 状态,单元退出即失效)。
+
+<a id="builder-unit-and-process-lifecycle"></a>
+
+### Builder unit 与进程生命周期
+
+单元安装、共享 pool 分配与 cgroup 基础设施见 [进程管理(systemd 模板单元,启动时自动生成安装)](node_zh.md#systemd-pools)；日志 target、身份与发送限制见 [Journal 输出](observability_zh.md#logs)。
+
+**builder 单元**(`%i` = run-id):
+
+```ini
+# sandbox-builder@.service (生成内容)
+[Unit]
+Description=kuasar image build runner %i
+CollectMode=inactive-or-failed
+
+[Service]
+Type=exec
+WorkingDirectory=/run/sandbox
+StandardError=journal
+# 关闭此单元日志限流以保留构建细节；不保证 journal 故障下零丢失（日志:journald 单汇 + 标签词表）
+LogRateLimitIntervalSec=0
+ExecStart=<node-ctl> run-builder --pidfile=/run/sandbox/runners/%i.pid \
+          --config-socket=/run/sandbox/node-ctl.socket --run-id=%i
+ExecStopPost=/bin/rm -f /run/sandbox/runners/%i.pid
+KillMode=control-group
+Slice=sandbox-builder.slice
+# phase ctl/vmm 子 cgroup 与可信 VMM cgroup FD
+Delegate=yes
+```
+
+builder 取得 bid 后再锁
+`<BuildRunDir>/builder.pid`,取 exact-run bootstrap；artifact source
+完成 task-local root prepare 和第二阶段后再取最终 BuildSpec,image 路径在 bootstrap 内直接取 final,
+**驻留**驱动 target-aware、最多三阶段的流水线([按目标执行与发布](#execution-and-publication)),阶段沙箱(`sandbox-ctl run` + cloud-hypervisor)是其
+直接子进程、整个构建计入本单元 cgroup,结果经 config-socket 回传。`KillMode=control-group`
+保证 StopUnit/超时连阶段 VM 一并回收。
+
+全局 execution 准入成功后，按资源容量、权限、供给及使用率选资源池，再按优先级选择
+builder pool，同级随机。size 保持 idle 目标含义。制品准备取得权威容量后可以在最终
+启动前更换准备实例。单个 Build 实际执行的全部阶段
+仍由同一 builder 驱动，不进入普通 runner pool。全局 registration/execution ledger、
+FIFO/claim 与清理释放顺序不变。共享模板仅安装/枚举去重，pool 不去重。
+
+资源池调度预留先覆盖潜在串行阶段中的最大容量；实际阶段开始时，在同一资源池中以
+该阶段 Capacity 替换。前一阶段完成先持久化，再确认 VM/运行预留已释放，下一阶段才
+能开始；该预留不构成额外 Builder 业务配额或外层 cgroup 限额。准备 worker 不启动 VM。
+准备需要换池时，先停止旧 worker，再解除绑定，由替代 worker 重新准备并核对 summary，
+最后发布运行配置。
+
+StartUnit 前登记 RunID 的创建池；assignment 后保留实际 unit 归属，直到原生命周期清理。
+重启按配置模板恢复实际 unit，保留先查持久 Build 绑定的 WaitAssignment 重试路径。
+取消、终态删除、失败、已接受结果与待清理归属均使用实际 unit；枚举失败不能清空归属。
+仍有执行或待清理归属的模板必须保留配置，旧未分配预热进程按 orphan 清理，新 pool 独立补齐。
+
+Builder service 和 sandbox-builder.slice 负责进程归属, 委托与整组回收,orchestrator 不增加
+由 Builder 业务配额派生的外层 CPUQuota/MemoryMax/MemoryHigh 或 weight 强制策略；
+显式[资源池放置 drop-in](node-resource_zh.md#pool-systemd-placement) 另行安装。有限 execution 准入资源允许非零 builder_pool_size;
+idle 单元不持有 Build claim. idle 与按需 worker 都必须先有持久 execution claim,再成功
+绑定 exact run-id,最后发布 assignment. 绑定失败不发布 assignment,未分配 worker 与 Build
+沿用既有 pool 和归属清理规则.
+
+不可变 Build.Resources 同时用于准入/记账以及 resolveBuildExecutionResources 的 A/B 阶段
+规格. resolveBuildTargetResources 独立解析目标 Sandbox. sandbox-ctl 负责 VMM 的
+memory.max, memory.high, CPU capacity ceiling 和 weight;ctl 保留独立的同级 cgroup.
+恢复继续核对执行身份, 存活, 持久 preparation, 已接受结果, deadline, phase 和清理归属,
+不读取 service/slice 资源属性.
+
+<a id="upgrading-an-existing-deployment"></a>
+
+#### 既有部署的一次性升级
+
+外层 systemd enforcement 契约直接删除,不替换为父级 quota, weight, memory.high, overhead
+预算或后台清理器。新 unit instance 不接收自动派生的 Builder 业务配额属性；显式资源池
+drop-in 仍生效。更新项目生成的
+sandbox-builder.slice 会删除 CPUQuota/MemoryMax 行并 reload systemd;既有 live service
+仍可能保留旧进程写入的 runtime properties,daemon-reload 不会删除这些属性的来源文件.
+
+一次性操作步骤:
+
+1. 安排维护窗口,暂缓新 Build 提交,让已有 Build 按正常生命周期完成. 核对 exact Build
+   状态, execution claim 和 runtime/phase 归属;不得为清理主动终止 live Build 或释放未完成
+   claim. 升级 writer 前保留一致的数据库/配置备份. 如带 live Build 升级,先保留其旧 runtime
+   设置直至完成;恢复不再以这些属性裁决执行有效性.
+2. `units.install=true` 由新 conductor 更新项目生成的 slice 文件;`units.install=false` 的
+   文件调整属于运维. 先核对 FragmentPath, DropInPaths 和文件内容,仅移除已确认由旧项目
+   生成的 CPUQuota/MemoryMax 指令,保留 operator drop-in 及其它单元属性.
+3. 逐个以 exact unit name 检查已经完成的旧 run. 旧 SetResources 经 D-Bus 写 runtime-only
+   属性,通常对应下列两份文件. 删除前确认来源,并确认 Build/unit 不再有执行或清理归属.
+   缺失或不同名称的文件需要检查,不得改为通配符或 systemctl revert,不得对模板, 所有
+   instance 或祖先 slice 批量执行.
+
+```bash
+unit='sandbox-builder@<completed-run-id>.service'
+systemctl show "$unit" -p ActiveState -p SubState -p ControlGroup -p FragmentPath -p DropInPaths
+systemctl cat "$unit"
+# Only after exact ownership and source confirmation:
+rm -- "/run/systemd/system.control/$unit.d/50-CPUQuota.conf" \
+      "/run/systemd/system.control/$unit.d/50-MemoryMax.conf"
+systemctl daemon-reload
+```
+
+4. 使用 `systemctl show --value -p ControlGroup <exact-unit>` 定位更新后的 slice 与新执行,
+   实际检查 cgroup 文件. 在没有运维附加策略的隔离环境中,父 service/slice 的 cpu.max 首字段
+   为 max, memory.max=max,ctl 不进入 VMM 限额. VMM memory.max, memory.high, CPU capacity
+   ceiling/weight 继续由 sandbox-ctl 管理. 已完成 service 可能已无 cgroup,不能据此证明后续
+   instance 的值;残留设置只能按已确认来源处理,不覆盖运维策略或任意祖先 slice.
+
+Store.Open 独立处理受支持 schema:存在才删除 builds.enforcement_status 单列,保留业务行,
+凭据, 已接受结果, claim 和全部真实归属,迁移错误使启动失败. 缺少 `builds.instance_config_enc` 的开发数据库须重建。新 schema/API/BuildView 不含 systemd enforcement 字段,独立的
+storageEnforcement: admission-only 语义保留. 旧 writer 仍引用已删除列,不支持混用或直接
+回退旧二进制;writer 版本协同和回退必须结合升级前的一致备份.
 
 <a id="recovery"></a>
 

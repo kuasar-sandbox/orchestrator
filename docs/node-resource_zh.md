@@ -9,9 +9,7 @@ reservation、admission、pool、水位、恢复 inventory、压力 episode 和�
 guest memory observation、Cloud Hypervisor balloon、`memory.high`、cold/restore/
 snapshot 生命周期均由 sandboxer 自闭环管理,不属于 node controller。
 
-先读单位与配置，再读请求 patch。capacity、allocatable memory、startup target 与 host reservation 各有不同的职责；后续模型、线协议及恢复部分维护扩展和诊断 controller 所需的完整实现契约。
-
-**阅读路径：** [术语](#units-and-terms) · [配置](#resource-policy) · [请求资源](#request-resources) · [资源池](#resource-pools) · [缓存额度](#elastic-cache-memory) · [模型](#resource-model) · [协议](#controller-protocol) · [准入](#admission-and-pressure) · [恢复](#recovery)
+按操作查阅：[检查容量和等待原因](#operate-resources) · [资源单位与归属](#units-and-terms) · [请求级配置](#request-resources) · [选择资源池](#resource-pools) · [排查准入和压力](#admission-and-pressure) · [恢复预留](#recovery) · [预留协议](#controller-protocol)
 
 <a id="operate-resources"></a>
 
@@ -59,6 +57,40 @@ reservation,原有 `memory.high` 继续对超过阈值的 host VMM charge 施加
 标记为 unstable 并禁止 shrink。snapshot 仍按两侧安全上界计算
 `BudgetAtSnapshot`。
 
+<a id="controller-design"></a>
+
+## 概述
+
+<a id="responsibility-boundaries"></a>
+
+### 责任边界
+
+内存控制分成两个独立流程:
+
+```text
+sandbox-local loop
+  guest MemAvailable + CH target/current
+    -> RequestedBudget
+    -> optional RequestBudget reservation RPC
+    -> memory.high / vm.resize / convergence
+
+node reservation loop
+  Admit / RequestBudget / StateSync / Release
+    -> NodeReservation
+    -> node aggregate / pool / zone / recovery
+```
+
+正常 reservation loop 不采样或写入 sandbox cgroup、不调用 CH API、不接收 Guest MemReport,
+也不推送 balloon target。恢复 inventory 会只读进程/cgroup identity、存活与保守上界
+([inventory 与 controller restart](#inventory-and-controller-restart)),但不据此实现 Guest Budget loop。Controller 原子处理 sandbox 主动请求;
+Heartbeat 返回 reservation echo,不是执行命令。
+
+Builder registration/execution 两本账与逐 Sandbox reservation 分开. 每个实际 Build 阶段
+沿用普通 sandbox-ctl Admit/Release. Build.Resources 配置 A/B 规格,目标 Sandbox 独立解析.
+生成的 Builder service/slice 承担归属、委托和整组回收，不从 Build 业务配额派生外层
+CPU/内存限额；显式池放置 drop-in 由 [systemd 放置](#pool-systemd-placement) 定义；
+现役 VMM 叶子策略和保守只读 recovery inventory 保持不变.
+
 <a id="resource-command"></a>
 
 ## 命令行接口
@@ -84,6 +116,92 @@ reservation。`drain` 只禁止新 admission,不改变任何 live reservation。
 或直接 balloon/cgroup 调整命令。
 
 `worker_blocked=no_eligible_running_sandbox` 表示当前没有可安全换出的 running 对象；节点继续保守等待，不释放他人占账。
+
+<a id="request-resources"></a>
+
+## 请求资源 schema 与优先级
+
+`resource` 与 `traffic` 按 leaf 合并,而不是整段 namespace 覆盖。`resource` 的公开 JSON 只允许:
+
+```json
+{
+  "capacity": {"cpu": 2, "memory": "8GiB"},
+  "allocatable": {"cpu": 0.5, "memory": "256MiB"},
+  "startup": {"memory": "1GiB"},
+  "network": {"bandwidth": "100MiB", "pps": 100000},
+  "diff_cow": {
+    "discard": "auto",
+    "cache_size": "32MiB",
+    "cache_idle_after": "10s",
+    "max_dirty_size": "32MiB",
+    "read_bandwidth": "50MiB",
+    "write_bandwidth": "20MiB",
+    "read_iops": 0,
+    "write_iops": 0,
+    "max_dirty_size_per_disk": "32MiB",
+    "read_bandwidth_per_disk": "50MiB",
+    "write_bandwidth_per_disk": "20MiB",
+    "read_iops_per_disk": 0,
+    "write_iops_per_disk": 0
+  }
+}
+```
+
+整个值必须是单个 JSON object。unknown、`null`、数组/scalar、trailing JSON、显式
+零/负 CPU、空/非法/非正 memory 均返回 400,错误带完整
+`kuasar-sandbox.resource.<path>`。request/template/group/header/migration token 都不能
+携带 `allocatable.deflate_on_oom`、`overhead`、`watermark_high`、`control` 或
+`sensor`:这些字段属于 node/runtime,其中 `watermark_high.ratio` 由 node policy 注入。
+合法 patch 持久化为 compact canonical JSON。
+
+固定的 leaf priority 是:
+
+```text
+node resource policy
+  < cluster group defaults
+  < create / reserve body resource
+  < X-Kuasar-Sandbox-Resource
+  < E2B first-class cpuCount / memoryMB (只覆盖 capacity 对应 leaf)
+  < portable artifact capacity constraint
+```
+
+各个叶子独立合并。group 只设 `capacity.memory`、create 只设
+`allocatable.memory` 时两者同时保留。Build row metadata 不是 Create overlay 层。其它
+namespace 遵循[Sandbox 配置透传](sandbox-lifecycle_zh.md#request-configuration)中的各自规则，多数采用 whole-namespace 覆盖。每一层都先
+严格解析,所以合法高层不能隐藏非法低层。group/reserve、standalone/cluster 与 build
+registration 共用同一 helper。
+
+节点省略脏数据上限时，请求头 `X-Kuasar-Sandbox-Resource: {"diff_cow":{"cache_size":"64MiB"}}` 只改变共享缓存容量，不增加独立脏上限。提供 `"max_dirty_size":"16MiB"` 可设置有限整体上限，`"max_dirty_size":"0"` 可清除继承上限；其他整体和单盘限制分别按叶子覆盖。原始策略、请求 metadata 和迁移 token 只保存显式叶子，恢复时由目标节点解析 diffstore 策略，独立于制品 capacity。Build 执行继承节点策略，目标 Sandbox 再叠加其请求配置。
+
+若希望新冷启动延后文件系统 discard，可在节点设置
+`sandbox.resources.diff_cow.discard: manual`，或为实例发送
+`X-Kuasar-Sandbox-Resource: {"diff_cow":{"discard":"manual"}}`。
+`auto` 保持默认的自动 discard 挂载；`manual` 对可写 ext4 根盘与数据盘（包括
+overlay upper 文件系统）明确使用 `nodiscard`。值只能是精确的 `auto` 或 `manual`。
+两种模式均保留块设备的 DISCARD 能力。manual 不安排 trim 任务；显式 trim 需要访问
+底层 ext4 文件系统，不能直接针对可见的 overlayfs 挂载。块在 trim 或复用前，已删除
+payload 仍可能占用本地空间并进入新导出。挂载范围与 runtime 兼容要求见
+[sandboxer 挂载策略契约](https://github.com/kuasar-sandbox/sandboxer/blob/main/docs/configuration_zh.md#diff-cow-policy)：
+manual 冷启动需要 Guest runtime 声明相应能力，旧 runtime 会明确报错。
+
+该叶子用于 image 启动和从 Sandbox E 冷启动。从 Snapshot S 恢复内存时保留捕获的挂载：
+renderer 在 restore host 文档中省略 `discard`，同时保留两项缓存限制。修改节点策略或
+保留的资源 patch 不会重新挂载恢复后的 Guest。请求 metadata 和迁移 token 为后续冷启动
+保留显式请求的模式；节点默认策略来自执行该次冷启动的节点。该叶子不会作为资源字段
+进入 Portable E。运行时缓存预算及其所有权不变。
+
+<a id="resource-resolution"></a>
+
+### 解析 capacity、startup 与策略
+
+最终 resolver 先确定 capacity,再解析 allocatable/startup,最后添加 node-only
+overhead/watermark/deflate/controller。node policy 中省略的 allocatable.memory 超过最终
+capacity 可安全收敛；node policy 或 request 的显式值越界拒绝。startup 与 allocatable 独立,request 显式值只需位于
+`(0,capacity.memory]`;node 显式 startup 超过最终 capacity 时收敛到 capacity,双方都未
+显式设置则取最终 capacity。static/dynamic 都渲染 startup,static 只省略 controller。
+settled policy 需要 balloon(`capacity.memory > allocatable.memory`)时最终 YAML 显式
+写入 `deflate_on_oom: true`;仅 cold startup target 非零时也会创建 balloon device,
+并使用 sandboxer 的同一 effective true 缺省。
 
 <a id="resource-policy"></a>
 
@@ -271,10 +389,7 @@ sandboxer 必须支持新 schema 和零值语义：即使没有配置新增速�
 也会包含 `max_dirty_size: "0"`。旧严格解析器拒绝新增字段和零脏上限。回退前应移除新增
 字段，并将显式零整体脏上限改为旧版本支持的正值配置。
 
-Conductor 与 `node-ctl` runner/builder 必须部署配套版本，并替换仍运行旧二进制的预启动
-单元。BuildTask schema v8 在 bootstrap 和 prepare completion 两个入口拒绝旧 builder，
-避免其旧资源解码器先丢弃新增限制，再启动已经升级的 sandboxer。混用旧 builder 会使
-任务请求失败，不会带着部分生效的 QoS 执行；仅升级 sandboxer 不能更新这些 builder。
+升级时部署配套的 Conductor 和 `node-ctl` runner/builder，并替换仍使用旧程序的预热单元。bootstrap 和 prepare completion 都会按[当前 BuildTask 协议](node-build_zh.md#task-handoff)核对版本。版本不符会拒绝请求，防止旧 Builder 忽略新磁盘限制后启动任务。
 回退 Conductor 前应先完成或排空在途 Build，或保留兼容的新 Conductor 完成恢复。
 已持久化的 Build preparation 记录也包含新资源字段，仅删除节点配置中的新字段，
 不能让旧版本读取这些记录。
@@ -320,94 +435,7 @@ Portable Sandbox schema 不携带网络 QoS 策略。Cloud Hypervisor snapshot �
 包含源侧限流器配置；恢复时用当前 Host 策略完整替换，包括清除一个或全部限制。
 该入口不热更新已经运行的沙箱。
 
-BuildTask 保持 v9。新二进制接受没有网络资源字段的旧配置与任务数据，对这些字段
-保持默认不限速。可选网络策略不引入新的 wire-version 门禁。
-
-<a id="request-resources"></a>
-
-## 请求资源 schema 与优先级
-
-`resource` 与 `traffic` 按 leaf 合并,而不是整段 namespace 覆盖。`resource` 的公开 JSON 只允许:
-
-```json
-{
-  "capacity": {"cpu": 2, "memory": "8GiB"},
-  "allocatable": {"cpu": 0.5, "memory": "256MiB"},
-  "startup": {"memory": "1GiB"},
-  "network": {"bandwidth": "100MiB", "pps": 100000},
-  "diff_cow": {
-    "discard": "auto",
-    "cache_size": "32MiB",
-    "cache_idle_after": "10s",
-    "max_dirty_size": "32MiB",
-    "read_bandwidth": "50MiB",
-    "write_bandwidth": "20MiB",
-    "read_iops": 0,
-    "write_iops": 0,
-    "max_dirty_size_per_disk": "32MiB",
-    "read_bandwidth_per_disk": "50MiB",
-    "write_bandwidth_per_disk": "20MiB",
-    "read_iops_per_disk": 0,
-    "write_iops_per_disk": 0
-  }
-}
-```
-
-整个值必须是单个 JSON object。unknown、`null`、数组/scalar、trailing JSON、显式
-零/负 CPU、空/非法/非正 memory 均返回 400,错误带完整
-`kuasar-sandbox.resource.<path>`。request/template/group/header/migration token 都不能
-携带 `allocatable.deflate_on_oom`、`overhead`、`watermark_high`、`control` 或
-`sensor`:这些字段属于 node/runtime,其中 `watermark_high.ratio` 由 node policy 注入。
-合法 patch 持久化为 compact canonical JSON。
-
-固定的 leaf priority 是:
-
-```text
-node resource policy
-  < cluster group defaults
-  < create / reserve body resource
-  < X-Kuasar-Sandbox-Resource
-  < E2B first-class cpuCount / memoryMB (只覆盖 capacity 对应 leaf)
-  < portable artifact capacity constraint
-```
-
-各个叶子独立合并。group 只设 `capacity.memory`、create 只设
-`allocatable.memory` 时两者同时保留。Build row metadata 不是 Create overlay 层。其它
-namespace 遵循[Sandbox 配置透传](sandbox-lifecycle_zh.md#request-configuration)中的各自规则，多数采用 whole-namespace 覆盖。每一层都先
-严格解析,所以合法高层不能隐藏非法低层。group/reserve、standalone/cluster 与 build
-registration 共用同一 helper。
-
-节点省略脏数据上限时，请求头 `X-Kuasar-Sandbox-Resource: {"diff_cow":{"cache_size":"64MiB"}}` 只改变共享缓存容量，不增加独立脏上限。提供 `"max_dirty_size":"16MiB"` 可设置有限整体上限，`"max_dirty_size":"0"` 可清除继承上限；其他整体和单盘限制分别按叶子覆盖。原始策略、请求 metadata 和迁移 token 只保存显式叶子，恢复时由目标节点解析 diffstore 策略，独立于制品 capacity。Build 执行继承节点策略，目标 Sandbox 再叠加其请求配置。
-
-若希望新冷启动延后文件系统 discard，可在节点设置
-`sandbox.resources.diff_cow.discard: manual`，或为实例发送
-`X-Kuasar-Sandbox-Resource: {"diff_cow":{"discard":"manual"}}`。
-`auto` 保持默认的自动 discard 挂载；`manual` 对可写 ext4 根盘与数据盘（包括
-overlay upper 文件系统）明确使用 `nodiscard`。值只能是精确的 `auto` 或 `manual`。
-两种模式均保留块设备的 DISCARD 能力。manual 不安排 trim 任务；显式 trim 需要访问
-底层 ext4 文件系统，不能直接针对可见的 overlayfs 挂载。块在 trim 或复用前，已删除
-payload 仍可能占用本地空间并进入新导出。挂载范围与 runtime 兼容要求见
-[sandboxer 挂载策略契约](https://github.com/kuasar-sandbox/sandboxer/blob/main/docs/configuration_zh.md#diff-cow-policy)：
-manual 冷启动需要 Guest runtime 声明相应能力，旧 runtime 会明确报错。
-
-该叶子用于 image 启动和从 Sandbox E 冷启动。从 Snapshot S 恢复内存时保留捕获的挂载：
-renderer 在 restore host 文档中省略 `discard`，同时保留两项缓存限制。修改节点策略或
-保留的资源 patch 不会重新挂载恢复后的 Guest。请求 metadata 和迁移 token 为后续冷启动
-保留显式请求的模式；节点默认策略来自执行该次冷启动的节点。该叶子不会作为资源字段
-进入 Portable E。运行时缓存预算及其所有权不变。
-
-<a id="resource-resolution"></a>
-
-### 解析 capacity、startup 与策略
-
-最终 resolver 先确定 capacity,再解析 allocatable/startup,最后添加 node-only
-overhead/watermark/deflate/controller。node policy 中省略的 allocatable.memory 超过最终
-capacity 可安全收敛；node policy 或 request 的显式值越界拒绝。startup 与 allocatable 独立,request 显式值只需位于
-`(0,capacity.memory]`;node 显式 startup 超过最终 capacity 时收敛到 capacity,双方都未
-显式设置则取最终 capacity。static/dynamic 都渲染 startup,static 只省略 controller。
-settled policy 需要 balloon(`capacity.memory > allocatable.memory`)时最终 YAML 显式
-写入 `deflate_on_oom: true`;仅 cold startup target 非零时也会创建 balloon device,
-并使用 sandboxer 的同一 effective true 缺省。
+未设置可选网络限制时，兼容的配置和任务仍使用默认的不限速行为。Builder 对等端必须符合 [BuildTask 版本要求](node-build_zh.md#task-handoff)。
 
 <a id="resource-pools"></a>
 
@@ -577,21 +605,7 @@ outbox，再发新许可。已知缓存上限保守独立占账；无法确认�
 过期文件，保留其他管理员文件。请勿手工占用此命名空间。
 `units.install: false` 时不读取引用文件、不安装也不 reload，继续由外部管理。
 
-检查 `lscpu -e` 与 `/sys/devices/system/node/node0/cpulist` 后，节点 0 的文件可采用：
-
-```ini
-[Service]
-CPUAffinity=
-CPUAffinity=0-7
-AllowedCPUs=
-AllowedCPUs=0-7
-NUMAPolicy=bind
-NUMAMask=
-NUMAMask=0
-AllowedMemoryNodes=
-AllowedMemoryNodes=0
-```
-
+按[节点的 NUMA 部署步骤](node_zh.md#numa-deployment-with-multiple-pools)为实际拓扑编写 drop-in，检查模板和运行中单元的 CPU/内存节点集合。
 使用主机实际拓扑配置 CPUAffinity、AllowedCPUs、NUMAPolicy、NUMAMask 和
 AllowedMemoryNodes，并确认祖先 cgroup 允许对应集合。配置在预热前作用于模板；
 reload 不会搬迁已启动进程。Builder 外层不增加 CPUQuota/MemoryMax/MemoryHigh，
@@ -652,41 +666,111 @@ headroom；SNP memory 和 memory Resume 使用 sandboxer 的权威快照预算�
 
 ### 验证 NUMA 放置
 
-在[双 NUMA 节点用例](../test/e2e/manual/resource-pools.sh)中，用 `RESOURCE_POOL_NUMA_NODES="0 1"` 指定两个实际带内存的节点。使用准备好的 E2E 产品和 helper，在具备 KVM、systemd、cgroup v2 和磁盘临时目录的隔离主机执行。检查 VMM 的 CPU 和内存掩码、Conductor 重启后的两套池账本，以及跨池恢复后的 guest 进程和磁盘数据。[单节点部署步骤](node_zh.md#numa-deployment-with-multiple-pools)给出了生产配置及检查命令。
+按[部署步骤](node_zh.md#numa-deployment-with-multiple-pools)将运行中的 VMM 的 CPU 和内存节点集合与所属资源池在主机上的实际 NUMA 拓扑进行比对。Conductor 重启后，使用 `node-ctl resource list` 和 `node-ctl resource pressure` 核对各池的预留。跨池 Resume 后，在目的池核对预留及 VMM 实际放置。
 
-<a id="controller-design"></a>
+<a id="admission-and-pressure"></a>
 
-## 概述
+## Admission 与调度投影
 
-<a id="responsibility-boundaries"></a>
+<a id="admission"></a>
 
-### 责任边界
+### admission
 
-内存控制分成两个独立流程:
+Cold 使用 StartupBudgetMemory；内存 restore 使用现役 AllocatableAtSnapshot 字段，
+值仍为 sandboxer 的权威 BudgetAtSnapshot。RSS、压缩大小、guest 峰值、预计业务完成都
+不能替代它。Initial memory 必须在与 aggregate/grow 相同的 State 临界区内完整兑现。
 
-```text
-sandbox-local loop
-  guest MemAvailable + CH target/current
-    -> RequestedBudget
-    -> optional RequestBudget reservation RPC
-    -> memory.high / vm.resize / convergence
+Orchestrator 从最终 durable source 和解析后的 launch mode 分类；进程内 lookup 将
+resource 连接 peer PID 与当前 runner pidfile 核对。RPC 字段、metadata、模板 kind、
+urgency、Origin 均不能赋予恢复特权。Snapshot 模板创建仍是 Create。已 durable starting
+的操作在水位改变后保留同一 accepted 身份和异步生命周期；后续资源等待不伪装为无副作用拒绝。
 
-node reservation loop
-  Admit / RequestBudget / StateSync / Release
-    -> NodeReservation
-    -> node aggregate / pool / zone / recovery
-```
+普通新建要求 I<=StartupPool、P-R-E 足够、启动预算和 rate token 可用。
+合法内存恢复使用串行完整预算通道：无其他启动占用，实际 I 不截断记账，到 Settled 或
+确认 Release 前不并发新启动。允许 I>StartupPool，必要时允许 I>P-E，但扣除其他保护后
+必须 R+I<=P。宿主/操作保留区在 P 之外，永不授予。完整保存源能力在显式 Pause 接管后仍
+保留；critical 豁免只属于当前资源恢复义务。I>P 明确失败并保留源。
 
-正常 reservation loop 不采样或写入 sandbox cgroup、不调用 CH API、不接收 Guest MemReport,
-也不推送 balloon target。恢复 inventory 会只读进程/cgroup identity、存活与保守上界
-([inventory 与 controller restart](#inventory-and-controller-restart)),但不据此实现 Guest Budget loop。Controller 原子处理 sandbox 主动请求;
-Heartbeat 返回 reservation echo,不是执行命令。
+有界 admission queue 按 FIFO 年龄逐项复核，不被新近不再合格的 Create 或内存不足的
+队首阻挡。每次重查当前 launch 身份，超时/迟到工作只能取消同一身份的未兑现保护。
+启动槽/token 等待保留 resume 保护，但不累计内存失败轮次。Replay/StateSync 原子替换
+已有占账；断连、TTL 或不明清理不能把已占账消费者变成可用空间。
 
-Builder registration/execution 两本账与逐 Sandbox reservation 分开. 每个实际 Build 阶段
-沿用普通 sandbox-ctl Admit/Release. Build.Resources 配置 A/B 规格,目标 Sandbox 独立解析.
-生成的 Builder service/slice 承担归属、委托和整组回收，不从 Build 业务配额派生外层
-CPU/内存限额；显式池放置 drop-in 由 [systemd 放置](#pool-systemd-placement) 定义；
-现役 VMM 叶子策略和保守只读 recovery inventory 保持不变.
+
+显式 cold 恢复按普通恢复水位规则，不享有资源内存恢复的 critical 豁免或完整保存内存预算例外。
+可信 launch lookup 同时核对当前 runner pidfile 内容及同一已打开文件上的活跃 POSIX 锁持有者。
+
+内存预算、启动并发、竞争需求和保护额度均属于所选资源池；请求级 admission 令牌桶
+仍为节点级。声明容量预留和可用 worker 槽位不能代替精确运行内存 Admit。
+
+<a id="resourceprobe-and-cluster-load"></a>
+
+### ResourceProbe 与 cluster load
+
+`ResourceProbe.Allocated` 和 cluster projected memory load 使用
+`reservedMemory`,不是 host charge。E2B `memoryMB` 继续表示 Capacity/SKU。
+
+per-sandbox resource stats 读取当前 sandbox-ctl owner,独立于 controller heartbeat/reservation 路径:
+
+- `cpuCapacity`: 生效 capacity,单位为核;`cpuAllocatable`: 映射到 `cpu.weight` 的相对调度规格,不表示 fractional-core 硬 quota 或性能保证.
+- `memoryCapacity`: 生效 Capacity 字节数;`memoryHeadroom`: 最终 `resources.allocatable.memory`,表示气球 headroom,不是 Budget、guest free memory 或 NodeReservation.
+- `memoryReserved`: 动态 controller 有观测时的当前 NodeReservation,否则省略.
+- `memoryUsed`: 宿主 VMM `memory.current`;`cpuSeconds`: 同一个 cgroup 的 `cpu.stat.usage_usec / 1e6`. 不额外增加 ctl/guest CPU,不扣 inactive-file/balloon,不按 guest capacity 截断.
+- `timestampUnix`: 实际观测时间. 缺失的宿主字段分别省略,合法零值仍可见. 来源重建时 CPU seconds 可以重置;native usage 负责生命周期累计.
+
+静态/动态模式以及 usage 或 telemetry 关闭时均可读取. 读取不修改 RequestBudget、admission、recovery charge、heartbeat 采样和已有 build-phase reservation 释放 fence. 原生 API 删除 `cpuCount`/`memTotal`/`memAllocatable`/`memUsed`,reservation 和 headroom 使用各自明确名称. [即时 resource / traffic stats](observability_zh.md#native-stats-api) 定义响应有效性、错误和数值精度. E2B 兼容 metrics 保持自己的字段名和含义.
+
+<a id="recovery"></a>
+
+## 可靠性
+
+<a id="inventory-and-controller-restart"></a>
+
+### inventory 与 controller restart
+
+lifecycle lease 保存 sandbox identity、Capacity、headroom、cold startup headroom、cgroup
+identity 和 feature 信息。controller 启动扫描 lease、managed pidfile 与 configured
+cgroup roots。此前 Conductor 已恢复持久逻辑池/资源池身份、worker 槽位和声明容量账本；
+inventory 再计入对应运行池，无法确认的受管消费者不能被当作空闲。完整兼容规则见
+[池恢复](#pool-compatibility-and-recovery)。
+
+1. 已知 lease 按 Capacity provisional charge。
+2. identity 不完整的 live cgroup 按可证明的保守上界 charge。
+3. sandbox 重新连接后发送 StateSync。
+4. State 在一个临界区中删除 provisional charge 并插入 sandbox 上报的
+   NodeReservation。
+
+controller 不读取旧持久化 state schema,也不从 memory.current 重建 Guest Budget。
+恢复的只读检查包括 cgroup.events、cgroup.procs、进程 cgroup identity 与 memory.max,
+用于存活/保守记账,不是第二个 Guest 内存控制器。
+
+<a id="lost-responses-and-reconnects"></a>
+
+### response loss 与 reconnect
+
+- grow 响应丢失时,sandbox 尚未据此执行 high/deflate,仍保留本地旧 baseline;
+  StateSync 原子替换 node provisional charge,不会少记。
+- shrink commit 响应丢失时,balloon current 已收敛且 `memory.high` 已降低;
+  sandbox 因而使用已完成的较小 baseline。node 已提交时双方相等,node 未提交时
+  StateSync 完成释放。继续使用旧的大 baseline 反而可能让 sandbox 复用 node
+  已释放并重新分配的 headroom。
+- Heartbeat mismatch 触发 reconnect/StateSync,不会把 echo 当作执行命令。
+- stale heartbeat 和 host charge 只能更新诊断时间/数值,不能改变 reservation。
+
+<a id="reservation-lifecycle"></a>
+
+### reservation 生命周期
+
+startup TTL 将未完成启动标记为 `startup_expired`，不授权释放存活消费者的占账。
+只要连接仍活跃，或 inventory 发现 locked lease/managed pidfile、populated cgroup，
+sweeper 就保留 reservation。检查出错且不能确认为对象已消失时，也保守保留占账。
+只有启动已过期或断连 heartbeat 已陈旧、且消费者确认消失，才可被 sweeper 清理。
+已确认的 Release 与符合条件的清理按 reservation identity/token 原子删除索引和
+aggregate charge。未知或 provisional reservation 不接受普通 grow transaction。
+
+<a id="resource-model"></a>
+
+## Node reservation 模型
 
 <a id="memory-multiplexing-model"></a>
 
@@ -773,10 +857,6 @@ NodeReservation 才是共享 node pool 当前已经承诺给该 sandbox 的额�
 - controller restart 先按 Capacity provisional charge,StateSync 后原子替换。
 - stale heartbeat、host charge 或 node 管理命令不能改变某个 sandbox 的
   reservation。
-
-<a id="resource-model"></a>
-
-## Node reservation 模型
 
 <a id="pool"></a>
 
@@ -1035,106 +1115,6 @@ Sandbox 字段与小型 transition journal 共用现有 SQLite owner，在服务
 重建。资源热路径不在 State.mu 内 capture、访问文件/网络或 SQLite；admission queue 先于
 State，State 不回调生命周期。只持久化低频生命周期/水位转换，不在 grant/heartbeat 重写
 全状态。节点 routesync、SHM、extension 投影只传递原因、义务、版本和运行起点等事实。
-
-<a id="admission-and-pressure"></a>
-
-## Admission 与调度投影
-
-<a id="admission"></a>
-
-### admission
-
-Cold 使用 StartupBudgetMemory；内存 restore 使用现役 AllocatableAtSnapshot 字段，
-值仍为 sandboxer 的权威 BudgetAtSnapshot。RSS、压缩大小、guest 峰值、预计业务完成都
-不能替代它。Initial memory 必须在与 aggregate/grow 相同的 State 临界区内完整兑现。
-
-Orchestrator 从最终 durable source 和解析后的 launch mode 分类；进程内 lookup 将
-resource 连接 peer PID 与当前 runner pidfile 核对。RPC 字段、metadata、模板 kind、
-urgency、Origin 均不能赋予恢复特权。Snapshot 模板创建仍是 Create。已 durable starting
-的操作在水位改变后保留同一 accepted 身份和异步生命周期；后续资源等待不伪装为无副作用拒绝。
-
-普通新建要求 I<=StartupPool、P-R-E 足够、启动预算和 rate token 可用。
-合法内存恢复使用串行完整预算通道：无其他启动占用，实际 I 不截断记账，到 Settled 或
-确认 Release 前不并发新启动。允许 I>StartupPool，必要时允许 I>P-E，但扣除其他保护后
-必须 R+I<=P。宿主/操作保留区在 P 之外，永不授予。完整保存源能力在显式 Pause 接管后仍
-保留；critical 豁免只属于当前资源恢复义务。I>P 明确失败并保留源。
-
-有界 admission queue 按 FIFO 年龄逐项复核，不被新近不再合格的 Create 或内存不足的
-队首阻挡。每次重查当前 launch 身份，超时/迟到工作只能取消同一身份的未兑现保护。
-启动槽/token 等待保留 resume 保护，但不累计内存失败轮次。Replay/StateSync 原子替换
-已有占账；断连、TTL 或不明清理不能把已占账消费者变成可用空间。
-
-
-显式 cold 恢复按普通恢复水位规则，不享有资源内存恢复的 critical 豁免或完整保存内存预算例外。
-可信 launch lookup 同时核对当前 runner pidfile 内容及同一已打开文件上的活跃 POSIX 锁持有者。
-
-内存预算、启动并发、竞争需求和保护额度均属于所选资源池；请求级 admission 令牌桶
-仍为节点级。声明容量预留和可用 worker 槽位不能代替精确运行内存 Admit。
-
-<a id="resourceprobe-and-cluster-load"></a>
-
-### ResourceProbe 与 cluster load
-
-`ResourceProbe.Allocated` 和 cluster projected memory load 使用
-`reservedMemory`,不是 host charge。E2B `memoryMB` 继续表示 Capacity/SKU。
-
-per-sandbox resource stats 读取当前 sandbox-ctl owner,独立于 controller heartbeat/reservation 路径:
-
-- `cpuCapacity`: 生效 capacity,单位为核;`cpuAllocatable`: 映射到 `cpu.weight` 的相对调度规格,不表示 fractional-core 硬 quota 或性能保证.
-- `memoryCapacity`: 生效 Capacity 字节数;`memoryHeadroom`: 最终 `resources.allocatable.memory`,表示气球 headroom,不是 Budget、guest free memory 或 NodeReservation.
-- `memoryReserved`: 动态 controller 有观测时的当前 NodeReservation,否则省略.
-- `memoryUsed`: 宿主 VMM `memory.current`;`cpuSeconds`: 同一个 cgroup 的 `cpu.stat.usage_usec / 1e6`. 不额外增加 ctl/guest CPU,不扣 inactive-file/balloon,不按 guest capacity 截断.
-- `timestampUnix`: 实际观测时间. 缺失的宿主字段分别省略,合法零值仍可见. 来源重建时 CPU seconds 可以重置;native usage 负责生命周期累计.
-
-静态/动态模式以及 usage 或 telemetry 关闭时均可读取. 读取不修改 RequestBudget、admission、recovery charge、heartbeat 采样和已有 build-phase reservation 释放 fence. 原生 API 删除 `cpuCount`/`memTotal`/`memAllocatable`/`memUsed`,reservation 和 headroom 使用各自明确名称. [即时 resource / traffic stats](observability_zh.md#native-stats-api) 定义响应有效性、错误和数值精度. E2B 兼容 metrics 保持自己的字段名和含义.
-
-<a id="recovery"></a>
-
-## 可靠性
-
-<a id="inventory-and-controller-restart"></a>
-
-### inventory 与 controller restart
-
-lifecycle lease 保存 sandbox identity、Capacity、headroom、cold startup headroom、cgroup
-identity 和 feature 信息。controller 启动扫描 lease、managed pidfile 与 configured
-cgroup roots。此前 Conductor 已恢复持久逻辑池/资源池身份、worker 槽位和声明容量账本；
-inventory 再计入对应运行池，无法确认的受管消费者不能被当作空闲。完整兼容规则见
-[池恢复](#pool-compatibility-and-recovery)。
-
-1. 已知 lease 按 Capacity provisional charge。
-2. identity 不完整的 live cgroup 按可证明的保守上界 charge。
-3. sandbox 重新连接后发送 StateSync。
-4. State 在一个临界区中删除 provisional charge 并插入 sandbox 上报的
-   NodeReservation。
-
-controller 不读取旧持久化 state schema,也不从 memory.current 重建 Guest Budget。
-恢复的只读检查包括 cgroup.events、cgroup.procs、进程 cgroup identity 与 memory.max,
-用于存活/保守记账,不是第二个 Guest 内存控制器。
-
-<a id="lost-responses-and-reconnects"></a>
-
-### response loss 与 reconnect
-
-- grow 响应丢失时,sandbox 尚未据此执行 high/deflate,仍保留本地旧 baseline;
-  StateSync 原子替换 node provisional charge,不会少记。
-- shrink commit 响应丢失时,balloon current 已收敛且 `memory.high` 已降低;
-  sandbox 因而使用已完成的较小 baseline。node 已提交时双方相等,node 未提交时
-  StateSync 完成释放。继续使用旧的大 baseline 反而可能让 sandbox 复用 node
-  已释放并重新分配的 headroom。
-- Heartbeat mismatch 触发 reconnect/StateSync,不会把 echo 当作执行命令。
-- stale heartbeat 和 host charge 只能更新诊断时间/数值,不能改变 reservation。
-
-<a id="reservation-lifecycle"></a>
-
-### reservation 生命周期
-
-startup TTL 将未完成启动标记为 `startup_expired`，不授权释放存活消费者的占账。
-只要连接仍活跃，或 inventory 发现 locked lease/managed pidfile、populated cgroup，
-sweeper 就保留 reservation。检查出错且不能确认为对象已消失时，也保守保留占账。
-只有启动已过期或断连 heartbeat 已陈旧、且消费者确认消失，才可被 sweeper 清理。
-已确认的 Release 与符合条件的清理按 reservation identity/token 原子删除索引和
-aggregate charge。未知或 provisional reservation 不接受普通 grow transaction。
 
 <a id="performance"></a>
 

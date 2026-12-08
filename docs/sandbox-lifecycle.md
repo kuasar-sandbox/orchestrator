@@ -6,20 +6,31 @@
 
 Use this contract to create, inspect, pause, resume, reset, delete, export and import a Sandbox. Public acceptance, durable identity and retained data are defined here; host service setup belongs to [node operation](node.md), credentials and guest access to [access and proxy](node-proxy.md), and template production to [Build](node-build.md).
 
-**Read by task:** [API](#sandbox-api) · [Identity](#create-identity) · [Pause](#capture-and-pause) · [Resume](#resume) · [Reset and retention](#reset-and-retention) · [Export and migrate](#publication-and-migration) · [Request inputs](#request-configuration) · [State ownership](#state-and-ownership)
+**Read by task:** [Capture and resume choices](#lifecycle-decisions) · [API](#sandbox-api) · [Identity](#create-identity) · [Pause](#capture-and-pause) · [Resume](#resume) · [Reset and retention](#reset-and-retention) · [Export and migrate](#publication-and-migration) · [Request inputs](#request-configuration) · [State ownership](#state-and-ownership)
 
 <a id="recommended-workflow"></a>
 
 ## Recommended application workflow
 
 1. **Choose and retain a real template.** Use the canonical ID from a successful [Build](node-build.md#client-workflow). Choose Image for a cold image start, Sandbox E for a cold start with captured disk/configuration, or Snapshot S to restore initialized memory. Keep the referenced artifacts and their tenant keys available.
-2. **Decide persistent inputs before Create.** Declare application environment, resources, [network/egress](#network-and-egress) and any [workspace](#workspace-storage) through the supported request namespaces. Use a workspace for data that will pass between sandboxes; its explicit disk size or source avoids relying on an undeclared node default.
+2. **Decide persistent inputs before Create.** For direct Node Create, put the application environment in the top-level JSON field `envVars`. Set resources, [network/egress](#network-and-egress) and any [workspace](#workspace-storage) through their request headers or body metadata namespaces. To hand data to another sandbox, declare a workspace with an explicit disk size or source. For Create through Router, check the [request input matrix](cluster.md#request-inputs).
 3. **Create once and retain the returned SandboxID.** HTTP 201 accepts durable `starting`; it is not a guest-readiness result. Use the normal [SDK command/file path](node-proxy.md#connect-a-client). If startup fails or a request times out, inspect the original identity and execution result before creating a replacement. Caller-selected identity has [conflict semantics](#create-identity), not unconditional idempotent replay.
 4. **Pause and reconnect with the intended state.** The default memory pause retains S and its paired disk E. `memory:false` on Pause retains disk/configuration without running memory. On Connect, omit memory to use the retained source, require `memory:true` only when S exists, or choose `memory:false` for a cold restart from E. Wait for the requested operation and inspect state instead of assuming a transport timeout rolled it back.
 5. **Share the intended object.** To hand over one data disk, sync application writes, pause the source and [export/attach its workspace](#workspace-storage). To move a whole paused sandbox or publish it as a template, use [export/import](#export-import-command). Workspace consumers get private writable layers; exporting a disk does not create a shared concurrent writable filesystem.
-6. **Finish or preserve explicitly.** Delete when the sandbox and its owned local data are no longer needed. Delete acceptance can precede physical cleanup, and the same node-local ID remains occupied until cleanup completes. Keep `--keep-source` when an export should retain its source; without it, successful sandbox export accepts source deletion. Canonical remote artifacts have their own retention lifetime.
+6. **Finish or preserve explicitly.** Delete when the sandbox and its owned local data are no longer needed. Delete acceptance can precede physical cleanup, and the same node-local ID remains occupied until cleanup completes. Use `--keep-source` to retain the sandbox when exporting its current paused source. Exporting a named checkpoint consumes that checkpoint on success and retains its parent sandbox. Check [export source and retention](#export-source-retention) before running the command. Canonical remote artifacts have their own retention lifetime.
 
 For a `dead` sandbox with useful data, inspect the execution result and [Reset/retention choices](#reset-and-retention) before Delete. Reset creates a cold-startable paused E; it does not restore the failed process's memory.
+
+<a id="lifecycle-decisions"></a>
+
+### Decide what to start, save and resume
+
+| Operation | Choice | What to check |
+|---|---|---|
+| Create | Start from an Image, a Sandbox E with disk and portable configuration, or a Snapshot S with memory. | Save the returned SandboxID and check runtime and application readiness after acceptance into `starting`. |
+| Pause | `CaptureKind` selects S with its paired E, or E alone. | `ResumeSource` holds the exact saved root. A Snapshot also identifies its associated E. |
+| Resume / Connect | `ResumeMode` selects `auto`, `memory` or `cold` from the available source. | Once accepted, `LaunchMode` records the actual `image`, `memory` or `cold` launch. |
+| Wake | Triggers Resume. The trigger supplies neither a mode nor authorization. | `ResumeTrigger` distinguishes `connect`, `wake`, `route`, `exec` and `exec-session` in logs and metrics. |
 
 <a id="reading-path"></a>
 <a id="public-api"></a>
@@ -226,7 +237,7 @@ See [Cluster Router](cluster.md#client-access) and
 ## Stable and node-local identity
 
 - **Stable and local identity:** Sandbox.ID is the node-local store/runtime/route lookup key. StableID() preserves sandbox identity across local-ID changes. Ordinary standalone Create leaves StableIDValue empty, so the helper falls back to Sandbox.ID. Standalone import with another target ID changes only Sandbox.ID and preserves source StableID/service credentials. Identity-preserving migration/copy may produce several local rows sharing StableID; stable_id is neither UNIQUE nor a reverse-lookup index. In a cluster, local ID is NodeSandboxID and StableID is Registry's public SandboxID. Same-node resume retains both; cross-node migration/replacement changes only NodeSandboxID. Forward/Exec KAT sid always binds StableID; a copy is not thereby an independently authorized fork. Publication locations are also keyed by StableID ([Publication, templates and migration](#publication-and-migration)): a re-export after an import changed the target ID lands in the same directory, and every cluster generation shares one directory. Import admission validates a token-carried StableID as an opaque id (types.ValidLocalSandboxID), rejecting malformed identities at import instead of failing export-time Resolve.
-- SQLite directly uses stable_id without probing/migrating legacy identity columns or dual reads/writes. Incompatible old preview databases must be explicitly rebuilt according to the schema boundary; this is not a claim that no Stable Release exists.
+- SQLite directly uses stable_id without probing/migrating legacy identity columns or dual reads/writes. Incompatible old preview databases must be explicitly rebuilt according to the schema boundary.
 
 <a id="create-acceptance"></a>
 
@@ -402,8 +413,7 @@ owned by the existing lifecycle recovery.
 A later request uses existing park/Wake. Requests arriving after the Worker sample
 may wait through capture and Resume, subject to the original `park_timeout`;
 delivered business is never replayed. Streams, WebSockets and Native Exec remain
-busy until final relay closure. Guest background work and traffic bypassing Proxy
-are outside this definition and can be frozen with the VM.
+busy until final relay closure. Proxy traffic alone does not expose guest background work or traffic that bypasses Proxy. To defer idle pause during background work, register a positive [traffic hold](node-proxy.md#traffic-hold) and clear it when the work completes. Undeclared work can be frozen with the VM.
 
 `idleTimeout` does not refresh `DeadlineUnix`, change TTL's `autoPauseMemory`, create
 a retained checkpoint, or acquire resource recovery responsibility. A running
@@ -833,61 +843,40 @@ If Connect must import a missing target, its memory selector also chooses the im
 
 Ordinary Proxy ingress and native exec activation call OnWake with ResumeTriggerWake; ExecSession uses ResumeTriggerExecSession. Public Route/Exec trigger constants remain extension contracts, although conductor no longer owns those data adapters. All these entries request ResumeAuto: S→memory, E→cold. SHM carries neither source kind nor cold gate. An authenticated first E request stays parked until cold launch, running route and successful backend dial. E/S kind selects the restore source; it does not disable traffic-triggered Wake. `autoResume=false` is not a supported traffic policy.
 
-<a id="reset-and-retention"></a>
+<a id="export-import-command"></a>
 
-## Termination, Reset and retained data
+## `node-ctl export-sandbox` / `import-sandbox`
 
-Create accepts `autoReset: boolean` (default false). It is immutable parent state, preserved across
-subsequent runs and projected by Get/List; pre-upgrade objects also default to false. `deadAt` is
-optional and marks the current first durable terminal commit. `executionResult` retains the original
-known result; unknown exits remain absent, never synthetic exit code zero. `autoResetError` records
-only automatic preparation failure, separately from that result. `endAt` remains the run deadline.
+These clients use conductor's local **API plane** for `POST /sandboxes/{id}/export` and `POST /sandboxes/import`. `E2B_API_KEY` must authenticate the owner. See [Artifact capture, templates and migration](#capture-and-pause).
 
-Normal/abnormal termination, fresh Create failure and confirmed missing runs fence the exact runner,
-release network/reservations and unneeded RunDir, retain the parent/current disks/dependencies/original
-ResumeSource/user checkpoints, then commit dead. Creating E is not a prerequisite for terminal cleanup.
-Normal Pause owns its exit. Failed Resume returns to its original paused source. Accepted Delete/Kill
-continues deletion without autoReset; delayed old-run events cannot clean or overwrite a new run.
+```
+node-ctl export-sandbox <sid> [--checkpoint ID] [--to-template] [--keep-source] [--json] [--timeout D] [--socket S]
+node-ctl import-sandbox <token> [--memory=true|false] [--socket S]
+```
 
-Before guest access, shared sandboxer startup persists portable C0, actual complete disk graph and
-source binding, root/named disk-to-active-DIFF identities and dependencies in BaseDir/checkpoint,
-bound to parent instance and RunID. Every run refreshes that binding, including DIFF reuse. The SDK
-retains local materialized lowers; callers that did not opt into retention keep temporary cleanup.
+<a id="export-source-retention"></a>
 
-`POST /sandboxes/{id}/reset` uses existing authentication/ownership. It returns 204 only after E-only
-paused is committed; repeat E-only paused returns 204. Memory-bearing paused, starting, running,
-pausing and deleting return 409; foreign/missing parents return 404. Unavailable/incomplete current
-disks fail with 422 and retain dead. Reset never substitutes an empty disk, template, old checkpoint
-or previous run description, and never waits for an exited runtime to initialize storage. Request
-cancellation stops waiting, not an accepted Reset operation. Retries join the same durable operation
-ID until success or a definitive failure has committed.
+### Export source and retention
 
-The parent persists one Reset operation ID per automatic terminal opportunity in the same dead
-transaction. The worker uses the shared SDK through `sandbox-ctl reset --checkpoint-dir ...
---sandbox-id ... --instance-id ... --run-id ... --operation-id ... --json`. Under exclusive source
-ownership it validates every disk's identity/capacity/readiness/dependencies, fixes all versions with
-one operation identity, validates/replays partial output and creates standard Sandbox E. Only an
-exact parent/terminal/operation commit publishes E-only ResumeSource and paused. Outputs always
-belong to the parent; Reset neither consumes a user checkpoint nor occupies its long-term quota.
-The configured sandbox-ctl must come from the declared sandboxer dependency version.
+`export-sandbox` prints one opaque `kmt1.` migration token by default. Add `--to-template` to print a persistent `sbx` or `snp` TemplateID. Choose the source first. Both outputs follow the same retention rules.
 
-Manual requests join pending automatic work. Definitive failure durably marks failed and keeps original
-deadAt/result/data; automatic operations also record autoResetError. Duplicates, scans and restart never automatically retry
-it. A later manual request may create a new operation. Unknown interruption resumes the same operation,
-including after partial multi-disk capture or E creation. Recovery recognizes an already committed
-paused result. Success clears deadAt/current result/automatic error. Only a new run ending grants a new
-automatic opportunity. Reset launches no VM; subsequent Connect/Wake cold-starts the same SandboxID
-with a new RunID. Explicit memory restore from E-only fails; failed cold Resume retains E-only paused.
+| Source and options | After publication and source finalization | If publication fails before source finalization |
+|---|---|---|
+| Current paused source, omit `--keep-source` | The parent sandbox's deletion is durably accepted. Physical cleanup can finish later. | Export leaves the original resume source in place without accepting deletion. |
+| Current paused source, pass `--keep-source` | The parent stays paused with its original resume source and local checkpoint. | The original resume source remains available. |
+| Named `--checkpoint ID` | Only this checkpoint is consumed. The parent sandbox remains and can already have resumed before export. | The checkpoint remains available for retry and the parent is retained. Supplying `--keep-source` with an ID is rejected. |
 
-Reset columns are an additive SQLite upgrade: immutable instance_id, auto_reset=false, dead_run_id,
-dead_token and reset_id/state/automatic/error plus auto_reset_error. Existing retained dead rows get
-an identity token but no retroactive automatic operation. Missing current disks fail clearly; their
-parents can still be deleted or expire. In running state dead_run_id may first record a confirmed end
-before cleanup without fabricating executionResult. The same transaction/CAS boundaries and inherited
-source lock protect Reset, checkpoint export, deletion and TTL across conductor process restart.
+- `--timeout` bounds the complete export request (default `20m`, positive Go duration). Publication materializes disk contents and can exceed short administrative deadlines. A timeout cancels this client request; it is not proof that an already accepted server operation rolled back. Check the source/result before retrying.
+- When exporting the current paused source, Resume remains allowed during local-artifact upload. If Resume wins first, KMT Export cancels upload and returns 409, whereas Template Export continues and returns templateID. Both abandon the source finalizer without updating/deleting source or local artifact.
+- `import-sandbox <token>` defaults to source NodeSandboxID, inserts a paused row without overwriting and prints SID; an existing target, including a source still in `deleting`, returns 409. Reusing the same node-local ID requires cleanup to finish; import does not wait for it. API body may choose another node-local `sandboxID`, retaining logical authentication identity and service credentials. A subsequent Connect accepts asynchronous resume.
+- Omit `--memory` to preserve the token's source. `--memory=false` permanently imports only E, including from an S token; `--memory=true` requires S. The client sends the field only when explicitly specified. The [Import selection table](#import-selection) defines compatibility and failure behavior; using this option requires a server that supports it.
 
-This retains the existing guest FLUSH/capture durability contract. It adds no cross-node storage
-recovery, automatic VM restart loop, paused TTL, run archive or remote artifact ownership.
+`--json` prints the complete successful Export API response. Default output remains
+one `result` line (token or template ID); quiet publication progress never enters
+stdout. Invalid/trailing JSON, polluted stdout, missing result or roots, wrong
+root role, unsafe local refs and incoherent template/root pairs fail explicitly.
+The client also checks response read errors. No empty credential is printed as
+success. The full response contract is documented in [Publication, templates and migration](#publication-and-migration).
 
 <a id="publication-and-migration"></a>
 
@@ -1120,30 +1109,61 @@ The token remains KMT V1. `RuntimeDigest` still means the whole-file SHA-256 of 
 
 Running means runtime readiness and mandatory e2b /init, not application-port health. Generic backend health/dial retry is separate work. Cluster Create/Connect reuse node primitives. Secrets-only CONNECT import remains standalone-only; node-link carries no MMDS route-value plaintext.
 
-<a id="export-import-command"></a>
+<a id="reset-and-retention"></a>
 
-## `node-ctl export-sandbox` / `import-sandbox`
+## Termination, Reset and retained data
 
-These clients use conductor's local **API plane** for `POST /sandboxes/{id}/export` and `POST /sandboxes/import`. `E2B_API_KEY` must authenticate the owner. See [Artifact capture, templates and migration](#capture-and-pause).
+Create accepts `autoReset: boolean` (default false). It is immutable parent state, preserved across
+subsequent runs and projected by Get/List; pre-upgrade objects also default to false. `deadAt` is
+optional and marks the current first durable terminal commit. `executionResult` retains the original
+known result; unknown exits remain absent, never synthetic exit code zero. `autoResetError` records
+only automatic preparation failure, separately from that result. `endAt` remains the run deadline.
 
-```
-node-ctl export-sandbox <sid> [--checkpoint ID] [--to-template] [--keep-source] [--json] [--timeout D] [--socket S]
-node-ctl import-sandbox <token> [--memory=true|false] [--socket S]
-```
+Normal/abnormal termination, fresh Create failure and confirmed missing runs fence the exact runner,
+release network/reservations and unneeded RunDir, retain the parent/current disks/dependencies/original
+ResumeSource/user checkpoints, then commit dead. Creating E is not a prerequisite for terminal cleanup.
+Normal Pause owns its exit. Failed Resume returns to its original paused source. Accepted Delete/Kill
+continues deletion without autoReset; delayed old-run events cannot clean or overwrite a new run.
 
-- `--timeout` bounds the complete export request (default `20m`, positive Go duration). Publication materializes disk contents and can exceed short administrative deadlines. A timeout cancels this client request; it is not proof that an already accepted server operation rolled back. Check the source/result before retrying.
-- `export-sandbox <sid>` prints one opaque `kmt1.` migration token. By default, success means the valid result is ready and source deletion is durably accepted; physical cleanup may finish after the response; `--keep-source` retains it paused with its original ResumeSource and local checkpoint — the source resumes from exactly where it would have resumed without the export.
-- `export-sandbox <sid> --to-template` publishes paused E or S and prints persistent `sbx`/`snp` templateID for fan-out. Source retention is identical: `--keep-source` retains it; omission accepts its deletion with the same eventual cleanup semantics.
-- Resume remains allowed during local-artifact upload. If Resume wins first, KMT Export cancels upload and returns 409, whereas Template Export continues and returns templateID. Both abandon the source finalizer without updating/deleting source or local artifact.
-- `import-sandbox <token>` defaults to source NodeSandboxID, inserts a paused row without overwriting and prints SID; an existing target, including a source still in `deleting`, returns 409. Reusing the same node-local ID requires cleanup to finish; import does not wait for it. API body may choose another node-local `sandboxID`, retaining logical authentication identity and service credentials. A subsequent Connect accepts asynchronous resume.
-- Omit `--memory` to preserve the token's source. `--memory=false` permanently imports only E, including from an S token; `--memory=true` requires S. The client sends the field only when explicitly specified. The [Import selection table](#import-selection) defines compatibility and failure behavior; using this option requires a server that supports it.
+Before guest access, shared sandboxer startup persists portable C0, actual complete disk graph and
+source binding, root/named disk-to-active-DIFF identities and dependencies in BaseDir/checkpoint,
+bound to parent instance and RunID. Every run refreshes that binding, including DIFF reuse. The SDK
+retains local materialized lowers; callers that did not opt into retention keep temporary cleanup.
 
-`--json` prints the complete successful Export API response. Default output remains
-one `result` line (token or template ID); quiet publication progress never enters
-stdout. Invalid/trailing JSON, polluted stdout, missing result or roots, wrong
-root role, unsafe local refs and incoherent template/root pairs fail explicitly.
-The client also checks response read errors. No empty credential is printed as
-success. The full response contract is documented in [Publication, templates and migration](#publication-and-migration).
+`POST /sandboxes/{id}/reset` uses existing authentication/ownership. It returns 204 only after E-only
+paused is committed; repeat E-only paused returns 204. Memory-bearing paused, starting, running,
+pausing and deleting return 409; foreign/missing parents return 404. Unavailable/incomplete current
+disks fail with 422 and retain dead. Reset never substitutes an empty disk, template, old checkpoint
+or previous run description, and never waits for an exited runtime to initialize storage. Request
+cancellation stops waiting, not an accepted Reset operation. Retries join the same durable operation
+ID until success or a definitive failure has committed.
+
+The parent persists one Reset operation ID per automatic terminal opportunity in the same dead
+transaction. The worker uses the shared SDK through `sandbox-ctl reset --checkpoint-dir ...
+--sandbox-id ... --instance-id ... --run-id ... --operation-id ... --json`. Under exclusive source
+ownership it validates every disk's identity/capacity/readiness/dependencies, fixes all versions with
+one operation identity, validates/replays partial output and creates standard Sandbox E. Only an
+exact parent/terminal/operation commit publishes E-only ResumeSource and paused. Outputs always
+belong to the parent; Reset neither consumes a user checkpoint nor occupies its long-term quota.
+The configured sandbox-ctl must come from the declared sandboxer dependency version.
+
+Manual requests join pending automatic work. Definitive failure durably marks failed and keeps original
+deadAt/result/data; automatic operations also record autoResetError. Duplicates, scans and restart never automatically retry
+it. A later manual request may create a new operation. Unknown interruption resumes the same operation,
+including after partial multi-disk capture or E creation. Recovery recognizes an already committed
+paused result. Success clears deadAt/current result/automatic error. Only a new run ending grants a new
+automatic opportunity. Reset launches no VM; subsequent Connect/Wake cold-starts the same SandboxID
+with a new RunID. Explicit memory restore from E-only fails; failed cold Resume retains E-only paused.
+
+Reset columns are an additive SQLite upgrade: immutable instance_id, auto_reset=false, dead_run_id,
+dead_token and reset_id/state/automatic/error plus auto_reset_error. Existing retained dead rows get
+an identity token but no retroactive automatic operation. Missing current disks fail clearly; their
+parents can still be deleted or expire. In running state dead_run_id may first record a confirmed end
+before cleanup without fabricating executionResult. The same transaction/CAS boundaries and inherited
+source lock protect Reset, checkpoint export, deletion and TTL across conductor process restart.
+
+This retains the existing guest FLUSH/capture durability contract. It adds no cross-node storage
+recovery, automatic VM restart loop, paused TTL, run archive or remote artifact ownership.
 
 <a id="network-and-egress"></a>
 
@@ -1293,32 +1313,13 @@ These fields belong to Conductor configuration. Shared loading, path and environ
 | `sandbox.network.dns` | `[169.254.169.253]` | Guest `/etc/resolv.conf` nameserver; deployment must route it to actual DNS |
 | `sandbox.network.e2b` / `.bare` | `169.254.0.21/30` + `169.254.0.22` / `169.254.1.1/31` + `169.254.1.0` | Per-profile `{inner_ip,nexthop}` reused inside guests; floating IP uniquely identifies a sandbox. e2b's /30 and gateway support envd port forwarding |
 | `checkpoint.mode` | `local` | File carrier for new payloads: tarstream or Manifest Bundle. Fixed at instance startup for new memory saves; selected during publication for new disk-checkpoint payloads. Copies and reference-only changes inherit actual carriers; E/S are independent. Does not change Store or ImageClass policy. |
-| `checkpoint.merge_ref` / `.drop_caches` | Unset | Node tri-state Pause policy. Explicit true/false reaches sandbox-ctl snapshot; omitted/YAML null uses sandboxer's default |
+| `checkpoint.merge_ref` / `.drop_caches` | Unset | Managed memory Pause passes explicit true/false to `sandbox-ctl checkpoint create --snapshot=true`. Omitted or YAML `null` uses the sandboxer default. Disk-only Pause uses `--snapshot=false` and omits memory policy flags. |
 | `checkpoint.remote.ref_location_parent` | Empty | Optional absolute hostless file URI. Named-location parent for Build checkpoint graphs, export-sandbox and workspace export; also resolves located Build image Bundles and workspace layers. Does not change Pause mode |
 | `checkpoint.remote.manifest` | `false` | False sends image-class outputs to Manifest Store. True instead materializes single-root Manifest Bundles at the required named parent; it does not change checkpoint mode or checkpoint-class policy ([Target-aware execution and publication](node-build.md#execution-and-publication)) |
 
 <a id="state-and-ownership"></a>
 
 ## Lifecycle and state machine
-
-Four fixed rules govern lifecycle:
-
-```text
-Pause decides what is saved.
-Resume decides what is used.
-Wake only triggers Resume.
-LaunchMode records what will actually run.
-```
-
-CaptureKind, ResumeSource, ResumeMode, LaunchMode and ResumeTrigger are separate:
-
-| Concept | Values | Responsibility |
-|---|---|---|
-| CaptureKind | snapshot / sandbox | Whether this Pause captures S or E |
-| ResumeSource | kind/ref plus SandboxRef for Snapshot | Exact S/E pair, or E-only root, owned by the row |
-| ResumeMode | auto / memory / cold | Caller selection for this resume |
-| LaunchMode | image / memory / cold | Resolved mode actually executed by starting |
-| ResumeTrigger | connect / wake / route / exec / exec-session | Low-cardinality observation source, not mode or permission |
 
 `ResumeSource` retains `Kind` and `Ref`. A Snapshot also requires `SandboxRef`,
 the exact E selected by S; an E-only source holds E in `Ref` and leaves

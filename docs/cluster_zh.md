@@ -13,6 +13,47 @@
 | 管理 Group 与诊断选点 | [Node Group API 与导入](#groups-and-placement) · [发布与选点诊断](#cluster-selection-diagnostics) |
 | 追踪请求或排查故障 | [公共入口与身份](#client-access) · [角色拓扑](#roles-and-topology) · [成员关系与归属](#membership-and-state) · [Link 协议](#protocols) · [故障与恢复](#failure-and-recovery) |
 
+<a id="roles-and-topology"></a>
+
+## 概述
+
+<a id="overall-topology"></a>
+
+### 总体拓扑
+
+```mermaid
+flowchart TD
+  client["Client / E2B SDK"] --> router["Router"]
+  router -->|"Reserve / Resolve"| registry["Registry services"]
+  router -->|"Known target data"| node["Node Conductor and Proxy"]
+  registry <-->|"node_link commands and state"| node
+  placer["Placer and Group source"] -->|"Conditional Group imports"| registry
+  registry -->|"node_list WATCH_LIST"| placer
+  registry -->|"Typed metadata transactions"| db["SQLite / PostgreSQL / FoundationDB"]
+```
+
+稳态数据面不经过 registry.只有显式 create/connect/exec-session,以及数据面 target 缺失或
+typed stale fallback 路径需要 registry:
+
+- `POST /route-link/v2/reserve` 以 `operation=create|connect|exec-session|data` 区分四种操作.create 直接
+  Reserve;connect/exec-session 由 registry 经 node-link 完成;data 只在 route 缺少完整 node target 或
+  node proxy 返回 typed stale 时 Reserve。未知 route 不会隐式创建 sandbox。显式 build register 调用
+  `ReserveBuild`。
+- Registry 校验请求凭据，并通过有界 GroupSupport 查询选择 Node。
+- registry 经 node owner 下发 create/connect/exec_session/delete/build/key 命令.
+- node 经 node_link 上报 sandbox/build 状态和低频节点目录。
+
+<a id="role-boundaries"></a>
+
+### 角色边界
+
+| 角色 | 职责 |
+|---|---|
+| registry member | 承载业务协议、实际 node 连接与 membership，通过类型化 repository 访问持久元数据 |
+| router | e2b 统一入口;按 group 定位 route owner;cache miss 时 Resolve,按 create/connect/exec-session/data 调用 Reserve;热路径使用本地 route cache |
+| placer | 消费 `node_list`，导入完整 Group 定义，执行条件维护和显式 apply |
+| node | 运行 sandbox/build;通过 node_link 上报全量清单和事件;接收 create/connect/exec_session/delete/build/key 命令 |
+
 <a id="minimum-cluster"></a>
 
 ## 首次集群：一个 SQLite Registry、一个 Router、两个 Node
@@ -130,7 +171,7 @@ run-cluster-ctl status --registry https://registry-1.example:7700 \
 按[网络与 egress](sandbox-lifecycle_zh.md#network-and-egress)设置 `KUASAR_NETWORK_JSON`。
 Gateway、Area 和返回路由须同时适用于两个 Node；E/S 模板保留逻辑网络，复制
 artifact 不会部署或改写目标网络。首次流程使用一个共同可达的 egress 路径；
-每 Node 独立 gateway 需要按 [Group 输入优先级](#groups-and-placement)明确配置请求或 Group。
+默认模板可用各 Node 的 Group 上下文配置各自的 gateway。显式模板须携带目标可用的网络。Router Create 不转发单次请求中的网络覆盖，见[请求入口](#request-inputs)。
 
 设置 `E2B_API_URL=https://api.sandboxes.example.com`、`E2B_DOMAIN=sandboxes.example.com`、`KUASAR_GROUP=first-cluster`、`BUILD_KIND=sbx`。按[首个应用示例](https://github.com/kuasar-sandbox/kuasar-sandbox/blob/main/docs/templates_zh.md#first-application)准备按 digest 固定的 `APP_IMAGE`，执行完整 [Build HTTP 示例](node-build_zh.md#client-workflow)。设置 `KUASAR_GROUP` 后，该示例会在经 Router 的注册、触发和状态请求上均携带 Group 头。等待这个确切 Build 的 `ready` 结果，将其 canonical `e2b-sbx-...` TemplateID 在两个 Node 管理会话和 SDK 客户端中导出为 `TEMPLATE_ID`；transient ID 或示意字符串不是可运行模板。
 
@@ -150,7 +191,7 @@ node-ctl group apply --socket /run/sandbox/node-ctl.socket -f first-cluster.json
 
 ### 5. 验证 SDK 并保留恢复输入
 
-使用相同 Group/API key 和 canonical TemplateID 执行下方[SDK 示例](#client-onboarding)，经 Router 完成 Create、exec、files、pause、connect、delete。分别设置 `KUASAR_NODE=node-a` 和 `KUASAR_NODE=node-b` 各运行一次，覆盖两个 Node。可选 Placement 头使用上面显式配置的 `node` label；Node ID 不会自动成为 label。
+使用相同 Group/API key 和 canonical TemplateID 执行下方[SDK 示例](#client-onboarding)，经 Router 完成 Create、exec、files、pause、connect、delete。分别设置 `KUASAR_NODE=node-a` 和 `KUASAR_NODE=node-b` 各运行一次，覆盖两个 Node。可选的 Create placement 使用上面显式配置的 `node` label；Node ID 不会自动成为 label。
 
 按各自保留规则保存 Registry 元数据、每个 Node 自己的 DB/加密密钥、租户根凭据、Group 输入及 artifact 闭包。需要共享控制面时，再按[元数据存储](cluster-storage_zh.md)将 SQLite 改为受支持的 PostgreSQL/FDB 后端并配置多个 Registry member。切换后端不会迁移执行状态，切换前必须遵循该指南的明确重建/恢复边界。需要源导入与自动凭据续期时再添加 [Placer](#placer-configuration)。这两步都不是初始双 Node 集群的前提。
 
@@ -200,13 +241,14 @@ headers = {
     "X-Kuasar-Sandbox-Group": os.environ["KUASAR_GROUP"],
     "X-Kuasar-Route-Key": str(uuid.uuid4()),
 }
+create_metadata = {}
 if os.environ.get("KUASAR_NODE"):
-    headers["X-Kuasar-Sandbox-Placement"] = json.dumps({
+    create_metadata["kuasar-sandbox.placement"] = json.dumps({
         "node_selectors": [{"node": os.environ["KUASAR_NODE"]}]})
 options = dict(api_url=os.environ["E2B_API_URL"],
                api_key=os.environ["E2B_API_KEY"],
                domain=os.environ["E2B_DOMAIN"], headers=headers)
-sandbox = Sandbox.create(os.environ["TEMPLATE_ID"], timeout=300, **options)
+sandbox = Sandbox.create(os.environ["TEMPLATE_ID"], metadata=create_metadata, **options)
 sid = sandbox.sandbox_id
 print("Retain group, route key, stable SID:", headers, sid)
 try:
@@ -246,6 +288,22 @@ Create 的可空 `idleTimeout` 沿 route-link reserve、Registry 持久化记录
 create 和有效路由/列表视图完整传递；0 保留为立即启用策略。Pause 仍经 HTTP 转发，
 `ifIdleSince` 原样到达最终 Conductor，由该节点接收时钟校验，不新增 node-link Pause。
 
+<a id="request-inputs"></a>
+
+### 选择请求入口
+
+| 输入 | 直连 Node Create | 经 Router Create | 经 Router Build Register |
+| --- | --- | --- | --- |
+| 模板、Group 与选点 | 向目标 Node 提供 canonical TemplateID。它也可通过仍保留的就绪 Build 记录解析 transient ID、名称与别名。 | 必须提供 Group。省略 `templateID` 或传 null 时使用 Group 默认模板，也可显式指定 canonical ID。Placement 头或 metadata 约束可选 Node。 | 必须提供 Group，可用 placement 约束构建节点。注册时通过 `builder.target` 选择产物，随后的 Trigger 指定源镜像或模板。 |
+| 环境和可移植配置 | 接受 body 的 `envVars`，以及 network、launch、init、mounts、files、metadata 六类配置。 | 跳过本次请求的 `envVars` 和这六类配置。使用含启动环境的 Sandbox 模板；默认模板还可使用 Group 的 `sandbox_config` 中该 profile 支持的配置。 | 注册时接受 body 的 `envVars` 和这六类配置，具体允许的输入由目标产物决定。 |
+| Sandbox 资源与流量 | 接受两类补丁。 | 接受两类补丁。默认模板 Create 将请求覆盖到本次复制的 Group 默认值；显式模板跳过这些 Group 默认值。 | 接受目标 Sandbox 的资源和流量补丁。Builder 执行资源通过独立的注册输入指定。 |
+| Workspace | 接受 workspace 声明。 | 将 workspace 条目作为 Reserve 的独立类型字段发送。 | 注册时发送 workspace 条目。声明或继承 workspace 时须显式选择 Sandbox 目标。 |
+| 捕获与恢复 | 接受 Create 的 checkpoint、restore 策略和凭据覆盖。 | 接受这些请求级策略。checkpoint 配额经 Reserve 独立字段传递。 | 接受目标允许的捕获策略与凭据，注册时拒绝 restore 和 `max_checkpoints`。 |
+
+要将启动环境随模板交付，可在 Build Register 时显式选择 Sandbox 目标并传入 body `envVars`。环境进入可移植模板；已知 Image 目标拒绝非空 `envVars`。Group 上下文没有顶层 `envVars` 字段。若 Group 的默认模板使用 bare profile，还可通过 `sandbox_config` 的 `kuasar-sandbox.launch` 命名空间提供 `env`。e2b profile 的 launch 命名空间仅允许 `systemd`。
+
+resource、traffic 和 checkpoint 的请求头按字段覆盖 body metadata。workspace 头替换完整声明。集群 placement 同时验证两种输入，请求头替换整个 metadata selector，Registry 仅将其用于选点。字段定义见 [Group 选择](#groups-and-placement)、[Node 请求配置](sandbox-lifecycle_zh.md#request-configuration)和 [Build 注册](node-build_zh.md#build-api)。应用的普通 metadata 与 `kuasar-sandbox.metadata` 配置命名空间是两种输入。
+
 <a id="router-addressing"></a>
 
 ### 寻址
@@ -259,9 +317,9 @@ create 和有效路由/列表视图完整传递；0 保留为立即启用策略�
 | get/stats/pause/timeout/export | group + route_key + stable sandbox_id | route owner 解析当前 NodeSandboxID 与 APIEndpoint,Router 重写路径后转发到 node conductor;stats body 无 SID,无需响应身份适配;APIEndpoint 缺失时 fail closed |
 | list/get | group | 有界分页读取 group 分片；单个 sandbox 的查询另需上表中的完整身份 |
 | data plane | group + route_key + stable sandbox_id + target | 已知 NodeSandboxID/DataEndpoint 即直接建立一次性 node CONNECT,包括 paused/starting;target 缺失或 typed stale 才 fallback `operation=data`;miss 先 Resolve |
-| build register | group + build_id | 规范化 body/Builder header 为 Build.Resources,独立解析目标 Sandbox ResourcePatch,再调用 `ReserveBuild`;选中节点执行最终 registration admission |
+| build register | group | Router 生成 BuildID 和 transient TemplateID，规范化 Build.Resources 和独立的目标 Sandbox ResourcePatch，再调用 `ReserveBuild`。所选 Node 执行注册准入。 |
 | build cancel | group + build_id | 每次重新 ResolveBuild, 按当前 APIEndpoint 转发; 不重选节点 |
-| build trigger/status/files | group + build_id | ResolveBuild 返回 APIEndpoint;缓存并转发到 node conductor,缺失时不回退 DataEndpoint |
+| build trigger/status | Group + BuildID | 每次请求鉴权并执行 ResolveBuild，然后转发至原 Node 的当前 APIEndpoint。 |
 | build delete | group + transient TemplateID | 在既有投影定位原节点 APIEndpoint, 原样转发 Query/Header, 节点最终鉴权和执行 |
 
 `route_key` 是 group 内 route 定位键,`sandbox_id` 是稳定公开身份。Registry 在首次 create 时生成
@@ -339,7 +397,7 @@ API key 鉴权不可关闭。每次控制请求将原始 key 交给 Registry，�
 | get/list | 读 group route_link |
 | build register | 生成稳定 build_id/template_id,严格合并 register resource body/Header/E2B capacity leaf 后调 ReserveBuild;node 在保存 build 前再次校验 |
 | build cancel | 每次按 group+build_id 重新 ResolveBuild, 使用当前原节点 APIEndpoint 转发, 不使用旧缓存 |
-| build trigger/status/files | 按 group+build_id 定位 node,只缓存和使用 BuildReserveResult.APIEndpoint 后转发 |
+| build trigger/status | 按 Group 与 BuildID 重新鉴权并解析到原 Node 的当前 APIEndpoint。 |
 | build delete | 仅 transient TemplateID; 从既有投影定位原节点, 原样转发 Query/Header |
 
 DELETE `/templates/{transientID}?cancel=true` 与 `X-Kuasar-Sandbox-Builder: {"cancel":true}` 共用节点动作 parser. 两种输入分别严格校验. Header.cancel 显式值 > Query.cancel > false; `{}` 保留 Query, 显式 false 覆盖 true. Router 不将它解析为注册 BuildOptions. 查询失败或归属不完整返回 503; 节点不可达返回 502, 不能当作删除成功或猜测 404. DELETE 202 保留节点的相对 Status Location; 节点最终硬删除才代表完成. 详见 [Build 动作](node-build_zh.md#cancel-and-delete-a-build-record).
@@ -912,37 +970,118 @@ registry node_link owner or relay holder
 集群下两条到节点的路径:
 
 - **node-link**:注册、心跳、sandbox route 事件、Build snapshot/delta、命令、manifest key 租约。
-- **router 转发到本节点控制面 / 数据面**:pause/timeout、Build status/files 使用节点 APIEndpoint；父 Sandbox Delete 则调用 Registry，由 node-link 下发 CmdDelete。数据使用独立的 Proxy DataEndpoint 和当前 NodeSandboxID。普通 token 请求保留调用方 token；已验签的无 token 文件请求只在外层 CONNECT 添加 EnvdAccessToken，不向内层 HTTP 注入（见[数据面](#router-data-plane)）。
+- **router 转发到本节点控制面 / 数据面**:pause/timeout、Build status 使用节点 APIEndpoint；父 Sandbox Delete 则调用 Registry，由 node-link 下发 CmdDelete。数据使用独立的 Proxy DataEndpoint 和当前 NodeSandboxID。普通 token 请求保留调用方 token；已验签的无 token 文件请求只在外层 CONNECT 添加 EnvdAccessToken，不向内层 HTTP 注入（见[数据面](#router-data-plane)）。
 
-<a id="roles-and-topology"></a>
+<a id="failure-and-recovery"></a>
 
-## 概述
+## 故障、恢复与运行边界
 
-<a id="overall-topology"></a>
+<a id="registry-state-ownership-and-disaster-recovery-boundaries"></a>
 
-### 总体拓扑
+### 状态所有权与灾备边界
 
-```mermaid
-flowchart TD
-  client["Client / E2B SDK"] --> router["Router"]
-  router -->|"Reserve / Resolve"| registry["Registry services"]
-  router -->|"Known target data"| node["Node Conductor and Proxy"]
-  registry <-->|"node_link commands and state"| node
-  placer["Placer and Group source"] -->|"Conditional Group imports"| registry
-  registry -->|"node_list WATCH_LIST"| placer
-  registry -->|"Typed metadata transactions"| db["SQLite / PostgreSQL / FoundationDB"]
-```
+node 是 sandbox/build 执行状态的事实源。`route_link` 中的 sandbox/build record、`node_link` 中的
+反向 ownership 和 admission 都是由节点事实派生的路由、查询或调度投影,不能由 operator 文件创建或
+转移。terminal build 仍是一次节点执行的查询投影;可持久复用的是 build 产出的 template/manifest,
+不是 BuildRecord。
 
-稳态数据面不经过 registry.只有显式 create/connect/exec-session,以及数据面 target 缺失或
-typed stale fallback 路径需要 registry:
+所选后端的一致数据库 backup/restore 保存的是数据库记录，与应用层 import 不同。恢复须与 node 事实协调，并重启旧数据库历史的缓存消费者；恢复元数据本身不能证明旧进程仍然存在。registry 正常控制面不提供执行态 import/export。尤其禁止导入现有 SID、NodeID、READY/PAUSED 状态、
+build execution、node ref、admission 或本机 checkpoint。节点虽持久化 cluster sandbox 的独立系统上下文,
+但当前 node-link full report 不回传 Registry-owned identity;元数据数据库不可恢复地丢失时不能仅靠 route event
+重建 ownership，也不能预装 ownership 让旧事件看似合法。系统不提供从存活 Node 重建这类丢失
+归属的 recovery/bootstrap 操作，不得通过手工写入 execution row 绕过这一边界。
 
-- `POST /route-link/v2/reserve` 以 `operation=create|connect|exec-session|data` 区分四种操作.create 直接
-  Reserve;connect/exec-session 由 registry 经 node-link 完成;data 只在 route 缺少完整 node target 或
-  node proxy 返回 typed stale 时 Reserve。未知 route 不会隐式创建 sandbox。显式 build register 调用
-  `ReserveBuild`。
-- Registry 校验请求凭据，并通过有界 GroupSupport 查询选择 Node。
-- registry 经 node owner 下发 create/connect/exec_session/delete/build/key 命令.
-- node 经 node_link 上报 sandbox/build 状态和低频节点目录。
+Manifest Bundle 不改变 migration token/KMT wire：既有 source 字段标识 E-only 或精确 S/E 对，
+其中可以使用 Bundle ref。保留 S 的 Import 只在租户 helper 中读取 S 与关联 E 元数据进行 runtime
+准入。目标 node 的 task-local launch preflight 读取根 Bundle 的连续 metadata prefix，从平面
+`bundle/refs` 收集本次选定启动所需的 located 来源，并用 `checkpoint.remote.ref_location_parent`
+确定性派生 mapping；同目录 sibling 无需 mapping，cold 选择不依赖仅用于内存的 closure。
+共享 Conductor 不打开或递归扫描被引用 Bundle。export/promote 继续委托 sandboxer 原样发布根
+Bundle 及其无 location sibling，带 location 的外部依赖保持原地址。
+
+Group 输入和租户根凭据由其管理入口/导入源保留。Node 数据库持有已应用的 Group 上下文和对象凭据绑定；可选 Placer 不能替代 Node 或 Registry 备份。
+完整 Registry 执行态丢失没有 operator runtime import 兜底。应明确报告该归属无法通过控制面恢复，
+不能构造可能与存活 Node 冲突的 route/build 记录。
+
+<a id="registry-reliability"></a>
+
+### Registry 可靠性
+
+| 事件 | 行为 |
+|---|---|
+| router 崩溃 | 丢本地缓存;重启后 cache miss 重新 Resolve |
+| placer 崩溃 | 已有 Node Group 继续服务；其他 source lease owner 可恢复有条件导入，新定义等待成功导入 |
+| node_link 断线 | node owner 立即拒绝该 node 的新提交；route owner 排除并重选；断线节点最后心跳超过 node_dead_after 后，通过 revision fence 接管过期 profile，清理目录和符合条件的执行投影；dead/deleting Sandbox 管理行及精确归属仍保留，in-flight reservation 不被 sweep；node 重连后全量/增量重报 |
+| conductor 进程重启 | 依据 systemd unit reconcile durable row：接管活 sandbox/builder，重试 deleting/paused cleanup、已接纳的中断 restore，并清理/失败缺失的新执行；这不是整机重启 |
+| node 整机重启 | 运行进程丢失。SQLite/artifact 保留时仍 reconcile paused row、已接纳的中断 restore、cleanup owner 和保留的 Build；缺失执行经节点上报/exact route 清理收敛，不无条件删除全部 durable row 或自动重建全部旧 sandbox |
+| registry 单成员故障 | 共享 PostgreSQL/FDB 的其他服务候选仍可访问持久元数据；单 SQLite Registry 需要重启。stream owner 故障的 node 重连，registration fence 拒绝重叠旧 session |
+| 所选数据库不可用或无法提交 | 元数据操作失败或返回明确 Unknown commit 结果，不回退到 Registry 本地写入 |
+| Registry 元数据不可恢复地丢失但 node 存活 | 普通 route event 无法重建丢失 ownership；缺少一致的 Registry 数据库备份时，该归属不可恢复 |
+| membership 变更 | 改变服务候选与 node-link affinity；各视图继续使用同一数据库和 prefix |
+| 整集群下电 | 运行进程丢失；保留的 node durable row/checkpoint 只有在存储和所需 Registry ownership 完整时才可 reconcile，不构成完整集群恢复保证。provider 数据与 portable template/manifest 仍可复用，但不能恢复丢失的 Registry 执行归属。保留的 migration token 不能重建丢失的 Registry 归属 |
+
+<a id="registry-performance"></a>
+
+### Registry 性能
+
+- 数据面热路径:router 命中完整 node target 后直转 node,包括 pausing/paused/starting,不访问 registry。
+- 控制面冷路径：Group → Registry 完整 MAC 鉴权和有界 GroupSupport 选择 → 原子 intent/ownership → 原始 Node 连接 → Node Group 准入。普通错误和未知投递保留清理责任，只有初始结构化版本冲突允许精确退役。
+- 海量 group:router 不订阅 group;registry 不跨 group 扫描;placer import 按 source_id 独立分页。
+- 海量 node:profile/ownership 按 NodeID 定界；bucketed node_list 只承载低频目录，不承载高频水位。
+- membership 变更:不搬迁元数据或执行 peer read-repair；连接重注册与报告通过共享数据库协调业务状态。
+
+<a id="registry-cluster-stub-e2e"></a>
+
+### 验证集群连接与故障恢复
+
+在匹配的源码工作区执行 `REQUIRE_CLUSTER_STUB=1 bash test/source/cluster_stub.sh`，可以通过真实 Registry 和 Router 检查注册、命令传递及重连续报。每个 `node-stub-ctl` 进程可模拟多个 Node，分别暴露 admin、API 和 data 三个 listener。用 `restart-link` 检查重连，`reboot-empty` 会清空模拟状态。默认使用隔离的 FDB，设 `CLUSTER_STUB_BACKEND=sqlite` 可运行单 Registry 配置；PostgreSQL 需要 `CLUSTER_STUB_BACKEND=postgres` 和指向隔离测试库的 `STORAGE_TEST_POSTGRES_DSN`。
+
+验证运行中的 Sandbox、主机重启后的持久状态或迁移时，在真实 Node 上运行[贡献指南中的对应产品用例](../CONTRIBUTING_zh.md#node-validation)。复核 Group 恢复时，先将本地 revision 与当前注册已完成的 Registry 发布记录对齐，再发起 Create。
+
+<a id="router-reliability"></a>
+
+### Router 可靠性
+
+| 事件 | 行为 |
+|---|---|
+| router 崩溃 | 本地缓存丢失;LB 切走;重启后 cache miss 重新 Resolve |
+| registry moved | 刷新 membership 并重试 |
+| registry owner 故障 | owner set 内按顺序 failover |
+| Reserve timeout | 返回 503/504;当前请求结束,Router 不保留 Reserve flight |
+| typed stale cache | 淘汰旧 target,ReserveData 重验并刷新后只重试一次 |
+| typed `max_inflight_reached` | 原样透传 429;不淘汰 route、不 Reserve、不换 node 重试 |
+| node API endpoint 失败 | 当前 control/build 请求失败;后续请求重新 Resolve,不改拨 DataEndpoint |
+| node data endpoint 失败 | 淘汰 route cache,下一次请求重新 Resolve,不改拨 APIEndpoint |
+| 旧代际迟到 | 低 RouteRevision 或同 revision 但不同 NodeSandboxID 不覆盖 cache;旧请求失败不驱逐新代际 |
+
+<a id="router-performance"></a>
+
+### Router 性能
+
+- 已知 node target cache 命中:不论 ready/paused/starting,本地 route resolution + 一条新的
+  router→node CONNECT;parking/Wake 在 node 完成。
+- data miss:一次 registry Resolve;只有 target 缺失或 typed stale 才增加 data Reserve。
+- router 不因 group 总量增长而维护全量 route 流。
+- per-Sandbox max inflight 只在最终 node Proxy 执行;router 无全局 limiter、共享 counter 或重试放大。
+- 控制面转发可使用 HTTP transport 连接池,连接池按 `api_endpoint` 隔离;数据面转发不使用 pooled transport.
+
+<a id="placer-reliability"></a>
+
+### Placer 可靠性
+
+Importer 故障会停止新维护和续租；Registry 仍可鉴权已有对象并从已发布 Group 选址，Node 的 key 到期继续约束新准入。WATCH_LIST 断开后需完整重新订阅，source lease 丢失会阻止后续转发和 checkpoint。条件写冲突直接报告；未知结果保留原写入，读到相同 context 不等于续租成功。
+
+<a id="placer-performance"></a>
+
+### Placer 性能
+
+Node view 和 source page 均有界。Import 遍历静态目标，不负责每个请求的调度。已确认 lease binding 是有界优化；未决写在协调完成前占用容量。Registry 对已发布支持采样执行 P2C，不调用 Placer 或读取 artifact。
+
+<a id="membership-and-state"></a>
+
+## Membership、持久状态与所有权
+
+以下是 Registry 一致性与角色成员关系契约，不增加公共 Sandbox API。
 
 <a id="design-principles"></a>
 
@@ -961,23 +1100,6 @@ typed stale fallback 路径需要 registry:
 8. **router 不订阅海量 group**:create Reserve 返回 READY 或失败;data Reserve 也可返回 PAUSING;connect/exec-session
    Reserve 在 node 同步准备完成后返回,不等待异步 resume.router 只维护有界 route cache;
    在途请求不作为新请求的路由来源.
-
-<a id="role-boundaries"></a>
-
-### 角色边界
-
-| 角色 | 职责 |
-|---|---|
-| registry member | 承载业务协议、实际 node 连接与 membership，通过类型化 repository 访问持久元数据 |
-| router | e2b 统一入口;按 group 定位 route owner;cache miss 时 Resolve,按 create/connect/exec-session/data 调用 Reserve;热路径使用本地 route cache |
-| placer | 消费 `node_list`，导入完整 Group 定义，执行条件维护和显式 apply |
-| node | 运行 sandbox/build;通过 node_link 上报全量清单和事件;接收 create/connect/exec_session/delete/build/key 命令 |
-
-<a id="membership-and-state"></a>
-
-## Membership、持久状态与所有权
-
-以下是 Registry 一致性与角色成员关系契约，不增加公共 Sandbox API。
 
 <a id="registry-membership-and-health-detection"></a>
 
@@ -1584,7 +1706,7 @@ POST /route-link/v2/reserve
 ```
 
 Reserve body 按 operation 使用独立 typed schema:create 携 create config,exec-session 携
-`{"ttl_seconds":N,"conditions":["..."]}`；connect 可带可选的 `{"memory":true|false}`（最多 64 KiB），保留 absent/null 选择；data body 为空。本内部协议的 create body 是可选 `config` map 及独立的 `max_checkpoints`、`idle_timeout`、`auto_pause_memory`、`auto_reset` typed 字段，最多 16 MiB。四种 operation 的凭据和
+`{"ttl_seconds":N,"conditions":["..."]}`；connect 可带可选的 `{"memory":true|false}`（最多 64 KiB），保留 absent/null 选择；data body 为空。本内部协议的 create body 可含 `templateID`、`placement`、`workspaces`、`config`、`max_checkpoints`、`idle_timeout`、`auto_pause_memory` 和 `auto_reset`，最多 16 MiB。四种 operation 的凭据和
 完成条件不同;Registry 对 exec-session body 再做严格 schema/bounds 校验,不接受旧的
 `ttl_seconds` query 或把 conditions 塞入 Header/metadata/config map:
 
@@ -1631,11 +1753,7 @@ Reserve body 按 operation 使用独立 typed schema:create 携 create config,ex
   READY 或 PAUSING 且 DataEndpoint 有效时返回 `Route`。不存在的 route 直接返回 not found,不创建
   sandbox。
 
-`Route` 是受保护结果,同时携稳定 SandboxID,当前 NodeSandboxID,`APIEndpoint`,
-`DataEndpoint` 和 `route_revision`.两个 endpoint 都来自按 NodeID 查询的当前 node runtime/profile,
-不复制进 SandboxRecord;control/build 固定使用 APIEndpoint,data/exec 固定使用 DataEndpoint.
-Router→node 当前固定使用明文 HTTP/CONNECT,所以这两个值必须指向各自可达的明文内部 listener;
-对外 TLS 在 Router 终止,node-link mTLS 与此独立.
+RouteLink v2 分别返回控制投影和数据投影。按对象通过完整 API key MAC 鉴权后，ControlRoute 返回 APIEndpoint 和公开对象 token；DataRoute 返回 DataEndpoint 和数据面鉴权材料。两种投影均包含路由身份与 revision，不携带 APISecret 或其指纹。端点取自当前 Node profile。Router 到 Node 的 HTTP/CONNECT 链路须配置受保护的可达私网明文 listener，公共 TLS 与 NodeLink TLS 各自独立。
 `route_revision` 是 Route 记录自身完整 10-byte committed version，以 20hex 编码；供 Router 在较新条目仍缓存时拒绝迟到结果。Router 不订阅 route_link 更新。
 
 CmdConnect/CmdExecSession 的 `CmdID` 只关联当前 Command 与 Ack waiter,不是持久幂等键.
@@ -1849,8 +1967,7 @@ node BuildUpsert projects state; heartbeat projects durable usage
 node TTL deletes history; BuildDelete removes projection/ref
 ```
 
-`ReserveBuild` 返回当前 node 的 `APIEndpoint`;Router 的 build status/trigger/files/log 等后续
-control HTTP 只缓存并拨该地址.结果不保留旧 `DataEndpoint` alias,BuildRecord 也不复制 endpoint.
+`ReserveBuild` 返回选定 Node 的 APIEndpoint。对于包含 `/builds/{bid}` 的后续请求，Router 每次鉴权并执行 `ResolveBuild`，再更新本地记录并转发至原 Node 的当前 APIEndpoint。Registry 解析失败或端点缺失时，请求失败。BuildRecord 不保存端点。Node 用于协商 COPY 上传的 `GET /templates/{tid}/files/{hash}` 不含 BuildID，当前 Router 控制入口对此返回 501。
 
 北向 `/v3/templates` 将省略的 profile 按 e2b 端点语义解析为 `e2b`;进入集群内部后 profile 必须
 显式存在。`builder.target` 通过 `X-Kuasar-Sandbox-Builder` 请求头或 `metadata["kuasar-sandbox.builder"]` 提供，注册后不可更改：Image、top-level
@@ -1861,8 +1978,7 @@ BuildRecord,并随 `build_register` 下发,节点按该完整指纹从同一凭�
 profile 写入 BuildSpec;缺失或非法值直接拒绝,不得静默改写。bare build 可选择三种 target，
 但仍不接受 e2b 专属的 start/ready 命令。
 
-Build Register 与普通 Create 共用 resource/network/launch/init/mounts/files/metadata 的 strict
-header/metadata 归一化，也传递 `envVars`。Registry 的 durable BuildRecord 保存非秘密 config/env
+Build Register 和集群 Create 的字段范围见[请求入口](#request-inputs)。Registry 的 durable BuildRecord 保存非秘密 config/env
 和 credentials/MMDS values 的不可逆 digest。公开 Build Register `secure` 返回 HTTP 400，包括 false/null。
 历史 secure 值继续保留在内部 dispatch、持久状态和注册重放身份中，以完成旧的在途 intent；
 它不影响执行或目标校验。原始 credentials 与 MMDS initial values 只存在于
@@ -1899,111 +2015,6 @@ Build 放置继续使用 registration headroom,由选中节点的持久准入事
 execution 准入, FIFO 和 exact run-id 归属,注册不做 systemd quota 编码校验. Build.Resources
 同时解析 A/B Sandbox 规格,目标 Sandbox 独立解析. 节点 Builder unit/slice 负责生命周期
 与委托,阶段 VMM 资源限额仅由 sandbox-ctl 执行.
-
-<a id="failure-and-recovery"></a>
-
-## 故障、恢复与运行边界
-
-<a id="registry-state-ownership-and-disaster-recovery-boundaries"></a>
-
-### 状态所有权与灾备边界
-
-node 是 sandbox/build 执行状态的事实源。`route_link` 中的 sandbox/build record、`node_link` 中的
-反向 ownership 和 admission 都是由节点事实派生的路由、查询或调度投影,不能由 operator 文件创建或
-转移。terminal build 仍是一次节点执行的查询投影;可持久复用的是 build 产出的 template/manifest,
-不是 BuildRecord。
-
-所选后端的一致数据库 backup/restore 保存的是数据库记录，与应用层 import 不同。恢复须与 node 事实协调，并重启旧数据库历史的缓存消费者；恢复元数据本身不能证明旧进程仍然存在。registry 正常控制面不提供执行态 import/export。尤其禁止导入现有 SID、NodeID、READY/PAUSED 状态、
-build execution、node ref、admission 或本机 checkpoint。节点虽持久化 cluster sandbox 的独立系统上下文,
-但当前 node-link full report 不回传 Registry-owned identity;元数据数据库不可恢复地丢失时不能仅靠 route event
-重建 ownership，也不能预装 ownership 让旧事件看似合法。系统不提供从存活 Node 重建这类丢失
-归属的 recovery/bootstrap 操作，不得通过手工写入 execution row 绕过这一边界。
-
-Manifest Bundle 不改变 migration token/KMT wire：既有 source 字段标识 E-only 或精确 S/E 对，
-其中可以使用 Bundle ref。保留 S 的 Import 只在租户 helper 中读取 S 与关联 E 元数据进行 runtime
-准入。目标 node 的 task-local launch preflight 读取根 Bundle 的连续 metadata prefix，从平面
-`bundle/refs` 收集本次选定启动所需的 located 来源，并用 `checkpoint.remote.ref_location_parent`
-确定性派生 mapping；同目录 sibling 无需 mapping，cold 选择不依赖仅用于内存的 closure。
-共享 Conductor 不打开或递归扫描被引用 Bundle。export/promote 继续委托 sandboxer 原样发布根
-Bundle 及其无 location sibling，带 location 的外部依赖保持原地址。
-
-Group 输入和租户根凭据由其管理入口/导入源保留。Node 数据库持有已应用的 Group 上下文和对象凭据绑定；可选 Placer 不能替代 Node 或 Registry 备份。
-完整 Registry 执行态丢失没有 operator runtime import 兜底。应明确报告该归属无法通过控制面恢复，
-不能构造可能与存活 Node 冲突的 route/build 记录。
-
-<a id="registry-reliability"></a>
-
-### Registry 可靠性
-
-| 事件 | 行为 |
-|---|---|
-| router 崩溃 | 丢本地缓存;重启后 cache miss 重新 Resolve |
-| placer 崩溃 | 已有 Node Group 继续服务；其他 source lease owner 可恢复有条件导入，新定义等待成功导入 |
-| node_link 断线 | node owner 立即拒绝该 node 的新提交；route owner 排除并重选；断线节点最后心跳超过 node_dead_after 后，通过 revision fence 接管过期 profile，清理目录和符合条件的执行投影；dead/deleting Sandbox 管理行及精确归属仍保留，in-flight reservation 不被 sweep；node 重连后全量/增量重报 |
-| conductor 进程重启 | 依据 systemd unit reconcile durable row：接管活 sandbox/builder，重试 deleting/paused cleanup、已接纳的中断 restore，并清理/失败缺失的新执行；这不是整机重启 |
-| node 整机重启 | 运行进程丢失。SQLite/artifact 保留时仍 reconcile paused row、已接纳的中断 restore、cleanup owner 和保留的 Build；缺失执行经节点上报/exact route 清理收敛，不无条件删除全部 durable row 或自动重建全部旧 sandbox |
-| registry 单成员故障 | 共享 PostgreSQL/FDB 的其他服务候选仍可访问持久元数据；单 SQLite Registry 需要重启。stream owner 故障的 node 重连，registration fence 拒绝重叠旧 session |
-| 所选数据库不可用或无法提交 | 元数据操作失败或返回明确 Unknown commit 结果，不回退到 Registry 本地写入 |
-| Registry 元数据不可恢复地丢失但 node 存活 | 普通 route event 无法重建丢失 ownership；缺少一致的 Registry 数据库备份时，该归属不可恢复 |
-| membership 变更 | 改变服务候选与 node-link affinity；各视图继续使用同一数据库和 prefix |
-| 整集群下电 | 运行进程丢失；保留的 node durable row/checkpoint 只有在存储和所需 Registry ownership 完整时才可 reconcile，不构成完整集群恢复保证。provider 数据与 portable template/manifest 仍可复用，但不能恢复丢失的 Registry 执行归属。保留的 migration token 不能重建丢失的 Registry 归属 |
-
-<a id="registry-performance"></a>
-
-### Registry 性能
-
-- 数据面热路径:router 命中完整 node target 后直转 node,包括 pausing/paused/starting,不访问 registry。
-- 控制面冷路径：Group → Registry 完整 MAC 鉴权和有界 GroupSupport 选择 → 原子 intent/ownership → 原始 Node 连接 → Node Group 准入。普通错误和未知投递保留清理责任，只有初始结构化版本冲突允许精确退役。
-- 海量 group:router 不订阅 group;registry 不跨 group 扫描;placer import 按 source_id 独立分页。
-- 海量 node:profile/ownership 按 NodeID 定界；bucketed node_list 只承载低频目录，不承载高频水位。
-- membership 变更:不搬迁元数据或执行 peer read-repair；连接重注册与报告通过共享数据库协调业务状态。
-
-<a id="registry-cluster-stub-e2e"></a>
-
-### 验证集群连接与故障恢复
-
-在匹配的源码工作区执行 `REQUIRE_CLUSTER_STUB=1 bash test/source/cluster_stub.sh`，可以通过真实 Registry 和 Router 检查注册、命令传递及重连续报。每个 `node-stub-ctl` 进程可模拟多个 Node，分别暴露 admin、API 和 data 三个 listener。用 `restart-link` 检查重连，`reboot-empty` 会清空模拟状态。默认使用隔离的 FDB，设 `CLUSTER_STUB_BACKEND=sqlite` 可运行单 Registry 配置；PostgreSQL 需要 `CLUSTER_STUB_BACKEND=postgres` 和指向隔离测试库的 `STORAGE_TEST_POSTGRES_DSN`。
-
-验证运行中的 Sandbox、主机重启后的持久状态或迁移时，在真实 Node 上运行[贡献指南中的对应产品用例](../CONTRIBUTING_zh.md#node-validation)。复核 Group 恢复时，先将本地 revision 与当前注册已完成的 Registry 发布记录对齐，再发起 Create。
-
-<a id="router-reliability"></a>
-
-### Router 可靠性
-
-| 事件 | 行为 |
-|---|---|
-| router 崩溃 | 本地缓存丢失;LB 切走;重启后 cache miss 重新 Resolve |
-| registry moved | 刷新 membership 并重试 |
-| registry owner 故障 | owner set 内按顺序 failover |
-| Reserve timeout | 返回 503/504;当前请求结束,Router 不保留 Reserve flight |
-| typed stale cache | 淘汰旧 target,ReserveData 重验并刷新后只重试一次 |
-| typed `max_inflight_reached` | 原样透传 429;不淘汰 route、不 Reserve、不换 node 重试 |
-| node API endpoint 失败 | 当前 control/build 请求失败;后续请求重新 Resolve,不改拨 DataEndpoint |
-| node data endpoint 失败 | 淘汰 route cache,下一次请求重新 Resolve,不改拨 APIEndpoint |
-| 旧代际迟到 | 低 RouteRevision 或同 revision 但不同 NodeSandboxID 不覆盖 cache;旧请求失败不驱逐新代际 |
-
-<a id="router-performance"></a>
-
-### Router 性能
-
-- 已知 node target cache 命中:不论 ready/paused/starting,本地 route resolution + 一条新的
-  router→node CONNECT;parking/Wake 在 node 完成。
-- data miss:一次 registry Resolve;只有 target 缺失或 typed stale 才增加 data Reserve。
-- router 不因 group 总量增长而维护全量 route 流。
-- per-Sandbox max inflight 只在最终 node Proxy 执行;router 无全局 limiter、共享 counter 或重试放大。
-- 控制面转发可使用 HTTP transport 连接池,连接池按 `api_endpoint` 隔离;数据面转发不使用 pooled transport.
-
-<a id="placer-reliability"></a>
-
-### Placer 可靠性
-
-Importer 故障会停止新维护和续租；Registry 仍可鉴权已有对象并从已发布 Group 选址，Node 的 key 到期继续约束新准入。WATCH_LIST 断开后需完整重新订阅，source lease 丢失会阻止后续转发和 checkpoint。条件写冲突直接报告；未知结果保留原写入，读到相同 context 不等于续租成功。
-
-<a id="placer-performance"></a>
-
-### Placer 性能
-
-Node view 和 source page 均有界。Import 遍历静态目标，不负责每个请求的调度。已确认 lease binding 是有界优化；未决写在协调完成前占用容量。Registry 对已发布支持采样执行 P2C，不调用 Placer 或读取 artifact。
 
 <a id="related-contracts"></a>
 

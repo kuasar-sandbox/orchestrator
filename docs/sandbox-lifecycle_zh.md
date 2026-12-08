@@ -6,20 +6,31 @@
 
 本篇定义 Sandbox 的创建、查询、暂停、恢复、重置、删除、导出与导入，维护公共受理语义、持久身份及数据保留。宿主服务配置见[节点运行](node_zh.md)，凭据与 guest 访问见[访问与代理](node-proxy_zh.md)，模板生产见 [Build](node-build_zh.md)。
 
-**阅读路径：** [API](#sandbox-api) · [身份](#create-identity) · [Pause](#capture-and-pause) · [Resume](#resume) · [Reset 与保留](#reset-and-retention) · [发布与迁移](#publication-and-migration) · [请求输入](#request-configuration) · [状态所有权](#state-and-ownership)
+**阅读路径：** [保存与恢复选择](#lifecycle-decisions) · [API](#sandbox-api) · [身份](#create-identity) · [Pause](#capture-and-pause) · [Resume](#resume) · [Reset 与保留](#reset-and-retention) · [发布与迁移](#publication-and-migration) · [请求输入](#request-configuration) · [状态所有权](#state-and-ownership)
 
 <a id="recommended-workflow"></a>
 
 ## 推荐应用流程
 
 1. **选择并保留真实模板。** 使用成功 [Build](node-build_zh.md#client-workflow) 返回的 canonical ID。Image 用于镜像冷启动，Sandbox E 用于带捕获磁盘/配置的冷启动，Snapshot S 用于恢复初始化内存。保留引用的 artifact 及其租户密钥。
-2. **Create 前明确持久输入。** 通过支持的请求 namespace 配置应用环境、资源、[网络/egress](#network-and-egress)和 [workspace](#workspace-storage)。需要在 Sandbox 间交接数据时使用 workspace，显式指定盘容量或来源，避免依赖未配置的节点默认值。
+2. **Create 前明确持久输入。** 直连 Node 时，在 JSON 请求体的顶层 `envVars` 字段填写应用环境变量，通过各自的请求头或 body metadata 命名空间配置资源、[网络/egress](#network-and-egress)及 [workspace](#workspace-storage)。需要在 Sandbox 间交接数据时，为 workspace 显式指定盘容量或来源。经 Router 创建时，先核对[各入口接受的请求字段](cluster_zh.md#request-inputs)。
 3. **创建一次并保存返回的 SandboxID。** HTTP 201 表示 `starting` 已持久接受，不表示 guest 就绪。通过正常 [SDK 命令/文件路径](node-proxy_zh.md#connect-a-client)访问；启动失败或请求超时后，先检查原身份及执行结果，再考虑替换实例。调用者指定身份遵循[冲突规则](#create-identity)，不是无条件幂等结果重放。
 4. **按预期状态暂停与重新连接。** 默认内存 Pause 保留 S 及配对磁盘 E；Pause 的 `memory:false` 仅保留磁盘/配置。Connect 省略 memory 使用保留来源，只有 S 存在时才要求 `memory:true`，选择 `memory:false` 则从 E 冷启动。等待操作并查询状态，不能由传输超时推断已回滚。
 5. **交接正确对象。** 仅交接一块数据盘时，先同步应用写入、暂停源，再[导出并接入 workspace](#workspace-storage)。移动整个暂停 Sandbox 或将其发布为模板，使用[导出/导入](#export-import-command)。Workspace 消费者各有私有可写层，磁盘导出不会产生并发共享写文件系统。
-6. **明确结束或保留。** 不再需要 Sandbox 及其自有本地数据时 Delete。接受 Delete 后物理清理可能尚未完成，完成前同一个 node-local ID 仍被占用。导出后需保留源时使用 `--keep-source`；否则 Sandbox 导出成功会接受源删除。远端 canonical artifact 有独立保留周期。
+6. **明确结束或保留。** 不再需要 Sandbox 及其自有本地数据时 Delete。接受 Delete 后物理清理可能尚未完成，完成前同一个 node-local ID 仍被占用。导出当前暂停源时用 `--keep-source` 保留原 Sandbox；导出指定 checkpoint 时，成功只消费该 checkpoint，保留父 Sandbox。操作前先核对[导出来源与去留](#export-source-retention)。远端 canonical artifact 有独立保留周期。
 
 `dead` Sandbox 仍有有用数据时，Delete 前检查执行结果及 [Reset/保留选择](#reset-and-retention)。Reset 生成可冷启动的暂停 E，不恢复失败进程的内存。
+
+<a id="lifecycle-decisions"></a>
+
+### 创建、捕获和恢复时分别选择什么
+
+| 操作 | 要做的决定 | 观察结果 |
+|---|---|---|
+| Create | Image 供镜像冷启动，Sandbox E 带磁盘和配置，Snapshot S 还带内存。 | 保存返回的 SandboxID。进入 `starting` 后仍需确认运行时及应用就绪。 |
+| Pause | `CaptureKind` 决定捕获 S 和配对 E，还是仅捕获 E。 | `ResumeSource` 记录可恢复的精确来源。S 记录关联的 E。 |
+| Resume / Connect | `ResumeMode` 按 `auto`、`memory`、`cold` 从可用来源选择。 | 接纳后，`LaunchMode` 记录实际执行的 `image`、`memory` 或 `cold` 模式。 |
+| Wake | 触发 Resume；触发来源本身不选择恢复模式或授予权限。 | `ResumeTrigger` 在日志和指标中区分 `connect`、`wake`、`route`、`exec`、`exec-session`。 |
 
 <a id="reading-path"></a>
 <a id="public-api"></a>
@@ -238,7 +249,7 @@ acceptance，不表示 guest 已就绪。node-link 在同一边界返回 accepte
   各个 cluster generation 也共享该目录。Import 准入使用 `types.ValidLocalSandboxID`
   校验 token 携带的 StableID，非法身份在导入时拒绝，避免延后到导出时才因 Resolve 失败。
 - SQLite schema 直接使用 `stable_id`，不探测或迁移旧列，也没有双读/双写；不兼容的
-  旧 preview database 必须按 schema 边界明确重建；这不是项目未曾发布 Stable Release 的声明。
+  旧 preview database 必须按 schema 边界明确重建。
 
 <a id="create-acceptance"></a>
 
@@ -402,7 +413,7 @@ Get/List 和扩展视图展示有效可空值。Store、集群 reserve/create、
 下一请求沿既有 park/Wake 恢复。Worker 采样后到达的请求可等待 capture 与 Resume，
 仍受原 `park_timeout` 约束；已交付业务不会重放。流式请求、WebSocket、Native Exec
 直到完整 relay 关闭才释放 busy。Guest 后台工作和绕过 Proxy 的流量不属于该观察范围，
-会随整机一起冻结。
+没有登记时会随整机一起冻结。需要完成后台工作再空闲暂停时，应用可按[流量保活计数](node-proxy_zh.md#traffic-hold)登记正数 hold，工作完成后清零。
 
 `idleTimeout` 不刷新 `DeadlineUnix`、不改变 TTL 的 `autoPauseMemory`、不创建保留
 checkpoint，也不设置资源恢复责任。running 实例若仍有 `ResourceObligation`，先等待
@@ -752,51 +763,47 @@ proxy SHM 不携 source kind 或 cold gate。已鉴权的首个 E 请求保持 p
 完成 cold launch、route 变为 running 并成功拨通 backend 后才继续转发。E/S kind 选择恢复来源，
 不会禁用流量触发的 Wake；`autoResume=false` 不是受支持的流量策略。
 
-<a id="reset-and-retention"></a>
+<a id="export-import-command"></a>
 
-## 终止、Reset 与数据保留
+## `node-ctl export-sandbox` / `import-sandbox`
 
-Create 接受布尔 `autoReset`，默认 false，作为父对象不可变设置沿后续运行保留；升级前对象也
-默认 false。Get/List 返回 autoReset、可选 deadAt/executionResult/autoResetError。deadAt 是本轮
-首次持久终态时间，executionResult 保留原已知执行结果；未知退出保持缺省，不合成退出码 0。
-autoResetError 单独记录自动准备失败，endAt 仍表示运行期限。
+serve daemon **api 平面**的客户端(经本机控制 socket 调 `POST /sandboxes/{id}/export`
+与 `POST /sandboxes/import`),鉴权 `E2B_API_KEY` env(须属主)。语义见 [Artifact lifecycle、转模板与迁移](#capture-and-pause)。
 
-正常/异常结束、首次 Create 失败及确认旧运行消失时，隔离精确 runner，释放网络、运行预留和
-不再需要的 RunDir；保留父对象、当前磁盘、必要依赖、原 ResumeSource 与用户 checkpoint，再
-提交 dead。终态收尾不以生成 E 为前提。正常 Pause 的退出归暂停收尾；Resume 失败回原 paused。
-已接纳 Delete/Kill 继续删除且不触发 autoReset；迟到旧 Run 事件不能清理或覆盖新运行。
+```
+node-ctl export-sandbox <sid> [--checkpoint ID] [--to-template] [--keep-source] [--json] [--timeout D] [--socket S]
+node-ctl import-sandbox <token> [--memory=true|false] [--socket S]
+```
 
-guest 使用磁盘前，共享 sandboxer 启动路径在 BaseDir/checkpoint 持久保存 portable C0、实际
-完整磁盘图与来源绑定、根盘/具名盘和 active DIFF 身份及依赖，关联父实例和 RunID。每轮运行
-均刷新关联，包括复用 DIFF。SDK 保留物化的本地 lower；未选择保留的独立调用方继续临时清理。
+<a id="export-source-retention"></a>
 
-`POST /sandboxes/{id}/reset` 沿用鉴权和归属检查。仅 E-only paused 提交后返回 204，重复请求
-幂等成功。带内存 paused、starting、running、pausing、deleting 返回 409，外部/不存在对象
-返回 404。当前盘缺失或未就绪返回 422 并保持 dead；不补空盘、不回退模板/旧 checkpoint/上一轮
-描述，也不等待已退出 runtime 初始化磁盘。请求取消只停止等待，不撤销已接纳的 Reset；
-重试加入同一持久 operation ID，直到成功或明确失败已提交。
+### 导出来源与去留
 
-每轮自动机会的 Reset operation ID 与 dead 在同一事务持久提交。worker 通过共享 SDK 薄封装
-`sandbox-ctl reset --checkpoint-dir ... --sandbox-id ... --instance-id ... --run-id ...
---operation-id ... --json` 取得独占来源归属，校验完整盘集身份、容量、就绪状态和依赖，以同一
-操作身份固定多盘版本、核验并续作部分产物、生成标准 Sandbox E。精确父实例/终止实例/操作
-提交才发布 E-only ResumeSource 与 paused。全部输出归父对象；不消费用户 checkpoint，不占
-长期 checkpoint 配额。配置的 sandbox-ctl 必须来自声明的 sandboxer 依赖版本。
+`export-sandbox` 默认输出一个 `kmt1.` 迁移 token；`--to-template` 改为输出持久 `sbx` 或 `snp` TemplateID。先选择导出来源，两种输出适用相同的去留规则。
 
-手动请求加入 pending 自动操作；明确失败持久 failed，保留原 deadAt、结果、数据；自动操作
-另记 autoResetError。重复事件、扫描、重启不自动重试；后续手动请求可登记新操作。结果未知的中断
-续作原操作，包括多盘部分完成及 E 已生成；已提交 paused 按成功恢复。成功清空 deadAt、当前
-结果和自动错误；新运行再次终止才产生下一次自动机会。Reset 不启动 VM；Connect/Wake 复用
-同一 SandboxID、新 RunID 冷启。E-only 显式内存恢复失败，冷启失败仍保留 E-only paused。
+| 来源和参数 | 发布并完成源端收尾时 | 发布失败、尚未提交收尾时 |
+|---|---|---|
+| 当前暂停源，省略 `--keep-source` | 持久接纳删除父 Sandbox，物理清理随后完成。 | 导出不接纳删除，原恢复来源保留。 |
+| 当前暂停源，指定 `--keep-source` | 父 Sandbox 保持暂停，保留原恢复来源和本地 checkpoint。 | 原恢复来源保留。 |
+| 指定 `--checkpoint ID` | 只消费选定的 checkpoint，父 Sandbox 保留。可在父 Sandbox 已恢复时导出。 | 选定的 checkpoint 仍可重试，父 Sandbox 保留。与 `--keep-source` 同用会被拒绝。 |
 
-SQLite additive 升级增加不可变 instance_id、默认 false 的 auto_reset、dead_run_id/dead_token、
-reset_id/state/automatic/error 和 auto_reset_error。旧 dead 补身份 token，不追补自动操作；
-缺当前数据时明确失败，但仍能显式删除或到期回收。running 中 dead_run_id 可先记录已确认
-结束事实，再完成收尾，不虚构 executionResult。事务/CAS 与继承的 source lock 在 conductor
-进程重启期间共同隔离 Reset、checkpoint Export、Delete 和 TTL。
+- `--timeout` 限定完整导出请求时间，默认 `20m`，必须是正的 Go duration。发布需要物化磁盘内容，可能超过短管理请求的预算。超时会取消本次客户端请求，但不证明已接纳的服务端操作已经回滚；重试前应核对来源及发布结果。
+- 导出当前暂停源并上传本地工件期间允许 Resume。Resume 先受理时,KMT
+  Export 取消上传并返回 409;Template Export 继续上传并返回 templateID。两者都放弃
+  source finalizer,不更新/删除 source,也不删除 local artifact.
+- `import-sandbox <token>`:缺省复用 token 中的 source NodeSandboxID,以 insert-only 方式
+  写入 paused 行并打印 sid；目标已存在（包括仍在 `deleting` 的源）时返回 409。复用同一
+  node-local ID 需要等待物理清理完成，import 本身不会等待。API body 可通过可选 `sandboxID` 指定另一
+  个 node-local target,但不会改变逻辑认证主体或既有 service credential。随后调用
+  `connect` 即可异步恢复。
+- 省略 `--memory` 保留 token 的来源；`--memory=false` 永久只导入 E，包括来源为 S 的 token；
+  `--memory=true` 要求 S。客户端仅在显式指定时发送该字段。兼容性与失败行为见
+  [Import 选择表](#import-selection)；使用该选项需要服务端已支持。
 
-继续遵循既有 guest FLUSH/capture 持久性合同，不增加跨节点磁盘恢复、自动重启 VM 循环、
-paused TTL、运行历史归档或远端 artifact 所有权。
+`--json` 输出完整的成功 Export API 响应；默认仍只打印一行 `result`（token 或
+TemplateID），发布进度不会进入 stdout。无效/尾随 JSON、被污染的 stdout、缺少 result
+或根、错误根角色、不安全本地引用，以及 TemplateID 与根不一致都会明确失败。客户端也
+检查响应读取错误，不会把空凭据打印为成功。完整响应契约见 [Publish、template 与 migration](#publication-and-migration)。
 
 <a id="publication-and-migration"></a>
 
@@ -1027,41 +1034,51 @@ runtime 文件，并保留整文件 hash 成本。旧接收端能解析 V1，但
 通用 backend health/dial retry 仍由独立工作跟踪。cluster 的 create/connect 复用上述 node-local
 原语;secrets-only CONNECT import 仍只属于 standalone,node-link 不传 MMDS secret plaintext。
 
-<a id="export-import-command"></a>
+<a id="reset-and-retention"></a>
 
-## `node-ctl export-sandbox` / `import-sandbox`
+## 终止、Reset 与数据保留
 
-serve daemon **api 平面**的客户端(经本机控制 socket 调 `POST /sandboxes/{id}/export`
-与 `POST /sandboxes/import`),鉴权 `E2B_API_KEY` env(须属主)。语义见 [Artifact lifecycle、转模板与迁移](#capture-and-pause)。
+Create 接受布尔 `autoReset`，默认 false，作为父对象不可变设置沿后续运行保留；升级前对象也
+默认 false。Get/List 返回 autoReset、可选 deadAt/executionResult/autoResetError。deadAt 是本轮
+首次持久终态时间，executionResult 保留原已知执行结果；未知退出保持缺省，不合成退出码 0。
+autoResetError 单独记录自动准备失败，endAt 仍表示运行期限。
 
-```
-node-ctl export-sandbox <sid> [--checkpoint ID] [--to-template] [--keep-source] [--json] [--timeout D] [--socket S]
-node-ctl import-sandbox <token> [--memory=true|false] [--socket S]
-```
+正常/异常结束、首次 Create 失败及确认旧运行消失时，隔离精确 runner，释放网络、运行预留和
+不再需要的 RunDir；保留父对象、当前磁盘、必要依赖、原 ResumeSource 与用户 checkpoint，再
+提交 dead。终态收尾不以生成 E 为前提。正常 Pause 的退出归暂停收尾；Resume 失败回原 paused。
+已接纳 Delete/Kill 继续删除且不触发 autoReset；迟到旧 Run 事件不能清理或覆盖新运行。
 
-- `--timeout` 限定完整导出请求时间，默认 `20m`，必须是正的 Go duration。发布需要物化磁盘内容，可能超过短管理请求的预算。超时会取消本次客户端请求，但不证明已接纳的服务端操作已经回滚；重试前应核对来源及发布结果。
-- `export-sandbox <sid>`:打印单行 `kmt1.` opaque 迁移 token。默认成功表示结果有效且源删除
-  已被持久接纳，物理清理可在响应之后完成；`--keep-source` 保留 paused source,且 ResumeSource 与
-  local checkpoint 均保持原样——源沙箱仍从导出前的恢复位置恢复。
-- `export-sandbox <sid> --to-template`:发布 paused Sandbox E 或 Snapshot S 并打印对应的
-  持久 `sbx` / `snp` templateID(扇出用).
-  `--keep-source` 使用相同的 source retention 语义;未指定时同样接纳删除并最终完成物理清理。
-- local artifact 上传期间统一允许 Resume,不增加额外开关。Resume 先受理时,KMT
-  Export 取消上传并返回 409;Template Export 继续上传并返回 templateID。两者都放弃
-  source finalizer,不更新/删除 source,也不删除 local artifact.
-- `import-sandbox <token>`:缺省复用 token 中的 source NodeSandboxID,以 insert-only 方式
-  写入 paused 行并打印 sid；目标已存在（包括仍在 `deleting` 的源）时返回 409。复用同一
-  node-local ID 需要等待物理清理完成，import 本身不会等待。API body 可通过可选 `sandboxID` 指定另一
-  个 node-local target,但不会改变逻辑认证主体或既有 service credential。随后调用
-  `connect` 即可异步恢复。
-- 省略 `--memory` 保留 token 的来源；`--memory=false` 永久只导入 E，包括来源为 S 的 token；
-  `--memory=true` 要求 S。客户端仅在显式指定时发送该字段。兼容性与失败行为见
-  [Import 选择表](#import-selection)；使用该选项需要服务端已支持。
+guest 使用磁盘前，共享 sandboxer 启动路径在 BaseDir/checkpoint 持久保存 portable C0、实际
+完整磁盘图与来源绑定、根盘/具名盘和 active DIFF 身份及依赖，关联父实例和 RunID。每轮运行
+均刷新关联，包括复用 DIFF。SDK 保留物化的本地 lower；未选择保留的独立调用方继续临时清理。
 
-`--json` 输出完整的成功 Export API 响应；默认仍只打印一行 `result`（token 或
-TemplateID），发布进度不会进入 stdout。无效/尾随 JSON、被污染的 stdout、缺少 result
-或根、错误根角色、不安全本地引用，以及 TemplateID 与根不一致都会明确失败。客户端也
-检查响应读取错误，不会把空凭据打印为成功。完整响应契约见 [Publish、template 与 migration](#publication-and-migration)。
+`POST /sandboxes/{id}/reset` 沿用鉴权和归属检查。仅 E-only paused 提交后返回 204，重复请求
+幂等成功。带内存 paused、starting、running、pausing、deleting 返回 409，外部/不存在对象
+返回 404。当前盘缺失或未就绪返回 422 并保持 dead；不补空盘、不回退模板/旧 checkpoint/上一轮
+描述，也不等待已退出 runtime 初始化磁盘。请求取消只停止等待，不撤销已接纳的 Reset；
+重试加入同一持久 operation ID，直到成功或明确失败已提交。
+
+每轮自动机会的 Reset operation ID 与 dead 在同一事务持久提交。worker 通过共享 SDK 薄封装
+`sandbox-ctl reset --checkpoint-dir ... --sandbox-id ... --instance-id ... --run-id ...
+--operation-id ... --json` 取得独占来源归属，校验完整盘集身份、容量、就绪状态和依赖，以同一
+操作身份固定多盘版本、核验并续作部分产物、生成标准 Sandbox E。精确父实例/终止实例/操作
+提交才发布 E-only ResumeSource 与 paused。全部输出归父对象；不消费用户 checkpoint，不占
+长期 checkpoint 配额。配置的 sandbox-ctl 必须来自声明的 sandboxer 依赖版本。
+
+手动请求加入 pending 自动操作；明确失败持久 failed，保留原 deadAt、结果、数据；自动操作
+另记 autoResetError。重复事件、扫描、重启不自动重试；后续手动请求可登记新操作。结果未知的中断
+续作原操作，包括多盘部分完成及 E 已生成；已提交 paused 按成功恢复。成功清空 deadAt、当前
+结果和自动错误；新运行再次终止才产生下一次自动机会。Reset 不启动 VM；Connect/Wake 复用
+同一 SandboxID、新 RunID 冷启。E-only 显式内存恢复失败，冷启失败仍保留 E-only paused。
+
+SQLite additive 升级增加不可变 instance_id、默认 false 的 auto_reset、dead_run_id/dead_token、
+reset_id/state/automatic/error 和 auto_reset_error。旧 dead 补身份 token，不追补自动操作；
+缺当前数据时明确失败，但仍能显式删除或到期回收。running 中 dead_run_id 可先记录已确认
+结束事实，再完成收尾，不虚构 executionResult。事务/CAS 与继承的 source lock 在 conductor
+进程重启期间共同隔离 Reset、checkpoint Export、Delete 和 TTL。
+
+继续遵循既有 guest FLUSH/capture 持久性合同，不增加跨节点磁盘恢复、自动重启 VM 循环、
+paused TTL、运行历史归档或远端 artifact 所有权。
 
 <a id="network-and-egress"></a>
 
@@ -1243,32 +1260,13 @@ Pause 与 Build 的 checkpoint 输入仍只接受 `merge_ref`/`drop_caches`；�
 | `sandbox.network.dns` | `[169.254.169.253]` | 注入 guest `/etc/resolv.conf` 的 nameserver;该地址需部署侧路由到真实 DNS |
 | `sandbox.network.e2b` / `.bare` | `169.254.0.21/30`+`169.254.0.22` / `169.254.1.1/31`+`169.254.1.0` | 按 profile 的 guest 内 `{inner_ip, nexthop}`:每 profile 复用同一对,沙箱唯一身份是 floatingip;e2b 的 /30 + 网关让 envd 端口转发可用 |
 | `checkpoint.mode` | `local` | 新 payload 的文件载体：`local` 为 tarstream，`bundle` 为 Manifest Bundle。新内存转储在实例启动时固定；新磁盘 checkpoint payload 在发布物化时选择。复制或仅改引用继承实际载体，E/S 独立；不改变 Store 或 ImageClass 策略。 |
-| `checkpoint.merge_ref` / `.drop_caches` | 未设置 | Pause 的节点级三态策略:`true`/`false` 显式传给 `sandbox-ctl snapshot`;省略或 YAML `null` 则交给 sandbox-ctl 缺省 |
+| `checkpoint.merge_ref` / `.drop_caches` | 未设置 | 托管内存 Pause 通过 `sandbox-ctl checkpoint create --snapshot=true` 传递显式 true/false；省略或 YAML `null` 时沿用 sandboxer 默认值。仅磁盘的 Pause 使用 `--snapshot=false`，不传内存策略。 |
 | `checkpoint.remote.ref_location_parent` | 空 | 可选 absolute hostless `file://` URI；Builder checkpoint 类 graph、`export-sandbox` 和 workspace export 的 named-location parent，也用于解析 located Build image Bundle 及 workspace 层；不改变 Pause capture mode |
 | `checkpoint.remote.manifest` | `false` | `false`：Build image 类进入 Manifest store；`true`：image 类不写 Manifest store，而以 single-root Manifest Bundle 物化到上述 named location，且 parent 必填。它不改变 `checkpoint.mode` 或 checkpoint 类 policy（[按目标执行与发布](node-build_zh.md#execution-and-publication)） |
 
 <a id="state-and-ownership"></a>
 
 ## 生命周期与状态机
-
-生命周期遵循四条固定规则:
-
-```text
-Pause decides what is saved.
-Resume decides what is used.
-Wake only triggers Resume.
-LaunchMode records what will actually run.
-```
-
-`CaptureKind`、`ResumeSource`、`ResumeMode`、`LaunchMode` 和 `ResumeTrigger` 是彼此独立的概念:
-
-| 概念 | 值 | 职责 |
-|---|---|---|
-| `CaptureKind` | `snapshot` / `sandbox` | 本次 Pause 保存 Snapshot S 还是 Sandbox E |
-| `ResumeSource` | `kind/ref`, Snapshot 还包含 `SandboxRef` | 行持有的精确 S/E 对或 E-only 根 |
-| `ResumeMode` | `auto` / `memory` / `cold` | 调用方对本次 Resume 的选择 |
-| `LaunchMode` | `image` / `memory` / `cold` | 解析完成并将在本次 starting 中实际执行的模式 |
-| `ResumeTrigger` | `connect` / `wake` / `route` / `exec` / `exec-session` | 低基数日志与指标来源,不参与模式或权限判断 |
 
 `ResumeSource` 保留 `Kind` 和 `Ref`. Snapshot 还必须包含 `SandboxRef`, 即 S 实际选择
 的 E; E-only source 将 E 存在 `Ref` 中, `SandboxRef` 为空. 完整对作为一个原子持久

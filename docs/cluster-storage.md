@@ -19,7 +19,7 @@ Choose a backend before first startup:
 | Backend | Deployment | Required durable input |
 |---|---|---|
 | SQLite | One Registry serving multiple compute Nodes | Private persistent local database file; do not share it between Registry processes or use a network filesystem |
-| PostgreSQL | One or more Registry peers | One database, the same namespace, and a service environment variable containing the DSN |
+| PostgreSQL | One or more Registry peers | One database, the same SQL schema/table and Registry namespace, and a service environment variable containing the DSN |
 | FoundationDB (default) | One or more Registry peers | Reachable database, readable cluster file, and the same namespace |
 
 Generate the full role configuration with `run-cluster-ctl config registry
@@ -54,7 +54,7 @@ EnvironmentFile=/etc/cluster-ctl/storage.env
 Run `systemctl daemon-reload` and start/restart this Registry through its normal
 maintenance procedure. An `export` in an operator's shell does not configure an
 already managed systemd service. Do not print the DSN in diagnostics or pass it
-as a command-line argument. All peers must reach the same database and namespace.
+as a command-line argument. Check [backend identity](#verify-storage-identity) for each peer.
 Backend, namespace and connection changes require restart. A membership
 `https://` advertisement requires the matching listener certificate/key and peer
 trust; it does not enable TLS by itself.
@@ -78,6 +78,23 @@ CGO_ENABLED=0 go build -o cluster-ctl ./cmd/cluster-ctl
 The existing native release still includes the FDB-capable binary and bundled
 runtime. `make build-cluster-native` / `run-cluster-ctl` remain its supported
 build/launch path. Selecting FDB in a pure-Go build fails with an explicit error.
+
+<a id="verify-storage-identity"></a>
+
+### Verify the backend as the Registry service
+
+Before opening admission, check the configuration used by each service instance, including its effective `storage.namespace`.
+
+- **SQLite.** Confirm the single Registry service can open the intended persistent local `storage.sqlite_path` and write to its containing directory for WAL files. Verify the mounted path in the service's filesystem view.
+- **PostgreSQL.** Each peer must use the same PostgreSQL deployment, database, **SQL schema and table**, and Registry namespace. Startup and transactions use the unqualified name `kuasar_storage_v2`; the service role's `search_path` determines which table it resolves. Provision the appropriate privileges for initial schema setup and normal reads/writes. After initialization, connect using each peer's actual service role, connection options and database, and run the read-only query below. All peers should identify the same database, schema and relation. An empty result means the table does not resolve for that connection.
+- **FoundationDB.** As the service user, verify that its configured cluster file is readable and identifies the intended FDB deployment. Run the matching FDB client's `fdbcli -C /path/to/fdb.cluster --exec "status minimal"` against that file and confirm the configured namespace separately.
+
+```sql
+SELECT current_database() AS database_name, n.nspname AS schema_name, c.relname AS table_name
+FROM pg_catalog.pg_class AS c
+JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+WHERE c.oid = pg_catalog.to_regclass('kuasar_storage_v2');
+```
 
 <a id="storage-restore-boundary"></a>
 <a id="schema-and-upgrade-boundary"></a>

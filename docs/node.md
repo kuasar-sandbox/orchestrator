@@ -131,6 +131,39 @@ An ordinary Sandbox row stores exact `RunDir=<RunRoot>/sandboxes/<SandboxID>` an
 
 BuildID is restricted to `[A-Za-z0-9_-]{1,48}` and used verbatim as `builds/<BuildID>`. BuildRunDir/BuildBaseDir derive uniquely from the roots and BuildID; they are not stored in Build rows, hashed or sanitized, and have no legacy-path fallback/migration. Registered/waiting Builds create no directories; execution claims precede creation. All Build images and Sandbox/Snapshot artifacts use `BuildBaseDir/checkpoint`; ordinary local captures use `BaseDir/checkpoint`. Validation requires custom RunRoot to fit sandboxer's longest socket under the maximum SandboxID and the longest phase socket under a 48-byte BuildID, within Linux's 107-byte pathname limit. The identity-length contract does not vary with the chosen root.
 
+<a id="runtime-endpoints"></a>
+
+## Data-plane boundaries
+
+The data-plane **forwarding layer**—L7 reverse proxy routing `(sid, port)` to guest envd/floating IP, per-request authentication, CONNECT tunnels, MMDS and the routesync wire format—is specified in [node-proxy.md](node-proxy.md). Conductor serves only control APIs, lifecycle and local route authority. It creates no proxy, listens on no data port and receives or forwards no Sandbox data. The independent `node-ctl proxy serve` process's mandatory `data_listen` is the node's sole data ingress.
+
+<a id="endpoint-resolution"></a>
+
+### APIEndpoint and DataEndpoint
+
+Standalone and cluster deployments must separate the endpoints:
+
+| Endpoint | Owner | Purpose |
+|---|---|---|
+| `APIEndpoint` | Conductor `api.listen` | Sandbox/Build control HTTP |
+| `DataEndpoint` | Proxy `data_listen` | Ordinary HTTP, CONNECT and native exec CONNECT |
+
+Cluster registration explicitly carries both; they are not derived from bind addresses. Router sends control/build requests only to APIEndpoint and data/exec only to DataEndpoint. A missing endpoint fails closed without cross-plane fallback. Proxy workers perform the KAT + ExecRequest gate and sandboxer ctl tunnel for native exec. They construct `<RunRoot>/sandboxes/<NodeSandboxID>/ctl.sock` locally from mandatory `paths.run_root` in the master's frozen EffectiveConfig. That path is absent from routesync Policy and shared route views.
+
+Router→node currently uses plaintext HTTP/CONNECT. The two registered endpoints must therefore address distinct internal plaintext listeners, never TLS-enabled node listeners. Supplied deployment examples use conductor `:3000` and Proxy `:3443`, terminating external TLS at Router or a load balancer. Configure NodeLink separately as described under [DNS / TLS](#dns-and-tls).
+
+Proxy master can register an optional stats_socket. Each worker pushes Prometheus counters and per-Sandbox absolute traffic values through its own socketpair. Conductor's traffic API queries one current admitted Proxy registration's stats endpoint. During InplaceRestart, `inplaceRestart: true` tells consumers that these values may omit another instance's work; idle consumers must account for this incomplete window. There is no cross-instance aggregation. Route-barrier participation is independent of this socket. Each logical ingress is counted once, at the final node worker.
+
+<a id="dns-and-tls"></a>
+
+## DNS / TLS
+
+| Connection | What to verify |
+|---|---|
+| Client → service ingress | Configure DNS and TLS for `api.<domain>` and `*.<domain>` in production. The standalone Conductor API and Proxy data listeners need distinct addresses to share port 443, or a hostname-routing load balancer. For development HTTP, set `E2B_API_URL` and `E2B_SANDBOX_URL` to their respective endpoints. In a cluster, Router or its upstream load balancer terminates public TLS. |
+| Router → Node | Router uses plaintext HTTP/CONNECT to the Node's advertised private APIEndpoint and DataEndpoint. Verify reachability from Router and restrict access to the listeners. |
+| Node → Registry | Configure `cluster.node_link.tls` and the matching Registry listener for mutual TLS in production. A development NodeLink with TLS unset supports plaintext h2c. Check this connection independently of the public ingress certificate. See [Node attachment](cluster.md#node-attachment). |
+
 <a id="commands"></a>
 
 ## Command-line interface
@@ -446,6 +479,130 @@ Configuration consistency requires proxy.auth=enforce when mmds.enabled=false, s
 
 For node-owned vSwitch attachments, conductor reads the switch `generation_bits` capability once and assigns a process-local monotonically advancing attachment sequence modulo that width. The generation is passed through both CLI Attach and TAPFD PREPARE. `generation_bits=0` is legacy behavior. The sequence is deliberately not durable Sandbox identity and may restart after conductor restart; failed Attach attempts may consume a generation.
 
+<a id="recovery"></a>
+
+## Reliability
+
+<a id="node-database-recovery"></a>
+
+### Recover the node database
+
+1. Close admission and writes to the node and suspend Conductor auto-restart. Preserve the original database and its WAL, its encryption key, persistent directories and effective configuration. Record the existing Sandbox and Build units, RunIDs and process states. The list of units is an execution inventory.
+2. **To recover the existing node**, restore a consistent SQLite backup that includes the WAL transactions committed at the recovery point. Use its matching encryption key, Sandbox/Build state and dependent artifacts. Compare stored ownership and RunIDs with the actual units before starting Conductor. Startup reconciliation stops runners and builders with no matching ownership records.
+3. **To initialize a new node**, resolve the executions still owned by the old node and confirm that their old ownership may be discarded before creating an empty database. Listing systemd units cannot reconstruct Sandbox rows, Build claims or tenant credentials.
+4. Start Conductor with admission isolated. Check [restart reconciliation](#restart-reconciliation), resource reservations and the original objects before admitting work.
+
+<a id="sqlite-state"></a>
+
+### SQLite state
+
+The node uses a pure-Go SQLite driver with WAL at `paths.db_path` (file mode 0600). On first upgrade of an older database, `Store.Open` builds missing indexes for Sandbox listing and credential expiry. Allow disk space and startup time for the index build according to the number of existing rows. The migration preserves business records and authentication roots.
+
+The core tables are listed below.
+
+```
+sandboxes      id(node-local SandboxID,1..57 bytes DNS-label subset) PK,
+               profile, cluster_group, cluster_route_key, stable_id,
+               template_id, state(starting|running|pausing|paused|deleting|dead), max_checkpoints, deadline_unix, dead_unix,
+               run_id, run_dir, base_dir, envd_uds, ci_uds, floatingip, vswitch_port,
+               inner_ip, port_mac, api_secret_hash, api_secret_enc,
+               manifest_key_hash, manifest_key_enc,
+               resume_source_kind, resume_source_ref, resume_sandbox_ref, auto_pause_memory, launch_mode,
+               service_secret_enc, envd_access_token_enc, traffic_access_token_enc,
+               forward_access_token_enc, metadata_json, env_json,
+               created_unix, sandbox_result_run_id, sandbox_result_json,
+               instance_id, auto_reset, dead_run_id, dead_token, reset_id,
+               reset_state, reset_automatic, reset_error, auto_reset_error
+sandbox_mmds_route_secret_values
+               sandbox_id PK/FK sandboxes(id) ON DELETE CASCADE,
+               routes_digest, revision, ciphertext, updated_unix
+run_pool_ownership          run_id PK, ownership JSON
+sandbox_checkpoints        (sandbox_id, checkpoint_id) PK, source_kind, source_ref, sandbox_ref
+resource_pool_pressure      name PK, record JSON
+resource_recovery_placement sandbox_id PK, placement JSON
+manifest_keys  api_secret_hash PK, api_secret_enc, manifest_key_hash,
+               manifest_key_enc, label, created_unix, expires_unix, registry_auth_enc
+```
+
+`run_pool_ownership` persists kind, logical/resource pool, actual unit, task and declared
+Capacity from before StartUnit through confirmed exit, including idle workers.
+`resource_pool_pressure` retains each pool's pressure record;
+`resource_recovery_placement` retains source/destination pool, Capacity and saved
+Budget. [Pool recovery](node-resource.md#pool-compatibility-and-recovery) owns their
+restart and admission semantics.
+
+
+Build schema, admission and record authority are in [Persistence, recovery and retention](node-build.md#recovery). Resume_source_kind/ref is paused E/S's typed root and resume_sandbox_ref is Snapshot's exact associated E; auto_pause_memory selects only TTL CaptureKind, and launch_mode records accepted image/cold/memory in starting. This lifecycle schema replaces the old single-string model without dual reading/writing or a migration shim; incompatible development databases must be rebuilt.
+
+The additive `sandbox_result_run_id`/`sandbox_result_json` columns retain the original execution identity and bounded result through dead history and database reopen. Successful Reset and beginning a new run clear the previous result. Unknown results remain absent. Dead-history retention removes it with its existing Sandbox row; no second result table or task history is introduced.
+
+Root/service credentials in *_enc use AES-256-GCM; both *_hash values are full SHA-256. The first 24 hash characters only index candidate preselection ([Credentials and ownership: encrypted APISecret/ManifestKey pairs](node-proxy.md#credential-model)).
+
+Each MMDS owner has at most one secretbox ciphertext row; [Credentials and ownership: encrypted APISecret/ManifestKey pairs](node-proxy.md#credential-model) owns AAD/transaction/CAS/cleanup. Build schema markers, additive migration and terminal timestamp initialization are in [Persistence, recovery and retention](node-build.md#recovery).
+
+<a id="restart-reconciliation"></a>
+
+### Restart reconciliation
+
+Before any cleanup (including early Build cancellation/deletion), conductor can
+locate units by enumerating distinct configured templates with ListUnitsByPatterns.
+Each actual unit is reconciled once. Restart restores durable RunID, logical-pool,
+resource-pool and actual-unit identity before installing placement drop-ins, and
+reconstructs worker slots and declared-capacity claims before opening admission.
+Legacy shared-template units without recoverable logical identity remain
+unattributed only with unlimited worker capacity; ambiguous finite limits fail
+startup. See [pool compatibility and recovery](node-resource.md#pool-compatibility-and-recovery).
+A missing index entry is not
+proof of process absence; enumeration errors preserve durable ownership and never
+cause a guess using the default template. Keep every template with execution or
+pending-cleanup ownership, together with its logical/resource-pool identity, in
+configuration. The persisted actual unit is checked before deciding that an
+execution exited; a removed or reassigned live identity fails startup. Hot
+configuration migration, deletion and draining are outside this contract.
+
+Before opening APIs, config-socket routesync or node-link, conductor reconciles the
+configured runner unit set:
+
+- **Deleting:** already accepted explicit deletion with unfinished cleanup. Cancel the SID's launch owner and fence its exact unit. Under allocation fence, detach a nonempty exact network tuple and exact-clear all four fields; an empty tuple skips Detach. Remove canonical RunDir, BaseDir, then exact hard-delete. Any failure blocks startup and retains unfinished ownership. Directory retries never reacquire a durably cleared network owner. Deleting remains in full management routes but rejects Wake/Resume/Exec and all activation.
+- **Starting:** never adopt directly as running. Fresh Create first stops/resets exact runner, detaches and removes RunDir while retaining formed current disks and BaseDir, then exact-run CASes to dead and records automatic responsibility. A valid ResumeSource identifies accepted Resume: release old ownership while retaining starting, source and durable launch_mode; remove only RunDir, retain BaseDir/checkpoint, clear runtime owner and enqueue recovery using the original cold/memory choice. Any stop/reset/detach/directory failure blocks startup without clearing unfinished fields or exposing APIs.
+- **Accepted execution result:** takes precedence over apparent unit liveness. Finalize a running owner instead of adopting it; an accepted failed starting result returns a fresh Create to dead, or a resume to paused while preserving its checkpoint.
+- **Running with active/activating unit and no accepted end:** adopt, restore in-memory route, preserve TTL, resend the snapshot to Proxy and report through node-link in clusters.
+- **Running without live unit:** persist the exact-run end fact (dead_run_id) without inventing an execution result, fence unit, detach and remove RunDir, then atomically commit dead and any automatic Reset operation. Retain BaseDir, original ResumeSource and user checkpoints. Systemd query errors never prove absence; an accepted end fact cannot be adopted back into running.
+- **Dead:** recover pending automatic operations, including a crash after dead commit but before work starts. Failed operations stay failed; expired dead objects enter deleting without late automatic preparation. Already committed paused never rolls back.
+- **Runner units without running rows:** old-pool idle/orphan run IDs are stopped/reset; the new pool replenishes configured idle capacity.
+- **Paused:** retry complete stop/reset/inactive fencing, detach, exact CAS, selective checkpoint cleanup and RunDir removal even if RunID/port already cleared. Preserve source and BaseDir/checkpoint. Resume/Wake/Exec use the same admission gate and cannot enter starting before old cleanup completes. Run_root is tmpfs: host reboot makes lost running instances dead, while paused E/S and sbx/snp templates survive and can Connect/Wake from persistent BaseDir/checkpoint.
+
+The same startup gate reconstructs Builder ownership under [Build recovery](node-build.md#recovery) before allowing bootstrap/results. Builds remain subject to the shared reaper and failure-domain rules below.
+
+The same conductor reaper runs retention every five seconds, at most 128 rows per type.
+Sandbox dead_ttl starts at the first durable dead commit for that terminal instance. Reads, failed
+Reset, cleanup retries and conductor downtime do not extend it. An exact parent instance/dead token/
+state-version CAS transfers expired dead into the same persistent deleting finalizer as explicit
+Delete. Reset committing first invalidates the old TTL candidate; Delete committing first prevents
+Reset publication. Source users must finish or be fenced before removing current disks, dependencies,
+user checkpoints, Reset partial output and versions. Cleanup failure retains deleting and retries;
+only then are the parent row and management location removed. Paused gains no TTL.
+Build terminal_ttl keeps its existing finished_unix and owner-free exact-delete rules. No automatic
+VACUUM or remote artifact GC is introduced.
+
+Export uses separate publication and finalization steps; move deletion uses the same durable acceptance and Node-local finalizer. Build execution retains its two admission levels and cgroup ownership. Post-registration Build projection converges through full synchronization and live deletion while preserving immutable registered-Node binding. Node-local cleanup does not perform remote-artifact garbage collection or maintain a second path authority.
+
+RouteSource.Range and later full snapshots therefore never mispublish abandoned starting as running. A crash after initial network ownership but before runner assignment deterministically releases the port and converges to dead/paused as appropriate.
+
+<a id="failure-domains"></a>
+
+### Failure domains
+
+| Failure | Impact | Recovery |
+|---|---|---|
+| Conductor crash/restart | Control interrupted; microVM units and established running data streams survive. | Systemd restarts and reconciliation adopts units. Proxy retains fixed routes for running traffic; paused Wake has no responder and can time out. Cluster node-link reconnects/reports. MMDS confidential authority still clears on routesync loss as below. |
+| Proxy worker crash | Its connections close; absolute shared admission counts remain conservatively high. Other workers accept or conservatively reject. | Stats-stream fault first terminates worker. Only after cmd.Wait proves process exit does master clear its index and launch a new epoch there. Route/Sandbox state and Create are unchanged. |
+| Proxy master crash | Data unavailable, plugin lease lost and new Create fails closed. | Systemd restarts master, registers, rebuilds shared tables and starts workers. |
+| Runner unit/Cloud Hypervisor crash | That Sandbox dies; Restart=no avoids stateful retries. | Reconciliation marks dead; client creates again or resumes a separately preserved paused artifact. |
+| Routesync disconnect | Fixed route view stops updating; MMDS routes/values/services immediately unavailable. | Master clears confidential heap, reconnects/registers with exponential backoff and reopens MMDS only after full-sync bookmark (node-proxy.md [routesync and shared route views](node-proxy.md#route-synchronization)). Fixed routes retain existing retention/convergence behavior. |
+| Cluster node-link disconnect | Registry temporarily loses fresh node view. | Node reconnects/registers/reports with exponential backoff ([Cluster integration (node-link)](cluster.md#node-attachment)/cluster.md); local Sandboxes continue. |
+| SQLite corruption | Control unavailable. | Stop writes and inventory running units. Follow [Node database recovery](#node-database-recovery) to match the database, keys and execution ownership before starting Conductor. |
+
 <a id="systemd-pools"></a>
 
 ## Process management through systemd template units
@@ -525,7 +682,7 @@ Before assignment, run-sandbox accepts only membership in its matching RunID uni
 
 sandbox-ctl restores CLOEXEC immediately, configures limits and creates CH atomically in vmm with clone3(CLONE_INTO_CGROUP). memory.high therefore constrains VMM while sandbox-ctl can service UFFD/vsock/signals/reaping under guest pressure. Sandboxer owns high, balloon target/current and grow/shrink ordering; node controller only handles reservation requests. Linux 5.7+ and seccomp permission for clone3 are required. Unsupported hosts fail closed, with no post-start migration/shared-cgroup fallback.
 
-KillMode=control-group covers ctl/vmm recursively. systemd reclaims the delegated subtree after StopUnit; conductor need not move processes or remove cgroups itself. Delegation/hierarchy/controller/FD failures precede CH startup.
+KillMode=control-group covers ctl/vmm recursively. After stopping and resetting the runner unit and confirming it is inactive, Conductor checks its delegated subtree. It also checks for residual directories if systemd already collected the unit. Conductor removes empty directories only when `cgroup.events` reports `populated=0`. A populated or unreadable subtree or a removal failure leaves cleanup ownership in place for retry. Delegation/hierarchy/controller/FD failures precede CH startup.
 
 <a id="numa-deployment-with-multiple-pools"></a>
 
@@ -662,29 +819,6 @@ Confidential MMDS projection requires an admitted registration with route_wake, 
 
 Host root/daemon UID are trusted; tenant code runs inside guests and cannot reach host UDS.
 
-<a id="runtime-endpoints"></a>
-
-## Data-plane boundaries
-
-The data-plane **forwarding layer**—L7 reverse proxy routing `(sid, port)` to guest envd/floating IP, per-request authentication, CONNECT tunnels, MMDS and the routesync wire format—is specified in [node-proxy.md](node-proxy.md). Conductor serves only control APIs, lifecycle and local route authority. It creates no proxy, listens on no data port and receives or forwards no Sandbox data. The independent `node-ctl proxy serve` process's mandatory `data_listen` is the node's sole data ingress.
-
-<a id="endpoint-resolution"></a>
-
-### APIEndpoint and DataEndpoint
-
-Standalone and cluster deployments must separate the endpoints:
-
-| Endpoint | Owner | Purpose |
-|---|---|---|
-| `APIEndpoint` | Conductor `api.listen` | Sandbox/Build control HTTP |
-| `DataEndpoint` | Proxy `data_listen` | Ordinary HTTP, CONNECT and native exec CONNECT |
-
-Cluster registration explicitly carries both; they are not derived from bind addresses. Router sends control/build requests only to APIEndpoint and data/exec only to DataEndpoint. A missing endpoint fails closed without cross-plane fallback. Proxy workers perform the KAT + ExecRequest gate and sandboxer ctl tunnel for native exec. They construct `<RunRoot>/sandboxes/<NodeSandboxID>/ctl.sock` locally from mandatory `paths.run_root` in the master's frozen EffectiveConfig. That path is absent from routesync Policy and shared route views.
-
-Router→node currently uses plaintext HTTP/CONNECT. The two registered endpoints must therefore address distinct internal plaintext listeners, never TLS-enabled node listeners. Supplied deployment examples use conductor `:3000` and Proxy `:3443`, terminating external TLS at Router or a load balancer. Node-link retains its independent mTLS.
-
-Proxy master can register an optional stats_socket. Each worker pushes Prometheus counters and per-Sandbox absolute traffic values through its own socketpair. Conductor's traffic API queries one current admitted Proxy registration's stats endpoint. During InplaceRestart, `inplaceRestart: true` tells consumers that these values may omit another instance's work; idle consumers must account for this incomplete window. There is no cross-instance aggregation. Route-barrier participation is independent of this socket. Each logical ingress is counted once, at the final node worker.
-
 <a id="guest-runtime"></a>
 
 ## Guest profiles: envd and the toolchain
@@ -719,136 +853,15 @@ An ordinary delete of an active systemd run records that exact run at delete acc
 
 This release requires Sandbox bootstrap version 9 and Builder task version 9. Update the node-ctl workers with the conductor and recycle older warm workers before assigning new work; earlier workers cannot safely interpret the new Launch policy. The artifact preparation summary keeps its existing version 5.
 
-<a id="dns-and-tls"></a>
-
-## DNS / TLS
-
-Production uses operator-provided wildcard DNS/TLS for *.<domain> and api.<domain>, including on-premises/offline deployments. Conductor api.listen serves control; independent Proxy data_listen serves data. They must be different listeners. Standalone can terminate TLS on both; using port 443 for both requires distinct addresses or an external hostname-routing load balancer. Development E2B_API_URL/E2B_SANDBOX_URL point separately at plaintext HTTP/h2c. In clusters, Router owns the public wildcard certificate and currently forwards plaintext to node APIEndpoint/DataEndpoint; node-link separately uses cluster.node_link.tls mTLS ([Cluster integration (node-link)](cluster.md#node-attachment)).
-
-<a id="recovery"></a>
-
-## Reliability
-
-<a id="sqlite-state"></a>
-
-### SQLite state
-
-The node uses a pure-Go SQLite driver with WAL at `paths.db_path` (file mode 0600). On first upgrade of an older database, `Store.Open` builds missing indexes for Sandbox listing and credential expiry. Allow disk space and startup time for the index build according to the number of existing rows. The migration preserves business records and authentication roots.
-
-The core tables are listed below.
-
-```
-sandboxes      id(node-local SandboxID,1..57 bytes DNS-label subset) PK,
-               profile, cluster_group, cluster_route_key, stable_id,
-               template_id, state(starting|running|pausing|paused|deleting|dead), max_checkpoints, deadline_unix, dead_unix,
-               run_id, run_dir, base_dir, envd_uds, ci_uds, floatingip, vswitch_port,
-               inner_ip, port_mac, api_secret_hash, api_secret_enc,
-               manifest_key_hash, manifest_key_enc,
-               resume_source_kind, resume_source_ref, resume_sandbox_ref, auto_pause_memory, launch_mode,
-               service_secret_enc, envd_access_token_enc, traffic_access_token_enc,
-               forward_access_token_enc, metadata_json, env_json,
-               created_unix, sandbox_result_run_id, sandbox_result_json,
-               instance_id, auto_reset, dead_run_id, dead_token, reset_id,
-               reset_state, reset_automatic, reset_error, auto_reset_error
-sandbox_mmds_route_secret_values
-               sandbox_id PK/FK sandboxes(id) ON DELETE CASCADE,
-               routes_digest, revision, ciphertext, updated_unix
-run_pool_ownership          run_id PK, ownership JSON
-sandbox_checkpoints        (sandbox_id, checkpoint_id) PK, source_kind, source_ref, sandbox_ref
-resource_pool_pressure      name PK, record JSON
-resource_recovery_placement sandbox_id PK, placement JSON
-manifest_keys  api_secret_hash PK, api_secret_enc, manifest_key_hash,
-               manifest_key_enc, label, created_unix, expires_unix, registry_auth_enc
-```
-
-`run_pool_ownership` persists kind, logical/resource pool, actual unit, task and declared
-Capacity from before StartUnit through confirmed exit, including idle workers.
-`resource_pool_pressure` retains each pool's pressure record;
-`resource_recovery_placement` retains source/destination pool, Capacity and saved
-Budget. [Pool recovery](node-resource.md#pool-compatibility-and-recovery) owns their
-restart and admission semantics.
-
-
-Build schema, admission and record authority are in [Persistence, recovery and retention](node-build.md#recovery). Resume_source_kind/ref is paused E/S's typed root and resume_sandbox_ref is Snapshot's exact associated E; auto_pause_memory selects only TTL CaptureKind, and launch_mode records accepted image/cold/memory in starting. This lifecycle schema replaces the old single-string model without dual reading/writing or a migration shim; incompatible development databases must be rebuilt.
-
-The additive `sandbox_result_run_id`/`sandbox_result_json` columns retain the original execution identity and bounded result through dead history and database reopen. Successful Reset and beginning a new run clear the previous result. Unknown results remain absent. Dead-history retention removes it with its existing Sandbox row; no second result table or task history is introduced.
-
-Root/service credentials in *_enc use AES-256-GCM; both *_hash values are full SHA-256. The first 24 hash characters only index candidate preselection ([Credentials and ownership: encrypted APISecret/ManifestKey pairs](node-proxy.md#credential-model)).
-
-Each MMDS owner has at most one secretbox ciphertext row; [Credentials and ownership: encrypted APISecret/ManifestKey pairs](node-proxy.md#credential-model) owns AAD/transaction/CAS/cleanup. Build schema markers, additive migration and terminal timestamp initialization are in [Persistence, recovery and retention](node-build.md#recovery).
-
-<a id="restart-reconciliation"></a>
-
-### Restart reconciliation
-
-Before any cleanup (including early Build cancellation/deletion), conductor can
-locate units by enumerating distinct configured templates with ListUnitsByPatterns.
-Each actual unit is reconciled once. Restart restores durable RunID, logical-pool,
-resource-pool and actual-unit identity before installing placement drop-ins, and
-reconstructs worker slots and declared-capacity claims before opening admission.
-Legacy shared-template units without recoverable logical identity remain
-unattributed only with unlimited worker capacity; ambiguous finite limits fail
-startup. See [pool compatibility and recovery](node-resource.md#pool-compatibility-and-recovery).
-A missing index entry is not
-proof of process absence; enumeration errors preserve durable ownership and never
-cause a guess using the default template. Keep every template with execution or
-pending-cleanup ownership, together with its logical/resource-pool identity, in
-configuration. The persisted actual unit is checked before deciding that an
-execution exited; a removed or reassigned live identity fails startup. Hot
-configuration migration, deletion and draining are outside this contract.
-
-Before opening APIs, config-socket routesync or node-link, conductor reconciles the
-configured runner unit set:
-
-- **Deleting:** already accepted explicit deletion with unfinished cleanup. Cancel the SID's launch owner and fence its exact unit. Under allocation fence, detach a nonempty exact network tuple and exact-clear all four fields; an empty tuple skips Detach. Remove canonical RunDir, BaseDir, then exact hard-delete. Any failure blocks startup and retains unfinished ownership. Directory retries never reacquire a durably cleared network owner. Deleting remains in full management routes but rejects Wake/Resume/Exec and all activation.
-- **Starting:** never adopt directly as running. Fresh Create first stops/resets exact runner, detaches and removes RunDir while retaining formed current disks and BaseDir, then exact-run CASes to dead and records automatic responsibility. A valid ResumeSource identifies accepted Resume: release old ownership while retaining starting, source and durable launch_mode; remove only RunDir, retain BaseDir/checkpoint, clear runtime owner and enqueue recovery using the original cold/memory choice. Any stop/reset/detach/directory failure blocks startup without clearing unfinished fields or exposing APIs.
-- **Accepted execution result:** takes precedence over apparent unit liveness. Finalize a running owner instead of adopting it; an accepted failed starting result returns a fresh Create to dead, or a resume to paused while preserving its checkpoint.
-- **Running with active/activating unit and no accepted end:** adopt, restore in-memory route, preserve TTL, resend the snapshot to Proxy and report through node-link in clusters.
-- **Running without live unit:** persist the exact-run end fact (dead_run_id) without inventing an execution result, fence unit, detach and remove RunDir, then atomically commit dead and any automatic Reset operation. Retain BaseDir, original ResumeSource and user checkpoints. Systemd query errors never prove absence; an accepted end fact cannot be adopted back into running.
-- **Dead:** recover pending automatic operations, including a crash after dead commit but before work starts. Failed operations stay failed; expired dead objects enter deleting without late automatic preparation. Already committed paused never rolls back.
-- **Runner units without running rows:** old-pool idle/orphan run IDs are stopped/reset; the new pool replenishes configured idle capacity.
-- **Paused:** retry complete stop/reset/inactive fencing, detach, exact CAS, selective checkpoint cleanup and RunDir removal even if RunID/port already cleared. Preserve source and BaseDir/checkpoint. Resume/Wake/Exec use the same admission gate and cannot enter starting before old cleanup completes. Run_root is tmpfs: host reboot makes lost running instances dead, while paused E/S and sbx/snp templates survive and can Connect/Wake from persistent BaseDir/checkpoint.
-
-The same startup gate reconstructs Builder ownership under [Build recovery](node-build.md#recovery) before allowing bootstrap/results. Builds remain subject to the shared reaper and failure-domain rules below.
-
-The same conductor reaper runs retention every five seconds, at most 128 rows per type.
-Sandbox dead_ttl starts at the first durable dead commit for that terminal instance. Reads, failed
-Reset, cleanup retries and conductor downtime do not extend it. An exact parent instance/dead token/
-state-version CAS transfers expired dead into the same persistent deleting finalizer as explicit
-Delete. Reset committing first invalidates the old TTL candidate; Delete committing first prevents
-Reset publication. Source users must finish or be fenced before removing current disks, dependencies,
-user checkpoints, Reset partial output and versions. Cleanup failure retains deleting and retries;
-only then are the parent row and management location removed. Paused gains no TTL.
-Build terminal_ttl keeps its existing finished_unix and owner-free exact-delete rules. No automatic
-VACUUM or remote artifact GC is introduced.
-
-Export uses separate publication and finalization steps; move deletion uses the same durable acceptance and Node-local finalizer. Build execution retains its two admission levels and cgroup ownership. Post-registration Build projection converges through full synchronization and live deletion while preserving immutable registered-Node binding. Node-local cleanup does not perform remote-artifact garbage collection or maintain a second path authority.
-
-RouteSource.Range and later full snapshots therefore never mispublish abandoned starting as running. A crash after initial network ownership but before runner assignment deterministically releases the port and converges to dead/paused as appropriate.
-
-<a id="failure-domains"></a>
-
-### Failure domains
-
-| Failure | Impact | Recovery |
-|---|---|---|
-| Conductor crash/restart | Control interrupted; microVM units and established running data streams survive. | Systemd restarts and reconciliation adopts units. Proxy retains fixed routes for running traffic; paused Wake has no responder and can time out. Cluster node-link reconnects/reports. MMDS confidential authority still clears on routesync loss as below. |
-| Proxy worker crash | Its connections close; absolute shared admission counts remain conservatively high. Other workers accept or conservatively reject. | Stats-stream fault first terminates worker. Only after cmd.Wait proves process exit does master clear its index and launch a new epoch there. Route/Sandbox state and Create are unchanged. |
-| Proxy master crash | Data unavailable, plugin lease lost and new Create fails closed. | Systemd restarts master, registers, rebuilds shared tables and starts workers. |
-| Runner unit/Cloud Hypervisor crash | That Sandbox dies; Restart=no avoids stateful retries. | Reconciliation marks dead; client creates again or resumes a separately preserved paused artifact. |
-| Routesync disconnect | Fixed route view stops updating; MMDS routes/values/services immediately unavailable. | Master clears confidential heap, reconnects/registers with exponential backoff and reopens MMDS only after full-sync bookmark (node-proxy.md [routesync and shared route views](node-proxy.md#route-synchronization)). Fixed routes retain existing retention/convergence behavior. |
-| Cluster node-link disconnect | Registry temporarily loses fresh node view. | Node reconnects/registers/reports with exponential backoff ([Cluster integration (node-link)](cluster.md#node-attachment)/cluster.md); local Sandboxes continue. |
-| SQLite corruption | Control unavailable. | File-level backup/rebuild; operators can still discover Sandbox units through ListUnits. |
-
 <a id="ownership-boundaries"></a>
 
 ## Contract boundaries
 
 | Object | Mechanism | Contract |
 |---|---|---|
-| Sandbox-ctl runtime | Run-sandbox remains the unit parent and starts its direct child with `run --ready-fd=<fd> --cgroup-path=fd=<vmm-fd> --config <sid>.yaml --manifest-config … --run-root … --base-root … [--from E\|--restore S] [--connect]`. Run-builder directly spawns A/B/C; E-based C uses --from E --replace-boot. Platform relay uses exec --env/--stdin-from/--stdout-to; memory finalization uses snapshot/publish. Top-level E calls sandboxer assembly/publication packages without a sandbox-ctl process. Conductor Capture calls snapshot or export. | Managed launch/Build preparation never calls sandbox-ctl info. Readiness is control_ready→ready→EOF. Node-ctl injects the local VMM cgroup FD. Non-root-credential config files plus key environment; runtime owns resource admission. E2b semantic commands use envd ([Target-aware execution and publication](node-build.md#execution-and-publication)). |
+| Sandbox-ctl runtime | Run-sandbox remains the unit parent and starts its direct child with `run --ready-fd=<fd> --cgroup-path=fd=<vmm-fd> --config <sid>.yaml --manifest-config … --run-root … --base-root … [--from E\|--restore S] [--connect]`. Run-builder directly spawns A/B/C; E-based C uses --from E --replace-boot. Platform relay uses exec --env/--stdin-from/--stdout-to; memory finalization uses snapshot/publish. Top-level E calls sandboxer assembly/publication packages without a sandbox-ctl process. For managed Pause, see [Capture and Pause](sandbox-lifecycle.md#capture-and-pause). | Managed launch/Build preparation never calls sandbox-ctl info. Readiness is control_ready→ready→EOF. Node-ctl injects the local VMM cgroup FD. Non-root-credential config files plus key environment; runtime owns resource admission. E2b semantic commands use envd ([Target-aware execution and publication](node-build.md#execution-and-publication)). |
 | Resource controller (node-resource.md) | Embedded in serve with resource_listen and inline tuning; dynamic Sandboxes dial the same canonical SocketIdentity through pkg/resource protocol. | Resource_listen is the sole endpoint source. Per-runner vmm/ is the Sandbox resource cgroup, with FD injected by run-sandbox. Disabled controller means static cgroup. |
-| Registry (cluster-ctl) | Node-link: serve dials Registry, registers as route authority, sends registration/heartbeat/Sandbox routes/Build full-sync-upsert-delete and accepts create/connect/delete/key_put/key_drop/build_register ([Cluster integration (node-link)](cluster.md#node-attachment), cluster.md). | MTLS; cluster kill uses node-link delete. Registry has no Build projection TTL. Empty node_link.endpoint means standalone. |
+| Registry (cluster-ctl) | Node-link: serve dials Registry, registers as route authority, sends registration/heartbeat/Sandbox routes/Build full-sync-upsert-delete and accepts create/connect/delete/key_put/key_drop/build_register ([Cluster integration (node-link)](cluster.md#node-attachment), cluster.md). | Use mTLS for production NodeLink ([transport choices](#dns-and-tls)). Cluster kill uses node-link delete. Registry has no Build projection TTL. Empty node_link.endpoint means standalone. |
 | Connector-ctl vswitch | Without tapfd_socket, CLI attach <switch> --inner-ip [--transit-*] / detach --port; with it, resident TAPFD/1 PREPARE/OPEN/RELEASE. Render network.tapfd.socket/request in Sandbox config. | Prestart the kernel-data-plane switch with start/serve. Public port differs from internal slot. One Build reuses one slot. |
 | Flatten-ctl builder | Guest runtime supplies export --output - for import/export and mountpoint, driven by sandbox-ctl exec. Host uses info --json --manifest-config only to verify registry referrer hits. | Sandboxer typed openers read all three image-carrier configs and publish outputs. Tenant FLATTEN_* enters guest only through exec env; stdio relays tarstream artifacts. |
 | Sandboxer pkg/artifact + pkg/sandbox | Direct Manifest ingest/single-root Bundle publication of image/E logical sources; local IMG→top-level E has no intermediate file. | Sandboxer owns typed roles, customer keys, write admission, root-last, sparse rules and named-location atomic/reuse validation. Finalization never invokes manifest-ctl store. |
