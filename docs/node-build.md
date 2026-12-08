@@ -4,9 +4,7 @@
 
 # Template Build
 
-Register a Build, select a target, execute phases and publish a canonical artifact. Start with the complete HTTP client example, then identity and the API contract; configuration, worker handoff and recovery follow.
-
-This is the complete node Build contract: registration and target selection, immutable execution resources, task preparation, sequential phase execution, publication and recovery. Shared process/socket/credential ownership remains in [node.md](node.md); Registry-owned cluster scheduling and intent remain in [cluster.md](cluster.md).
+Build and publish a template from an application image. The [node guide](node.md) covers shared processes and credentials. In a cluster, [Registry](cluster.md) handles Build placement.
 
 **Read by task:** [Run a Build](#client-workflow) · [Artifacts](#artifact-identity) · [API](#build-api) · [Configure](#build-configuration) · [Worker handoff](#task-handoff) · [Publish](#execution-and-publication) · [Recover](#recovery)
 
@@ -24,11 +22,13 @@ inputs. Other Sandbox configuration headers remain registration-only, and
 Trigger rejects nonempty `metadata`. The separate HTTP calls below send configuration only on
 Register and source/build steps on Trigger.
 
-Choose `BUILD_KIND=img` to publish only the image, `sbx` for cold E with portable
-Sandbox defaults, or `snp` for initialized memory S. For S, set `APP_START` and
-`APP_READY` to the actual service start and readiness commands. Explicit Image
-must not receive them. When the build declares or inherits a workspace, set this example’s `BUILD_KIND` to `sbx` or `snp` so the registration request includes an explicit Sandbox target. For builds without workspaces, `auto` selects memory S when an effective start or ready command exists, or Image otherwise.
-This example requests 2 vCPUs and 6,144 MiB of execution memory; size the request for your workload and validate admission on your Node.
+| What the application needs | `BUILD_KIND` | Inputs for this recipe |
+|---|---|---|
+| Image layers for a later cold start | `img` | Supply the application image and omit start and ready commands. |
+| A cold-start template E with disk and portable configuration | `sbx` | Select a Sandbox without memory. The template can carry a declared or inherited workspace. |
+| A snapshot S with initialized memory | `snp` | Set `APP_START` and `APP_READY` so the build can start the application and wait for readiness. |
+
+The recipe registers an explicit target. When the caller omits the target for a build without workspaces, Build selects S if either effective start or ready command is nonempty. It selects Image when both are empty. Select an explicit Sandbox target for a declared or inherited workspace. The example requests 2 vCPUs and 6,144 MiB of execution memory. Size the request for your workload and check admission on your Node.
 
 For native egress or another nondefault transit path, set `KUASAR_NETWORK_JSON`
 to the deployment's [network object](sandbox-lifecycle.md#network-and-egress)
@@ -321,8 +321,6 @@ Build.Resources remains immutable and supplies both admission/accounting and res
 
 The removed outer systemd enforcement contract is not replaced by a parent quota, weight, memory.high, overhead budget or background cleaner. New unit instances receive no automatically derived Builder business-quota properties; explicitly configured resource-pool drop-ins still apply. Updating a project-generated sandbox-builder.slice removes its CPUQuota/MemoryMax lines and reloads systemd. Existing live services can still retain runtime properties installed by the old process; daemon-reload alone does not remove their source files.
 
-The isolated `test/source/builder_unit_upgrade.sh` regression checks actual cgroup files before and after reload: a generated slice loses its old policy, while the same live service keeps its runtime limits and PID. After that exact fixture execution stops and only its two known property files are removed, a new execution has `cpu.max` beginning with `max` and `memory.max=max`. The real Builder suite separately checks the same parent values while retaining finite sandbox-ctl VMM limits.
-
 For a one-time deployment upgrade:
 
 1. Arrange a maintenance window, pause new Build submissions, and let existing Builds finish through their normal lifecycle. Verify exact Build status, execution claims and runtime/phase ownership; do not terminate live Builds or release unfinished claims for this cleanup. Keep a consistent database/config backup before upgrading writers. If upgrading with live Builds, leave their old runtime settings alone until they finish; recovery no longer rejects them based on those values.
@@ -341,7 +339,7 @@ systemctl daemon-reload
 
 4. Inspect actual cgroup values for the updated slice and a fresh execution, using `systemctl show --value -p ControlGroup <exact-unit>` to locate them. In an isolated deployment without operator policy, parent service/slice `cpu.max` starts with `max`, `memory.max=max`, and ctl remains outside VMM limits. Keep VMM `memory.max`, `memory.high`, capacity ceiling and weight under sandbox-ctl's existing policy. A completed service may already have no cgroup; its absence is not evidence about a later instance. Resolve any retained setting by its confirmed source, without overwriting operator policy or changing arbitrary ancestor slices.
 
-`Store.Open` independently drops only `builds.enforcement_status` when present in a supported schema. It preserves business rows, credentials, accepted results, claims and ownership, and fails startup on migration error. Repeated Open is safe. The pre-#300 rejection boundary remains. The new schema/API/BuildView contain no systemd enforcement field; `storageEnforcement: admission-only` retains its separate meaning. Old writers still reference the removed column and are not a supported mixed-version or direct rollback path; coordinate writer versions and any rollback with the consistent pre-upgrade backup.
+`Store.Open` independently drops only `builds.enforcement_status` when present in a supported schema. It preserves business rows, credentials, accepted results, claims and ownership, and fails startup on migration error. Development databases missing `builds.instance_config_enc` require a rebuild. The new schema/API/BuildView contain no systemd enforcement field; `storageEnforcement: admission-only` retains its separate meaning. Old writers still reference the removed column and are not a supported mixed-version or direct rollback path; coordinate writer versions and any rollback with the consistent pre-upgrade backup.
 
 <a id="execution-and-publication"></a>
 
@@ -496,9 +494,9 @@ build_mmds_route_secret_values
 
 Builds is durable authority for registration/execution admission and execution state, plus status/index/alias within retention; it is not a permanent template catalog ([Template IDs and artifact authority](#artifact-identity)).
 
-Immutable resources_* belongs to Build execution/admission; final Sandbox resources belong to Create config in metadata_json and neither derives from the other. Instance_config_enc encrypts registration envVars (portable launch env for Sandbox targets) together with credentials input used only by memory C. Historical secure values remain in that encrypted state and original registration replay identities; they do not configure execution or constrain the output target, and new public requests cannot set them. Readers still separate environment and credentials before target validation/portable projection. There is no legacy Build-row dual reader. Startup uses instance_config_enc as the #300 schema-break marker, explicitly rejecting incompatible development databases before queries and requiring rebuild; it never infers/backfills plaintext. Execution_claimed and runtime/phase fields reconstruct usage and fence live units before releasing claims. Additive migration adds runtime_prepare_json; exact-run CAS commits it with the runtime port and terminal/cleanup clears both.
+Immutable resources_* belongs to Build execution/admission; final Sandbox resources belong to Create config in metadata_json and neither derives from the other. Instance_config_enc encrypts registration envVars (portable launch env for Sandbox targets) together with credentials input used only by memory C. Historical secure values remain in that encrypted state and original registration replay identities; they do not configure execution or constrain the output target, and new public requests cannot set them. Readers still separate environment and credentials before target validation/portable projection. Execution_claimed and runtime/phase fields reconstruct usage and fence live units before releasing claims. Additive migration adds runtime_prepare_json; exact-run CAS commits it with the runtime port and terminal/cleanup clears both.
 
-Startup first idempotently initializes the schema, including MMDS value tables, then checks the #300 `instance_config_enc` clean-break marker. An incompatible development database missing it is rejected before Build-row queries and subsequent additive column migrations, with no plaintext backfill or dual reader. Supported databases independently gain Build `runtime_prepare_json`, `registration_request_digest`, `finished_unix` and Sandbox `dead_unix`. Existing terminal records whose timestamp is zero receive a complete retention window starting at migration. This does not require rebuilding every database on startup. Each MMDS owner has at most one secretbox ciphertext row and shares the [Node credential model](node.md)'s AAD/transaction/CAS/cleanup contract.
+Startup first idempotently initializes the schema, including MMDS value tables, then checks for `builds.instance_config_enc`. An incompatible development database missing that column is rejected before Build-row queries and subsequent additive column migrations, with no plaintext backfill or dual reader. Supported databases independently gain Build `runtime_prepare_json`, `registration_request_digest`, `finished_unix` and Sandbox `dead_unix`. Existing terminal records whose timestamp is zero receive a complete retention window starting at migration. This does not require rebuilding every database on startup. Each MMDS owner has at most one secretbox ciphertext row and shares the [Node credential model](node.md)'s AAD/transaction/CAS/cleanup contract.
 
 Builder reconciles in the same startup gate. All live ownership is reconstructed before task bootstrap/results pass buildRecoveryReady:
 

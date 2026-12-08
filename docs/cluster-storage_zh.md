@@ -4,9 +4,11 @@
 
 Registry 在 SQLite、PostgreSQL 和 FoundationDB 上使用同一套元数据实现，保存执行所有权和已完成发布的 Node Group support。Node 持有私有 Group 上下文；Registry 根据已发布目录鉴权和选点。Router 与可选 Placer 通过 Registry 协议工作，不直接打开数据库。首次部署从[最小双节点集群](cluster_zh.md#minimum-cluster)开始。
 
+[选择存储后端](#storage-backend-choice) · [升级或恢复 Registry](#storage-restore-boundary) · [查询事务和版本语义](#storage-engine-contract) · [查看大小与观察上限](#storage-bounds)
+
 <a id="storage-backend-choice"></a>
 
-## 配置与部署
+## 选择并配置后端
 
 首次启动前选择后端：
 
@@ -51,16 +53,30 @@ CGO_ENABLED=0 go build -o cluster-ctl ./cmd/cluster-ctl
 原生发布包仍包含支持 FDB 的二进制和固定运行库，支持的构建/启动入口仍是 `make build-cluster-native` / `run-cluster-ctl`。在纯 Go 构建中选择 FDB 会明确报错。
 
 <a id="storage-restore-boundary"></a>
+<a id="schema-and-upgrade-boundary"></a>
+<a id="schema-与升级边界"></a>
 
-## Schema 与升级边界
+## 升级或恢复 Registry
 
 当前为 record schema v2。SQL 使用私有 `kuasar_storage_v2` KV 表和 namespace hash；FDB 在配置的 namespace 下使用私有记录 key。未指定 `storage.namespace` 时默认为 `foundationdb.prefix + "records-v2/"`，默认完整值为 `kuasar-sandbox/cluster/records-v2/`。
 
-没有将旧实验 FDB schema 原地转换的自动迁移。不要让新 codec 读取旧记录字节，也不要将空的新 namespace 当成已迁移数据库。当前没有受支持的执行状态 export/import API，也没有从 Node DB、route events、Group 定义或可移植快照重建 Registry 所有权的工具。不得伪造旧 SID/Node/ready 记录。
+### 从实验版 FDB schema 重建
 
-对可丢弃的预发布状态：停止新准入，用旧版本完成或明确删除测试所有的工作，停止旧角色并保留必要证据；使用全新 Registry 数据库/namespace 和 Node 状态启动新版本，重新安装根凭据与 Group，再从兼容的 canonical artifacts 创建新 Sandbox。这是具有新执行身份的重建，不是原地迁移或同 ID 恢复。旧数据在保留决策完成前保持隔离；不删除无关状态。
+旧实验 schema 无法原地转换。适用于可以重新创建的执行状态：
 
-对同 schema 数据库备份恢复：停止可能写入或缓存该历史的全部 Registry/Router/Placer，保留对应 Node 所有权证据，再用后端原生方法恢复一致备份，包括 SQLite WAL 一致性。数据库备份不能单独把正在运行的 Node 回滚到同一时间点。所有权对账得到验证前保持准入关闭；新空 namespace 不能修复错位。Node DB/加密密钥、租户根凭据、canonical artifacts 及完整依赖闭包均是独立备份输入。[恢复契约](cluster_zh.md#registry-state-ownership-and-disaster-recovery-boundaries)定义当前限制；缺失所需所有权状态时不能承诺保留身份恢复。
+1. 在旧版本关闭新准入，完成或显式删除本次部署管理的工作，停止旧角色。保留原数据库，并与新部署隔离。
+2. 为新版本准备全新的 Registry 数据库或 namespace，以及新的 Node 状态。重新安装租户根凭据并应用 Group。
+3. 从兼容的 canonical artifacts 及其依赖重新创建 Sandbox。新 Sandbox 会获得新的执行身份。
+
+### 从同一 schema 的备份恢复
+
+1. 关闭准入，停止可能写入旧状态或持有旧缓存的 Registry、Router 和 Placer。保留相应 Node 数据库、加密密钥和节点上的执行归属信息。
+2. 使用后端原生方法恢复同一 namespace 的一致备份。SQLite 需要包含尚在 WAL 中的已提交数据。还原 namespace 时同时还原[列表游标密钥](cluster_zh.md#cluster-list-pagination)。租户根凭据、canonical artifacts 及其完整依赖需要分别备份。
+3. 将恢复的 Registry 归属与 Node 上的实际执行状态对账，重启使用旧状态的进程，确认归属后再开放准入。Registry 备份无法将 Node 上的运行状态一并回滚。
+
+若 Registry 执行归属已经丢失，现有控制面无法从 Node 数据库、route 事件、Group 定义或可移植快照恢复原身份。具体边界见[执行归属与故障恢复](cluster_zh.md#registry-state-ownership-and-disaster-recovery-boundaries)。
+
+<a id="storage-engine-contract"></a>
 
 ## 共享实现与引擎契约
 
@@ -73,6 +89,8 @@ CGO_ENABLED=0 go build -o cluster-ctl ./cmd/cluster-ctl
 版本保持十字节 / 20 位十六进制形式，对同一 namespace 中同一个逻辑 key（包括删除和重建）单调有序；它不是原生 versionstamp、墙钟或全局提交顺序。原子记录变更使用 `max(被改记录的旧 revision)+1`。可见记录缺失仍以零表达期望不存在；隐藏 revision cell 保留原逻辑身份，删除后仍存在以避免 ABA。其规模随曾经变更的不同身份数量增长，不能用普通 TTL 回收。替换或恢复 namespace 需要丢弃旧进程缓存并明确新的历史边界。
 
 长 equality-key 组件由公共 codec 哈希，原身份保留在 header/revision cell 并校验；scope prefix 保持不变。这不承诺哈希组件的用户字符串排序。需要排序的字段使用短定长编码；哈希规则由所有后端共享。
+
+<a id="storage-bounds"></a>
 
 ## 边界与观察
 
@@ -91,15 +109,6 @@ CGO_ENABLED=0 go build -o cluster-ctl ./cmd/cluster-ctl
 
 route 读取返回持久 revision 条件。注册观察时再次比较条件，因此读取与注册之间发生的变化会立即使结果失效。FDB watch 持久 revision cell。SQL owner 合并重复 key，以 256 个为批次轮询，100 ms 兜底，本地写入立即唤醒。PostgreSQL LISTEN/NOTIFY 加速相同的重读，不携带业务数据；先建立 LISTEN 再复查，断线会使活动观察失效。通知丢失或合并不能替代持久 revision 检查。Cancel/Close 等待资源回收；reservation 在连续重新注册时保留。
 
-## 验证与元数据扩展
+## 验证存储改动
 
-`storagetest` 在真实后端执行相同的事务、记录、ABA、重试、未知提交结果、观察及代表性 repository 测试。生产 Group-support repository 还验证 registration guard、完整发布、选点竞争、已有对象鉴权保留及有界清理。这些业务契约位于引擎之上，不向 driver 添加 Group/Create 方法。`MaxCheckpoints` 也保留在业务回归范围中。
-
-```sh
-go test -race ./internal/storage/... ./internal/cluster/metastore
-# PostgreSQL 用例需设置指向隔离真实数据库的 STORAGE_TEST_POSTGRES_DSN。
-STORAGE_TEST_BACKEND=postgres go test -race ./test/e2e/cluster_stub
-python3 scripts/with-test-fdb.py -- python3 scripts/cluster-native.py test --arch x86_64 -- -race
-```
-
-PostgreSQL 测试未设置专用 DSN 时会跳过；原生 FDB 测试必须显式选择测试集群，不静默跳过。共享 benchmark 报告 resolution、intent/ownership、128 记录列表及 observation 唤醒的延迟分位数、吞吐和 Go 分配量。FDB 配对比较使用相同工作负载、依赖和持久设置。这些测试不能证明生产高可用或千万对象 SLO。
+在匹配的源码工作区使用[源码构建与测试流程](../CONTRIBUTING_zh.md#build-and-test)。`make test-source` 包含三个后端的存储和业务测试，覆盖条件更新、删除后重建、提交结果未知、路由观察、Group 发布和凭据引用回收。测试入口及所需环境见[源码测试定义](../test/source/source_gate.py)。验证特定拓扑与真实 Node 的交互时，使用[集群产品用例](../CONTRIBUTING_zh.md#node-validation)。

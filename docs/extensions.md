@@ -6,8 +6,6 @@
 
 Build a custom Conductor, Proxy or Telemetry application through the public Go APIs. Static bootstrap/configuration, object sources, lifecycle hooks and request wrappers are separate extension boundaries. Start with the complete examples, then the contract for the boundary you implement.
 
-Create identity is selected before the Hook. `SandboxOperation.SandboxID` stays immutable, and reintroducing `kuasar-sandbox.identity` into the cleaned mutable metadata is rejected. See [Sandbox identity on Create](sandbox-lifecycle.md#create-identity).
-
 Kuasar's conductor, independent Proxy and Telemetry support statically linked runtime
 extensions for deployments that need process-local integration without carrying
 a long-lived fork. An extension is trusted code compiled into `xconductor`,
@@ -30,14 +28,15 @@ Start with the built-in services and their documented configuration. Node resour
 
 Build and run the corresponding example against the same orchestrator revision as the deployment. Install the protected executable, select it through the role's configuration, validate the complete configuration, and continue launching through `node-ctl <role> serve`. The custom binary is part of that bootstrap; it is not a separately launched replacement CLI. After startup, verify the normal client workflow as well as the custom behavior.
 
-
 <a id="examples"></a>
 
 ## Runnable examples
 
-- [Conductor](../examples/custom-conductor/README.md)
-- [Proxy](../examples/custom-proxy/README.md)
-- [Telemetry](../examples/custom-telemetry/README.md)
+| Example and build instructions | Executable path in the role configuration | When the extension runs |
+| --- | --- | --- |
+| [Conductor](../examples/custom-conductor/README.md) | `paths.conductor_executable` | Supply startup configuration and material, or run a lifecycle hook for an operation |
+| [Proxy](../examples/custom-proxy/README.md) | `paths.proxy_executable` | Integrate a route source in the master or handle requests in each worker |
+| [Telemetry](../examples/custom-telemetry/README.md) | `paths.telemetry_executable` | Register Collector components or a query extension at startup |
 
 <a id="component-bootstrap-and-process-local-material"></a>
 
@@ -461,6 +460,8 @@ retained row independently of either route convergence path.
 <a id="conductor-lifecycle-hooks"></a>
 
 ## Conductor lifecycle hooks
+
+Create identity is selected before the Hook. `SandboxOperation.SandboxID` stays immutable, and reintroducing `kuasar-sandbox.identity` into the cleaned mutable metadata is rejected. See [Sandbox identity on Create](sandbox-lifecycle.md#create-identity).
 
 An extension may implement either or both admission callbacks over public,
 operation-specific copies:

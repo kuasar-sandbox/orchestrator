@@ -44,6 +44,8 @@ finally:
 
 Create 检查控制面，命令和文件操作检查数据面。如果 Create 成功而后续调用失败，先核对 Proxy 可达性、数据入口、guest 就绪和限定用途的 token，再决定下一步；单独验证 API key 不能证明数据路径可用。排查客户端差异时使用[诊断顺序](observability_zh.md#diagnose-a-request)和 [SDK 基线](#sdk-configuration)。
 
+Sandbox 为 `running` 表示 runtime 已就绪，e2b 所需的 `/init` 已成功。访问代码解释器或应用端口前，须检查相应服务是否已监听；Proxy 拨号失败后不会自动重试所有后端。
+
 **Guest 出站使用 Connector egress。** Proxy 负责客户端到 guest 的转发，不提供 DNS、通用 guest HTTP 代理或出站 NAT。按[原生 egress 指南](https://github.com/kuasar-sandbox/connector/blob/main/docs/egress_zh.md#部署和归属)部署，并匹配请求/模板中的 [transit gateway 和 Area VNI](sandbox-lifecycle_zh.md#network-and-egress)。普通 E2B 访问使用 SDK 的限定 token；API key、转发 token 与 native-exec token 不可互换。
 
 <a id="proxy-role"></a>
@@ -359,8 +361,7 @@ CEL 使用固定强类型 `request` view:`argv list(string)`,`env map(string,str
 `user string` 和 `stdio.{tty,stdin,stdout,stderr} bool`;不暴露 route、claims、metadata、时间、
 文件系统、网络、secret 或可产生 I/O/副作用的函数.签发节点在 token mint 和任何
 paused→starting 变化之前编译、bool type-check 并执行静态 bounds;unknown field、非 bool、
-超出 source/AST/cost bounds 均拒绝.这仍保留既有 eager exec-session activation 合同;
-deferred activation 属于独立的 #240,本合同不实现它.
+超出 source/AST/cost bounds 均拒绝.
 
 conditions 在目标准备和 lifecycle mutation 前完成编译.SID lifecycle fence 随后等待前一
 attempt 的 terminal cleanup,再按实际签发时间生成 token,最后才允许新的 paused→starting;
@@ -946,7 +947,6 @@ Sandbox-local MMDS 是本机对象/route 机制,不是 cluster Secret API、通�
 Standalone CONNECT 的 secrets-only import 只在目标不存在且实际 import 时解析,目标已存在则跳过;
 完整迁移边界见 [Publish、template 与 migration](sandbox-lifecycle_zh.md#publication-and-migration)。
 Build Register 的请求级 MMDS 仍在选定节点按 Build ownership 加密保存,见 [请求级 Builder 输入](node-build_zh.md#request-scoped-builder-input)。
-普通 metadata 的偶然传递不构成 cluster-wide MMDS 支持或对应 E2E 验收承诺。
 
 <a id="request-mmds"></a>
 
@@ -1163,9 +1163,6 @@ entry，arena v2 mmap 为 `5767320` bytes。每个 worker 另持有 65537 个进
 `sync.Mutex` 为 8 bytes 时占 `524296` bytes，不属于共享映射。size、stride、worker count/index 和 8-byte atomic alignment
 及 layout version 均在 master/worker 映射时检查;当前仅支持项目 Linux `amd64`/`arm64` 范围。
 仅 admission arena 从 v1 升到 v2,不是用户配置或 routesync 版本变更;master/worker 必须使用同一 executable/bootstrap source set。
-保留 1/2/4/8-worker 阈值交错、service/total、偏斜、release 波次、rollback 和真实子进程退出清理测试。
-SIGSTOP 测试把真实 child 停在 acquire 内,要求 master 路由更新与 surviving worker 无需先唤醒或杀死它即可前进。
-
 worker 关闭后仍保留两种映射直到进程退出，包括异步扩展代码或 hijacked handler 超出
 `Run` 生命周期的情况。只有 `cmd.Wait` 后才清理对应 epoch 并启动 replacement；见
 [worker 生命周期](#worker-lifetime)。
@@ -1398,7 +1395,7 @@ master 把下行路由流投影到共享内存:
 - `Bookmark` 清理本世代未出现的旧记录,并标记首轮同步完成;
 - `Policy` 写入共享头部,worker 每请求读取当前 `auth_mode` / `park_timeout_ms`。
 
-Pause 使用 routesync v11 的 `pause_barrier{barrier_id,route}` 和
+Pause 使用 routesync 的 `pause_barrier{barrier_id,route}` 和
 `pause_ack{barrier_id,pause_ack}`. Conductor 固定本次开始时在线且 ready 的 Proxy 集合,
 忽略此前已断链的 Proxy, 不持久化清单; 空参与集允许继续. 各 master 先应用 `pausing`
 路由, 再通过私有控制通道同步采样所有 worker, 包括正在 drain 的 worker. Worker 在
@@ -1451,9 +1448,8 @@ SHM route;paused/Delete 先撤销 heap 再更新 SHM,让已采样旧 active row 
 本文中 `RouteEntry.SandboxID`、`sid` 和共享表 key 均是 node-local SandboxID.集群路径下,它们是
 Registry 分配的 NodeSandboxID;cluster Router 已在进入 node 之前把公开稳定 SandboxID 转换为该值.
 `RouteEntry.StableID` 是跨 NodeSandboxID 变化保持的 sandbox identity，用于 KAT/credential
-binding，不参与共享表 lookup。routesync V3 将 identity 一次性切换为 `stable_id`；V4 将
-Snapshot-specific location 改为与 E/S kind 正交的 `artifact_location`;V5 将节点注册拆成
-`api_endpoint` 与 `data_endpoint` 并收缩 Proxy registration;subscriber
+binding，不参与共享表 lookup。`artifact_location` 独立记录 E/S 的存储位置。节点分别注册
+`api_endpoint` 与 `data_endpoint`。subscriber
 和 node-link client 在首个 Hello 校验版本，不匹配时在处理 route/command 前终止 session。
 
 共享表是固定容量开放寻址 hash 表。master 单写;每条记录带 seqlock,worker 读取时若遇到
@@ -1509,6 +1505,10 @@ MMDS token 签名,不等于 route secret values;后者仅经上述可信投影�
 当前内部兼容边界为 routesync version 12、route SHM schema 10、worker bootstrap/config/FD
 protocol version 3，以及 admission arena version 2。这些都是内部 hard cut；协议版本不匹配的
 conductor/proxy/registry/router 或旧 SHM/bootstrap 不兼容且 fail closed。
+
+升级时同时替换 Proxy master 和 workers。master 会重建不兼容的路由映射，并通过 routesync 重新同步。
+主路由记录为 3,112 字节，可容纳最长 799 字节的 [Snapshot TemplateID](sandbox-lifecycle_zh.md#snapshot-runtime-compatibility)。
+按默认 65,536 个槽位计算，从 2,664 字节记录升级会增加 28 MiB 的映射空间；实际驻留内存取决于访问情况。
 
 初始 durable starting upsert 可以没有 FloatingIP、UDS 或其它 backend endpoint;worker 按
 state park,绝不尝试使用这些空字段。node 持久化 network ownership 并完成 YAML/ready.sock
@@ -1591,8 +1591,7 @@ Proxy worker 是专用、单次运行的子进程。内置入口及定制 App �
 成功建立的 route SHM 和 admission arena 映射由 worker 进程拥有。`PreparedWorker.Close`
 关闭继承描述符，但不卸载两份映射。优雅停机先等待业务与扩展结束；强制完成时仍可能有
 handler、扩展和 traffic GC 持有引用。进程退出是最终所有权边界，内核统一回收映射。
-构造函数仍清理自己未成功返回的操作；底层测试仅在全部读者退出后显式卸载。
-worker 生命周期测试使用真实子进程。
+构造函数负责清理初始化失败时分配的资源。
 
 这不改变正常请求的清理。请求或完整隧道结束时仍关闭 backend，并恰好释放一次 inflight 贡献。supervisor 仍必须等待进程退出，才清理该 worker 的共享计数和统计贡献：卸载一个进程的映射不会清零其他进程仍使用的共享内存。master route apply 和 Create barrier 不等待 worker 健康或 handler 退出。
 
@@ -1619,11 +1618,6 @@ worker 生命周期测试使用真实子进程。
   均 fail closed；取模冲突会替换旧来源的提示，不会将旧来源授权为新来源。提示不含凭据，
   也不是普通数据面的路由权威。token 签发使用来源反查，已认证 GET 校验 token 的来源 IP 与
   incarnation 绑定，自定义 GET 还会查询 master RPC。MMDS 不仅用于 envd 初始化。
-
-这里的 running 只证明 orchestrator readiness wire 与 mandatory e2b `/init` 已成功,不保证
-code interpreter、forward 业务端口或用户应用 health 已监听;业务 backend readiness 仍由
-[#125](https://github.com/kuasar-sandbox/orchestrator/issues/125) 独立跟踪,proxy 不在本阶段
-增加通用 dial retry。
 
 <a id="related-contracts"></a>
 

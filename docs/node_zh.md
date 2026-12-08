@@ -962,7 +962,9 @@ Runtime readiness 或 envd primary 的 `app_started` 不代表 E2B Running。当
 
 ### 状态存储(sqlite)
 
-单文件 sqlite(`paths.db_path`,WAL,文件 0600),纯 Go 驱动。核心表:
+节点通过纯 Go 驱动使用 `paths.db_path` 下的 SQLite 数据库，采用 WAL 模式，文件权限为 0600。旧数据库首次升级时，`Store.Open` 会为沙箱列表和凭据过期查询建立缺失的索引。为索引构建预留磁盘空间和启动时间，所需资源随已有记录数增加。迁移保留原有业务记录和认证凭据。
+
+核心表如下。
 
 ```
 sandboxes      id(node-local SandboxID,1..57 bytes DNS-label subset) PK,
@@ -1108,7 +1110,7 @@ advanced Collector binding 隔离在 `app/telemetry/otel`；
 
 <a id="related-contracts"></a>
 
-## See Also
+## 相关文档
 
 - [node-proxy_zh.md](node-proxy_zh.md) —— 独立数据面转发层:路由判定 / routesync /
   数据面鉴权 / MMDS / CONNECT 隧道(本文 [数据面边界](#runtime-endpoints) 的唯一数据入口,集群下 router 转发进入)

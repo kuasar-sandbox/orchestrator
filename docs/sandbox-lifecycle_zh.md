@@ -22,11 +22,6 @@
 `dead` Sandbox 仍有有用数据时，Delete 前检查执行结果及 [Reset/保留选择](#reset-and-retention)。Reset 生成可冷启动的暂停 E，不恢复失败进程的内存。
 
 <a id="reading-path"></a>
-
-## 生命周期阅读顺序
-
-调用 API 时，先读操作表与身份规则，再按需要阅读捕获/恢复和导出/导入。`running`、`starting`、`pausing`、`paused`、`dead`、`deleting` 是不同的管理状态；Create/Connect 成功受理可以早于 runtime 就绪。不保留内存的 Pause 保留磁盘制品 E，`memory=false` 的恢复从 E 冷启动。dead 的数据保留至显式 Delete 或 `sandbox.dead_ttl` 触发最终删除；`autoReset` 是下文单独定义的策略。公共契约之后给出实现所有权与启动准备细节。
-
 <a id="public-api"></a>
 
 ## e2b API 契约
@@ -65,13 +60,11 @@ deadline；Timeout 的 `timeout: 0` 将 deadline 设为当前时间。Create 保
 选择节点默认值的语义；解析后的 timeout 和 Hook 修改后的值也必须满足该上限，
 才可接纳 Sandbox。
 
-兼容范围以实际验证的上游 API/SDK 版本和测试为准。2026-09-07 核验的 E2B 官方
-[Create](https://docs.e2b.dev/api-reference/sandboxes/create-sandbox)、
-[Pause](https://docs.e2b.dev/api-reference/sandboxes/pause-sandbox) 与
-[Connect](https://docs.e2b.dev/api-reference/sandboxes/connect-to-sandbox) 均记录相关 memory 选择，
-Connect 已有 `memory=false`；该字段并非 Kuasar 独有扩展。Kuasar 的 nil→按 E/S source 自动选择、
-以及所有 paused E/S 可被授权流量 Wake 是本地语义；上游对 filesystem-only snapshot 的流量触发恢复有明确限制。
-本文不宣称完整实现 E2B `autoResume` policy。
+E2B 的 [Create](https://docs.e2b.dev/api-reference/sandboxes/create-sandbox)、
+[Pause](https://docs.e2b.dev/api-reference/sandboxes/pause-sandbox) 和
+[Connect](https://docs.e2b.dev/api-reference/sandboxes/connect-to-sandbox) 描述了 TTL 捕获和显式内存选择。
+Kuasar 在 Connect 省略 `memory` 时根据暂停来源选择恢复方式。授权流量可唤醒暂停的 E 和 S；
+使用 E2B 自身的服务时，filesystem-only 快照的流量唤醒受上游限制。
 
 create 的 `templateID` 接受三种引用:持久 id(`<profile>-<kind>-<base64url-ref>`,[模板 ID 与工件权威](node-build_zh.md#artifact-identity))、注册期
 transient id、或已 ready 构建的 name/alias——后两者解析到持久 id 再走统一路径。
@@ -97,8 +90,7 @@ conductor 进程内的恢复失败回 paused 后继续保留,只在某次 exact-
 消费。V1 没有持久 intent 字段,所以 Reconcile 可从仍为 starting 的中断 resume 推断并在
 本次进程内保守恢复 intent,避免紧随其后的普通 Wake/Connect 被 node default 覆盖。如果该行
 已经回到 paused 后 conductor 再次重启,数据库中已没有办法把它与普通 paused/default-rearm
-区分;精确跨多次重启保留需要 #139 单独批准 schema discriminator,不在 #135 中用隐式编码或
-sidecar 绕过。
+区分。
 
 Exec session 的完整请求、CEL 条件、凭据与失败语义见[访问与代理](node-proxy_zh.md#exec-session-api)。
 
@@ -373,18 +365,18 @@ Workspace export 与整机 export 共用节点发布目的地：配置
 
 ## Capture 与 Pause
 
-Create body 的 E2B 兼容字段 `autoPauseMemory` 使用三态解析:
+对运行中的 Sandbox 调用 `POST /sandboxes/{id}/pause`。根据需要恢复的状态选择请求体。
 
-```text
-omitted/null -> true
-true         -> true
-false        -> false
-```
+| 目的 | 请求体示例 | 成功结果 |
+|---|---|---|
+| 冻结进程，稍后从内存继续 | `{}` | 保存 Snapshot S 及配对的磁盘 E。 |
+| 保存磁盘，下次冷启动 | `{"memory":false}` | 只保存 E。 |
+| 保留本次捕获，供单独导出或删除 | `{"checkpoint":true}` | 在配额内登记本次捕获，返回 `checkpointID`。可与 `"memory":false` 组合。 |
+| 暂停前检查在线 Proxy 的流量 | `{"ifIdle":true}` | 任一参与检查的 Proxy 报告忙碌时，返回 409，沙箱继续运行。 |
 
-解析结果作为独立 `auto_pause_memory` 业务字段持久化,只供 TTL reaper 决定 CaptureKind。它不进入
-`kuasar-sandbox.checkpoint` 或 `snapshot.cfg`。standalone 和 cluster 使用同一 typed 字段链:
-public Router -> route-link reserve -> Registry reserve state -> node-link command -> node CreateReq ->
-durable Sandbox row,不通过 metadata 隧道传递。
+`memory` 省略、为 null 或 true 时，显式 Pause 选择 S。`merge_ref` 和 `drop_caches` 只用于快照。在磁盘 Pause 中，body 的 `checkpoint_merge_ref`、`checkpoint_drop_caches` 或 checkpoint Header 的对应字段出现即返回 400，包括显式 null。`max_checkpoints` 仅在 Create 时设置。
+
+**到期与空闲暂停。** Create 的 `autoPauseMemory` 决定 TTL 到期捕获的类型，省略、null 或 true 选 S，false 选 E。该值独立存储在 Sandbox 记录中，显式 Pause 不继承它。
 
 Create 的 `idleTimeout` 是实例级可空整数秒策略。缺省或 `null` 关闭；`0` 在可信 idle
 通知到达后立即调度；正整数从 Conductor 接收时刻起等待。负数、非整数或大于
@@ -415,21 +407,10 @@ Get/List 和扩展视图展示有效可空值。Store、集群 reserve/create、
 `idleTimeout` 不刷新 `DeadlineUnix`、不改变 TTL 的 `autoPauseMemory`、不创建保留
 checkpoint，也不设置资源恢复责任。running 实例若仍有 `ResourceObligation`，先等待
 既有责任收敛，再等待一轮新的 idle 时长。TTL、资源压力和显式 Pause 保留各自语义。
-启用前协调升级 Conductor、Proxy 和集群端点（routesync v11）。携非 null `idleTimeout`
+启用前协调升级 Conductor、Proxy 和集群端点，确保 [routesync 版本匹配](node-proxy_zh.md#route-synchronization)。携非 null `idleTimeout`
 的迁移 token 需要接收端支持该字段；关闭策略时保持原 token 结构。
 
-显式 `POST /sandboxes/{id}/pause` 的 body 可为空或为:
-
-```json
-{"memory":false}
-```
-
-`memory` omitted/null/true 选择 `CaptureSnapshot`;false 选择 `CaptureSandbox`。显式 Pause 的缺省始终
-是 Snapshot S,不继承 `autoPauseMemory`。因此 `Create(autoPauseMemory=false) + Pause({})` 保存 S,
-而同一 Sandbox TTL 到期保存 E。`checkpoint_merge_ref` 和 `checkpoint_drop_caches` 只属于
-`SnapshotPolicy`;若 `memory=false` 同时携任一字段（即使值为 `null`）,API 在 guest freeze、capture 或 lifecycle
-副作用前返回 400。Pause Header 中显式提供 `merge_ref`/`drop_caches` 也受此限制。Pause 与 Build 的 checkpoint 输入仍只接受
-`merge_ref`、`drop_caches`；配额 `max_checkpoints` 仅供 Create，`memory` 始终不是 checkpoint 命名空间字段。
+<a id="checkpoint-memory-saving"></a>
 
 ### Checkpoint 内存保存
 
@@ -632,61 +613,7 @@ Drain、内存捕获和业务收尾仍有成本。DIFF 重开先完成必要检�
 因此应把 guest ready、首批工作集与 Open 时间一并衡量。保留版本可能增加空间和共享写入成本；
 普通活动 DIFF 导出仍需遍历索引。存储层测量不能替代平台 pause/resume 的实测结果。
 
-平台验证使用公开 `orchestrator.checkpoint.sh` 用例，要求命名版本、同目录 DIFF 重用、
-内存/冷恢复及可移植发布后的 guest 数据正确性、导出期间保留版本，以及释放后实际分配字节下降。
-用例允许有界后台 GC 宽限，仅有 `List=[]` 不能判定空间已回收。Build 阶段必须使用单层盘，
-业务沙箱启动必须启用 Checkpoint，最终模板捕获仍为普通产物。
-
-可选性能对比应通过中央 E2E prepare 流程准备独立的普通复制基线和候选工作区，两者都包含
-当前 `orchestrator.checkpoint.sh` 的依赖和测试 helper。基线和候选的 `node-ctl` 分别来自
-对应源码，其余 sandboxer/产品、execute Image、架构和宿主资源相同。在 orchestrator
-仓库中顺序运行，输出目录必须是尚不存在的新目录：
-
-```sh
-sudo python3 test/perf/run_checkpoint_platform.py --workspace /path/to/baseline-prepared \
-  --mode baseline-copy --sizes 0,1 --out /path/to/baseline-observations
-sudo python3 test/perf/run_checkpoint_platform.py --workspace /path/to/candidate-prepared \
-  --mode checkpoint --sizes 0,1 --out /path/to/candidate-observations
-```
-
-独立测量入口调用 prepared 内的公开 `workspace.verify`、能力探测、`load_images` 和
-`case_environment`，结束后再次校验输入。它不改写 prepared 产品，也不回退到宿主产品；
-其结果不代表 E2E 验收通过。报告保留完整 prepared 来源、产品 SHA-256、Image 身份、
-实际 argv 和捕获布局。基线必须没有 Checkpoint 启动/捕获参数和元数据，候选必须启用
-新模式并使用不同的 UUID v7。两边均通过相同公开 UDS export API 发布，客户端预算为
-1,200 秒；这样可避开旧 CLI 固定 30 秒的限制，不改变其服务端。
-
-两边使用相同 Build 请求和文件系统容量（本轮最大数据量再加 2 GiB）。默认覆盖 0/1 GiB
-密集数据，以及逻辑 1 GiB、实际写入 64 MiB 的稀疏文件；0 GiB 仍包含正常 guest/文件系统写入。
-`--sizes 10` 显式选择更大样本，执行前检查可用内存和磁盘空间。串行测试把 controller 的
-startup factor 显式设为 0.8，以容纳开发机上的 6 GiB Build；不改变生产默认值或物理内存探测。
-启动元数据和加密可能导致模板身份不同，报告分别记录。
-
-Build 准备独立计时，不混入 Create、Pause、热/冷恢复、发布及发布模板 Create 的耗时。
-每次恢复校验数据，包括删除来源后恢复。完整 SHA-256 校验分别记录缓存准备、哈希和
-宿主总耗时，预算按数据量设置并有上限。哈希校验后独立计时 sync/cache-drop，使捕获前的
-文件缓存条件一致；正常 Pause 策略不变。ready 之后另测数据文件首次页和 256 页工作集的
-直接读取。再次冷 Pause 前不显式写入业务文件，但 guest 后台工作仍可能写盘。这些端到端
-计时没有单独隔离内部 Drain、版本登记或 DIFF Open。
-
-先完整初始化 128 MiB，再比较真实 publisher 保留固定版本与发布完成、版本释放并观察到
-物理回收后的同一 guest：顺序/随机 4 KiB 写、2 MiB 热集写、512 字节部分页写和混合读写，
-使用 `O_DIRECT|O_DSYNC`、QD1。保留和释放阶段分别使用不同的 64 MiB 半区；每轮交换保留
-半区的位置。每个半区内五种负载各用互不重叠的 12 MiB 区域。因此释放阶段首次改写此前未改写
-的 payload 页，避免重复覆盖保留阶段已经私有化的页。结果记录实际偏移；该 `fresh-v3` 协议
-不能与此前重复写相同地址的样本混算。
-
-不支持直接 I/O 时明确失败。默认每种 1,024 次操作，保留原始系统调用延迟、读/写
-p50/p95/p99 和吞吐，吞吐包含确定性缓冲生成成本。两阶段使用相同相对地址种子、不同内容
-以确保真实改写。保留阶段总是先执行，缓存、索引、分配器、顺序及后台 GC 影响仍在，
-不能把对照当作单独隔离了 Delete 的因果效应。`--rounds 3` 重复采样，
-`--skip-lifecycle` 或 `--skip-workloads` 可单独运行一组。
-
-`checkpoint-platform.jsonl` 分别记录 BaseDir/RunDir 与 DIFF 分配空间。负载期间每 250 ms
-采样 runtime unit 的 RSS/cgroup 内存及 `/proc/PID/io`、cgroup `io.stat`，保留计数重置和
-前后增量。采样最大值不是进程峰值；共享缓存、Store 输出和 node daemon 不在此口径内。
-短负载 I/O 增量不等于物理介质写放大比率。比较结果应同时说明源码版本、文件系统、缓存条件、
-原始样本及上述限制。
+清理 checkpoint 时，后台垃圾回收可能晚于名称删除。确认空间已释放时检查 DIFF 实际分配的字节数。
 
 <a id="managed-checkpoint-history-and-selective-cleanup"></a>
 
@@ -784,8 +711,6 @@ running row 的 `ResumeSource` 及其所需全部版本继续保留，供恢复�
 ## Resume admission、Connect 与 Wake
 
 Connect body 是严格、限长 JSON object，接受 timeout 与可选 `memory?: boolean|null`。
-2026-09-07 核验的上游 Connect 也有该字段；下列 source-dependent 规则是本地精确合同，
-不等同于完整上游 autoResume 策略。
 API 映射为 omitted/null -> `ResumeAuto`,true -> `ResumeMemory`,false -> `ResumeCold`,随后按 durable
 source 解析:
 
@@ -1040,6 +965,26 @@ StableID 和 service credentials。insert 是原子的 insert-only,冲突返回 
 paused route 只投影与 kind 正交的 `artifact_location=local|remote`,供可信迁移组件判断节点绑定;
 proxy 不读取 kind。Migration token 是 sandbox 级敏感凭据,不会随 route 广播。
 
+<a id="snapshot-runtime-compatibility"></a>
+
+### 用 Snapshot 模板选择兼容的 runtime
+
+SNP 模板继续使用 `<profile>-<kind>-<base64url(ref)>` 编码。Snapshot 引用可以带末尾声明
+`@runtime:<basename>:digest:<64 位小写十六进制>`。Registry 用声明中的文件名和摘要匹配
+Node 公布的 [runtime 清单](cluster_zh.md#cluster-selection-diagnostics)。IMG 和 SBX 不携带此声明。
+使用旧的无声明 SNP 时，Registry 跳过这项筛选，节点仍在实际恢复时校验 runtime。解析器拒绝
+格式错误的声明。
+
+捕获时，如果 C0 runtime 文件名符合声明格式，`snapshot --json` 返回带声明的引用；
+否则保留无声明的引用和 C0 runtime 身份。Build、发布、导出和恢复均传递完整引用。
+基础引用最长 256 字节，文件名最长 255 字节，声明后缀最长 336 字节，因此带声明的引用
+最长 592 字节，编码后的 TemplateID 最长 799 字节。
+
+启用带声明的捕获前，先升级读取引用的组件。若要通告扩展名不同的 runtime，
+可在 `cluster.runtime_bundle.glob` 默认的 `["*.bundle"]` 之外配置
+`"*.bundle-*"` 或 `"*.erofs"` 等规则。节点会检查匹配的 Bundle 后再通告。
+单节点运行及恢复时的摘要校验独立于这些匹配规则。
+
 <a id="import-selection"></a>
 
 ### Import 选择与 runtime 兼容性
@@ -1076,7 +1021,7 @@ Token 仍为 KMT V1。`RuntimeDigest` 保留签发时节点默认 runtime 整文
 但 Import 不再将其与目标默认文件比较。因此 Export 签发 migration token 时仍依赖该默认
 runtime 文件，并保留整文件 hash 成本。旧接收端能解析 V1，但仍执行旧兼容性规则。使用 Import memory
 选项前，应升级接收端 Conductor 与配套工具；旧 HTTP handler 可能静默忽略未知的
-`memory:false` 字段。设计依据见 [升级兼容性提案](https://github.com/kuasar-sandbox/orchestrator/issues/519)。
+`memory:false` 字段。
 
 `running` 仅表示 runtime readiness 与 mandatory e2b `/init` 已完成,不保证用户应用端口健康。
 通用 backend health/dial retry 仍由独立工作跟踪。cluster 的 create/connect 复用上述 node-local
@@ -1097,7 +1042,7 @@ node-ctl import-sandbox <token> [--memory=true|false] [--socket S]
 - `--timeout` 限定完整导出请求时间，默认 `20m`，必须是正的 Go duration。发布需要物化磁盘内容，可能超过短管理请求的预算。超时会取消本次客户端请求，但不证明已接纳的服务端操作已经回滚；重试前应核对来源及发布结果。
 - `export-sandbox <sid>`:打印单行 `kmt1.` opaque 迁移 token。默认成功表示结果有效且源删除
   已被持久接纳，物理清理可在响应之后完成；`--keep-source` 保留 paused source,且 ResumeSource 与
-  local checkpoint 均保持原样——源沙箱仍从导出前的恢复位置恢复(#336).
+  local checkpoint 均保持原样——源沙箱仍从导出前的恢复位置恢复。
 - `export-sandbox <sid> --to-template`:发布 paused Sandbox E 或 Snapshot S 并打印对应的
   持久 `sbx` / `snp` templateID(扇出用).
   `--keep-source` 使用相同的 source retention 语义;未指定时同样接纳删除并最终完成物理清理。
@@ -1508,10 +1453,3 @@ owner 取消、真实 runner/VM 退出、永久读取错误、readiness EOF/格�
 非 204 仍终止启动。Cleanup 按精确 runner 停止、确认 inactive、detach/删除资源
 执行。正数 app_start 或显式 PingFatal 选择有界终止；默认 PingFatalThreshold
 仍为零。可选结构见 [conductor 示例](../deploy/conductor.example.yaml)。
-
-已准备的 [启动恢复用例](../test/e2e/cases/orchestrator.launch-recovery.sh) 在 image、
-E、S 路径观测超过 60 秒的实际 Manifest Get 故障，核对 SID、RunID、精确 runner/
-进程身份与网络归属、唯一 runtime spawn，并删除仍在等待依赖的已接纳 attempt。
-E/S prepare 先于 VM 创建；Sandboxer 恢复用例另行证明 post-ACK 及普通读取故障
-期间原 VM 存活。须记录实际选定 SDK 和 Guest Bundle，不能只用本地相对 replace
-构建成功证明正式 CI 的输入。

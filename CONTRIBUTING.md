@@ -183,7 +183,7 @@ Preparation must supply the selected products, helper executables and local
 images required by the selection. KVM cases require Linux, root, systemd and
 the prepared Kernel/Runtime. Missing inputs fail the case. Helpers own fixture,
 process, network, HTTP and observation primitives; each case owns its scenario.
-See the project [E2E contract](https://github.com/kuasar-sandbox/kuasar-sandbox/issues/172)
+See the project [E2E contract](https://github.com/kuasar-sandbox/kuasar-sandbox/blob/main/test/README.md)
 for aggregation and release acceptance.
 
 The [owner coverage table](#node-validation) maps each substantive contract
@@ -268,29 +268,7 @@ Helper regressions exercise the resource cases' actual readiness, grow-event and
 live-reservation predicates with delayed, invalid and superseding observations.
 They also verify capture result completeness and recovery-before-setup ordering.
 
-Product E2E follows **prebuilt products → prepare → `<suite>.<case>.sh` → the
-shared public runner**. The full filename is the case ID; its first segment is
-the suite. The project owns the nine suites `basic`, `storage`, `image`,
-`network`, `sandbox`, `snapshot`, `orchestrator`, `builder`, and `telemetry`.
-Cases consume `BIN`, `WORK`, `OUT`, `E2E_LIB`, prepared helper paths and prepared
-images. They do not compile, search sibling source trees, pull fallback images,
-or select a host product in place of a missing prepared input. Real guest builds,
-flattening, snapshots and publication are operations under test and stay real.
-
-From the assembled project platform directory, use its sole public entrypoint:
-
-```sh
-python3 test/e2e/e2e prepare --release-dir /path/to/platform --workdir /path/to/prepared
-python3 /path/to/prepared/test/e2e/e2e list --suite orchestrator
-python3 /path/to/prepared/test/e2e/e2e run --workdir /path/to/prepared --include orchestrator.lifecycle.sh
-```
-
-Preparation must supply the selected products, helper executables and local
-images required by the selection. KVM cases require Linux, root, systemd and
-the prepared Kernel/Runtime. Missing inputs fail the case. Helpers own fixture,
-process, network, HTTP and observation primitives; each case owns its scenario.
-See the project [E2E contract](https://github.com/kuasar-sandbox/kuasar-sandbox/issues/172)
-for aggregation and release acceptance.
+Use [Build and test](#build-and-test) to prepare the products and run a case. Choose the case by the behavior you need to check.
 
 | Maintained case | Required assertions |
 |---|---|
@@ -337,6 +315,8 @@ go test ./internal/orch -run '^$' -bench '^BenchmarkNativeUsageBatch$' -benchmem
 This benchmark uses real SQLite object reads and native saved files at
 1/16/64 objects per batch. It reports allocations and retained FD/goroutine
 deltas; it does not represent guest sampling or remote export throughput.
+
+For checkpoint performance experiments, use the [platform measurement driver](test/perf/run_checkpoint_platform.py). Run `python3 test/perf/run_checkpoint_platform.py --help` in the selected source workspace for inputs and output options.
 
 <a id="cardinality-benchmarks"></a>
 

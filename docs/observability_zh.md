@@ -406,22 +406,7 @@ stderr、runtime panic、node-ctl pre-exec 信息或 systemd 事件。
 原生发送是同步且尽力而为的。成功后不再复制到 stderr；失败则回退到原始出口。
 不承诺恰好一次持久化日志或零阻塞。
 
-测试覆盖实际生成的 runner/Build 参数、StableID 回退及独立值、恢复/import/新对象
-隔离、转义和文件/捕获行为保留。owner E2E runner 用 journal cursor 包围真实沙箱、
-集群与 Build 用例，并按精确 sandbox-ctl 可执行文件筛选。每条实际观测到的原生
-应用、console 或组件记录都必须具有正确、完整的身份，不能混入其他对象字段，
-同次运行的 StableID 也不能互相矛盾。
-
-确定产生输出的集群用例要求同次运行同时存在应用、console 和组件记录，并且
-StableID 与本地 ID 不同。Build 用例同样要求一个 Build 执行实例具有三个日志流。
-单机 Envd 用例可以静默，并单独捕获 exec 输出，因此改为要求原生组件与 console
-记录证明缺省的 `StableID == SandboxID`；它实际产生的任何应用记录仍全部校验。
-验证器有正反测试，覆盖静默应用、日志流或字段缺失、身份混用、原生传输，以及
-错误地把不同运行实例的记录拼成完整覆盖。
-
-源码工作区还执行完整模块单测、race 和 vet；二进制包不要求 Go 工具链。
-sandboxer 配套测试覆盖 cold/restore/exec 原生输出、尾部半行、同 tag 独立字段，
-以及启动失败时不主动重复写 stderr。
+排查日志缺失时，先按上面的查询限定宿主、对象和本次执行，再核实应用是否向所选输出写入。Envd 命令的客户端输出可能与 journal 分开。
 
 <a id="telemetry"></a>
 
@@ -611,8 +596,7 @@ Native histogram chunk 和 histogram sample 使用所链接的 Prometheus model 
 `otel.bound` 记录每个 native bucket 的实际开闭区间. Native bucket count 是独立
 bucket 的绝对计数, 不是累计 bucket. Reader 支持选择这些派生属性. Classic
 histogram 的 `_bucket`/`_sum`/`_count` series 和 summary quantile label 保留标准
-exporter 的实际表示. Stale marker 不变成观测, 也不延长之前的值. 两种 unit suffix
-配置和五类指标均通过真实 server 验证.
+exporter 的实际表示. Stale marker 不变成观测, 也不延长之前的值。
 
 <a id="clickhouse-standard-schema-and-read-only-queries"></a>
 
@@ -701,51 +685,13 @@ Collector（含其 OTLP receiver），然后 extension，最后 query backend �
 Storage path 应持久化；不要让 conductor/Proxy 的 systemd dependency require telemetry，
 telemetry 故障不得改变 sandbox lifecycle。
 
-可重复验证（先按 [源码构建](../CONTRIBUTING_zh.md#build-and-test) 初始化选定兄弟仓的 workspace）：
+在节点上验证 Telemetry 时，选择自己有权访问的 Sandbox，记录其 SandboxID 和观测时间。
 
-```sh
-go test ./internal/telemetry ./internal/telemetryapp ./internal/configsock ./internal/api ./app/telemetry ./config ./cmd/node-ctl
-go test -race ./internal/telemetry ./internal/telemetryapp ./internal/configsock ./internal/api
-go test ./internal/telemetry -run '^$' -bench BenchmarkEnvdDensity -benchtime=2x -benchmem
-go test ./internal/telemetry -run '^$' -bench 'Benchmark(Local|Scrape)' -benchtime=100x -benchmem
-bash test/source/telemetry_backends.sh # compiler-capable source contracts
-make test vet build
-ORG=/path/to/exact/sources make test-source
-```
+1. 部署启用了写入时，在配置的目的地核对样本及其身份标签。只写部署也可在此验证入库。
+2. 验证 E2B 历史查询时，从配置的来源（默认 `envd`）选择包含全部七项资源字段的时间桶，使用所属租户的 API key [按该 SandboxID 和时间窗口查询](#e2b-metrics-history)。字段不全的桶不会出现在结果中。只查询部署可使用所选后端已有的数据。
+3. 如果后端有完整的时间桶，API 却查不到，检查[查询后端](#telemetry-storage-and-query)和 [Telemetry 查询租约](#telemetry-registration)。
 
-组件自有 backend case 从固定 manifest digest 创建临时 Prometheus 3.5.0 和
-ClickHouse 25.8 容器, 只向 loopback 发布端口, 记录实际版本与镜像身份, 并独占一个
-私有 Docker network. 退出时删除自己创建的容器、volume 和 network, 包括部分启动
-失败的情况; 不依赖或修改共享的默认网桥. 两个引擎与所有具名合同均必须执行。产品用例 `telemetry.backends.sh` 通过
-[统一 runner](../CONTRIBUTING_zh.md#node-validation) 消费已准备的 node-ctl 和 backend 镜像，
-不发现源码、不编译、不自动拉取后备输入。每个 case 的输出保留版本、镜像/可执行文件
-身份、查询结果和日志。独立源码门禁 `test/source/telemetry_backends.sh` 准备临时固定
-backend，运行 Go exporter/Reader 集成测试，并编译 exact node-ctl/custom-telemetry
-验证 sealed-bootstrap/query-only 扩展；缺少或跳过 source group 均失败。
-
-产品用例运行已准备的 node-ctl, 由可信基础设施 OTLP fixture 经原生 batch/queue、
-标准远端 exporter 和匹配 Reader, 通过私有 E2B query UDS 验证读取. 断言覆盖
-精确 SID/source 隔离、StableID 仅作 label、独立 MAX、包含端点的时间边界、
-不完整 bucket、不延长 Gauge、不创建本地 DB 和正常退出清理. 此 backend case
-不替代真实 guest/conductor 认证与 namespace 用例.
-
-覆盖实际原生部署启动、名称/unit/resource label 转换、五类指标、重复/乱序 sample、
-raw/MAX 边界、缺测、精确 SID、local/remote fan-out, 以及路由删除后已接纳 batch
-仍可发布. Source 验证还从精确源码构建并执行 node-ctl 和 custom-telemetry, 经过 sealed
-bootstrap, 沿真实 Plugin lease/query UDS 从真实 Prometheus 查询非 E2B 指标, 并
-验证 query-only 无 Collector graph/本地 DB 的退出清理. 普通 unit 调用可以跳过
-这些外部 fixture, 但 skip 不计为 backend 验收. Density benchmark 对 1k/10k/50k synthetic targets 测真实 5s 周期，报告 scrape count、
-goroutine/FD 峰值（含 fixture server）、allocation、TSDB batch write 与 local query
-成本。Receiver 与 TSDB 分开测量，不声称是端到端生产容量。时间数字不作为普通 CI gate，
-应在代表性 host/workload 重复测量。
-
-真实 guest fixture 还将 conductor 的 resource/traffic 观测经 sandboxstats、原生 batch
-导出至宿主网络 HTTP sink. 已暂停沙箱通过同一 lease 授权读取面导出实际 saved usage;
-断言与公开原生 API 比较 CPU/内存累计值及原始 saved 时间, 并确认沙箱保持 paused.
-
-独立的 `telemetry.guest.sh` 用例使用自身真实 guest 生命周期，覆盖 envd → Collector
-→ local DB、guest 经 connector mgmt-extract 的 OTLP、auth、paused query、telemetry
-不可用、lease 撤销和 TSDB restart。
+贡献者可在[测试指南](../CONTRIBUTING_zh.md#node-validation)查阅后端和真实 Guest 测试用例。
 
 <a id="guest-otlp"></a>
 
@@ -783,10 +729,7 @@ management 部署要求 management interface 的 `route_localnet=1`；也可在�
 namespace interface 地址监听，把 mapping target 换成该地址，并沿用 FloatingIP return
 route。参见 [connector management network](https://github.com/kuasar-sandbox/connector/blob/main/docs/vswitch_zh.md#数据包流向)。
 使用节点实际的 management namespace/device 名，不另建第二套交换机。
-[部署模板](../deploy/telemetry.example.yaml) 包含对应 management-service 映射.
-组件真实 guest E2E 通过这条已有路径验证两个协议. 特权 Collector 回归同时占用宿主相同端口,
-在隔离 namespace 内发送 HTTP/gRPC, 核验来源身份及向宿主独有目的地导出.
-无权限环境的 skip 不构成网络语义的通过证据.
+[部署模板](../deploy/telemetry.example.yaml) 包含对应 management-service 映射。
 
 Route view 同时索引 SandboxID 与 FloatingIP，复用 MMDS 的 IPv4 解析、active-state 与
 反向查找一致性规则。HTTP/gRPC 身份都来自 accepted transport peer；`Forwarded`、

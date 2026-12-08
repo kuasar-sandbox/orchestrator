@@ -1,5 +1,7 @@
 README.md
 README_zh.md
+docs/index.md
+docs/index_zh.md
 docs/node.md
 docs/node_zh.md
 docs/sandbox-lifecycle.md

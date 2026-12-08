@@ -4,17 +4,14 @@
 
 # 集群控制
 
-本篇按集群能力和状态所有权组织 Registry、Router 与 Placer。先使用公共入口，再定义 Group 与配置各角色；membership/state 及 link 协议为运维与实现参考，最后维护故障和恢复。节点本地 Sandbox/Build 行为仍由各能力文档维护。
+`cluster-ctl` 提供三个独立服务。Registry 负责请求鉴权、选择 Node 和记录执行归属。Router 接收 E2B 控制面与数据面流量并转发给目标 Node。由外部来源管理 Group 时，可部署 Placer 将定义导入 Node。
 
-`cluster-ctl` 是大规模部署的集群控制面,由三个独立角色组成:
-
-- `registry`：维护持久执行所有权、请求鉴权、Node 选点与节点连接。
-- `router`:e2b 兼容统一入口,按 sandbox-group 定位 route owner,热路径直转 node。
-- `placer`（可选）：从 `node_list` 选择静态导入目标，维护完整 Group 记录和有条件 Node 更新。
-
-Registry 通过类型化 repository 访问 SQLite、PostgreSQL 或 FoundationDB 7.3.77 持久执行元数据。SQLite 仅支持单 Registry，共享部署使用 PostgreSQL 或 FoundationDB。事务与存储恢复由所选数据库负责；Registry 保留生命周期规则、node 连接归属与命令下发。Router 和 Placer 继续使用业务协议，不引入数据库 client。
-
-**阅读路径：** [首次集群](#minimum-cluster) · [公共入口](#client-access) · [Group 与放置](#groups-and-placement) · [角色配置](#configuration) · [状态所有权](#membership-and-state) · [Link 协议](#protocols) · [故障与恢复](#failure-and-recovery)
+| 任务 | 文档入口 |
+|---|---|
+| 部署集群并通过 SDK 使用 | [一个 Registry、一个 Router、两个 Node](#minimum-cluster) · [通过 Router 运行 Sandbox](#client-onboarding) |
+| 选择存储并配置服务 | [存储后端](cluster-storage_zh.md#storage-backend-choice) · [角色配置与 Node 接入](#configuration) |
+| 管理 Group 与诊断选点 | [Node Group API 与导入](#groups-and-placement) · [发布与选点诊断](#cluster-selection-diagnostics) |
+| 追踪请求或排查故障 | [公共入口与身份](#client-access) · [角色拓扑](#roles-and-topology) · [成员关系与归属](#membership-and-state) · [Link 协议](#protocols) · [故障与恢复](#failure-and-recovery) |
 
 <a id="minimum-cluster"></a>
 
@@ -153,7 +150,7 @@ node-ctl group apply --socket /run/sandbox/node-ctl.socket -f first-cluster.json
 
 ### 5. 验证 SDK 并保留恢复输入
 
-使用相同 Group/API key 和 canonical TemplateID 执行下方[客户端验收示例](#client-onboarding)，经 Router 完成 Create、exec、files、pause、connect、delete。分别设置 `KUASAR_NODE=node-a` 和 `KUASAR_NODE=node-b` 各运行一次，覆盖两个 Node。可选 Placement 头使用上面显式配置的 `node` label；Node ID 不会自动成为 label。
+使用相同 Group/API key 和 canonical TemplateID 执行下方[SDK 示例](#client-onboarding)，经 Router 完成 Create、exec、files、pause、connect、delete。分别设置 `KUASAR_NODE=node-a` 和 `KUASAR_NODE=node-b` 各运行一次，覆盖两个 Node。可选 Placement 头使用上面显式配置的 `node` label；Node ID 不会自动成为 label。
 
 按各自保留规则保存 Registry 元数据、每个 Node 自己的 DB/加密密钥、租户根凭据、Group 输入及 artifact 闭包。需要共享控制面时，再按[元数据存储](cluster-storage_zh.md)将 SQLite 改为受支持的 PostgreSQL/FDB 后端并配置多个 Registry member。切换后端不会迁移执行状态，切换前必须遵循该指南的明确重建/恢复边界。需要源导入与自动凭据续期时再添加 [Placer](#placer-configuration)。这两步都不是初始双 Node 集群的前提。
 
@@ -174,9 +171,9 @@ Reserve operation;数据面 cache miss 先 Resolve.RouteResolve 同时返回 `AP
 
 <a id="client-onboarding"></a>
 
-### 最小集群客户端验收
+### 通过 Router 运行 Sandbox
 
-先完成[首次集群配置](#minimum-cluster)，或使用已由 Node 直接维护、可选 Placer 导入的 Group。以下是单 Group 客户端验收路径，不是 HA 参考配置。
+先完成[首次集群配置](#minimum-cluster)，或使用已由 Node 直接维护、可选 Placer 导入的 Group。以下步骤在同一个 Group 内运行。
 
 1. 注册具有匹配 runtime/kernel、工件访问和目标 selector label 的合格节点，确认
    node-link full sync 及该 Group 的完整 GroupSupport 发布。使用精确 ready Build 发布的真实 canonical `e2b-img/sbx/snp-...` ID。通过 Node admin socket 或受信 importer 安装完整根凭据对；只给客户端该 APISecret 签发的 API key。
@@ -298,6 +295,8 @@ Router 按 [Registry Reserve 协议](#reserve) 为共同的 `POST /route-link/v2
 connect/exec-session/data 中的 `sid` 均是客户期望的稳定 SandboxID,用于防止 route_key 被删除重建后请求
 跨越 lineage。
 
+<a id="cluster-list-pagination"></a>
+
 #### Sandbox 列表分页
 
 **兼容性变更：** cluster `GET /v2/sandboxes`（及 `/sandboxes` 别名）默认返回一页，
@@ -322,9 +321,7 @@ server-only namespace key 和 XChaCha20-Poly1305 加密并认证，空页的游�
 只有已鉴权的列表需要续读时，namespace 才原子初始化一个随机 32-byte 游标加密 key。
 Registry 仅缓存成功读取的 key，不为每页写入持久 cursor session。该不可变记录应随
 namespace 一起进入一致数据库备份，并随元数据恢复；恢复后按既有恢复合同重启缓存
-消费者。新 namespace 会有不同 key，旧游标须丢弃。损坏或已有删除历史的 key
-fail closed，不能静默重建。游标密钥没有公开删除或轮换 API；数据库备份必须保留
-namespace 密钥，才能继续验证既有 continuation。
+消费者。若恢复的备份早于游标密钥首次初始化，或切换到新 namespace，客户端须去掉 `nextToken` 从第一页重新列举。已初始化的密钥损坏或存在删除历史时，恢复包含原密钥的同一 namespace 备份。游标密钥没有公开删除或轮换 API。
 
 <a id="router-control-plane"></a>
 
@@ -366,7 +363,7 @@ Router 将 API key 送到 Registry verifier,但不把它写入 command;CmdExecSe
 APISecretFingerprint、expected Profile、TTLSeconds、ExecConditions 和可选
 MigrationToken/cluster context.Node 是唯一 signer,在任何 activation mutation 前权威编译
 conditions并签名,在 Ack 中只返回 `ExecSessionResult`,然后按既有 eager 合同异步 resume.
-Conditions 不进入 Route/record/event/metadata/log;#240 的 deferred activation 仍是独立工作.
+Conditions 不写入 Route、持久记录、事件、metadata 或日志。
 Registry 把该 result 与当前 stable lineage 的 Route 汇合;Router 验证两者一致后返回:
 
 ```http
@@ -393,9 +390,7 @@ Router 先分离普通 legacy target 和 native exec 逻辑服务:
 - 未携 service 的 CONNECT 同样使用 legacy raw port.
 - `E2b-Sandbox-Service: exec` 是已接入的 portless CONNECT target,可与 port 并存,
   但 port 不参与 backend 选择.
-- `forward|e2b:envd|e2b:code-interpreter` 的完整 cluster service-aware 转发合同由
-  [#63](https://github.com/kuasar-sandbox/orchestrator/issues/63) 跟踪.当前 cluster 入口不将这三个
-  Header 值描述为已支持的 backend selector;最终 Node 依其本地受信 profile 选择 backend.
+- `forward`、`e2b:envd` 和 `e2b:code-interpreter` 在集群入口不能用作 backend selector。最终 Node 根据本地受信 profile 选择后端。
 
 Legacy sid-host 数据面路径先校验凭证:
 
@@ -558,6 +553,8 @@ Registry 从权威 Node 事实保留受保护的对象凭据，不采纳 Manifes
 
 Node 是 Group 定义及新 Sandbox/Build 输入上下文的权威。Registry 从 Node 已发布的 Group 支持中选择节点。Placer 负责导入定义和维护有条件的 Node 更新；Create、Build 和 API-key 鉴权不再调用 Placer。
 
+<a id="node-group-persistence"></a>
+
 ### Node Group 权威
 
 Node HTTP/UDS API 与可信 NodeLink 命令调用同一业务实现。公开接口使用 `X-API-KEY`，完整 MAC 校验通过后才能读取私有上下文或查看版本；短指纹只作候选预筛。当前凭据对授权创建 Group，保留的 owner root 继续授权管理已有 Group 和对象。
@@ -569,9 +566,11 @@ Node HTTP/UDS API 与可信 NodeLink 命令调用同一业务实现。公开接�
 | 创建/更新 | `PUT /groups?group=...`，body 为 `{"expected_version":0,"context":{...}}` |
 | 删除 | `DELETE /groups?group=...&expected_version=...` |
 
-Group 名称放在 query 中，名称中的 `/` 不参与 URL 路径解析。更新必须携带观察到的版本；零版本只创建从未存在的 Group。删除保留 tombstone，重建必须显式使用其已知版本。列表最多 128 条；body 和 NodeLink envelope 上限为 1 MiB，context 预算为 envelope 预留空间。未知/重复字段、非法模板、接口未定义的凭据或 placement 字段均被拒绝。
+Group 名称须为有效 UTF-8，最多 1,024 字节，可包含斜杠，禁止控制字符。名称由 query 参数传递。每页最多返回 128 项。更新以读到的版本替换完整 context，版本零用于首次创建。
 
-Context 可含 `templateID`、`sandbox_config`、`image_repo`、`registry_auth`、`target_port`、`project_id` 和 metadata。仓库私有凭据保留在 Node；Registry 只接收鉴权和选择所需的 Group 版本、完整 API 指纹及可选默认模板。Group 快照/增量有界、有序，并绑定原 Node 注册代次。快照未完成时不能参与选择；缓冲溢出或序列错误通过重连和完整快照恢复。
+Node 在 SQLite 的 `node_groups` 行中加密保存根凭据与私有 context。删除会清除这些密文，保留名称、版本和 owner 指纹。重建须由同一 owner 使用当前允许的凭据对和 tombstone 版本。若版本过期，Group 变更和同一事务内的密钥续租一并回滚。可信续租可以延长原凭据对的绝对到期时间，永久凭据继续有效，活动 Group 的 manifest-root 绑定保持固定。单独调用 `AddKeyPair` 会替换到期时间。
+
+Context 支持 `templateID`、`sandbox_config`、`image_repo`、`registry_auth`、`target_port`、`project_id` 和 `metadata`。Group 无默认模板时可省略 `templateID` 或传 null。非空 `sandbox_config` 必须配默认模板。Build 可以在无默认模板时使用 `image_repo` 和已解析的 `registry_auth`。Node 会拒绝显式空字符串或非法模板、未知或重复字段，以及仅供请求使用的放置约束。HTTP PUT 请求体最多 1 MiB，1 MiB 的 NodeLink 帧为 envelope 预留 8 KiB；提交前，生成的 support 还需满足共享记录的大小上限。
 
 本地业务文件仅通过显式命令导入：
 
@@ -580,6 +579,21 @@ node-ctl group apply --socket /run/sandbox/node-ctl.socket -f /etc/sandbox/group
 ```
 
 命令从 `E2B_API_KEY` 读取凭据，经同一 UDS `/groups` 接口提交单文件或目录中按名称排序的普通 `.json` 文件。文件包含 `group`、`context` 对象和可选 `expected_version`。未给版本时只 GET 一次，再 CAS 一次；删除后的 Group 使用授权返回的 tombstone 版本。冲突直接报告，不重新读版本抢回更新。目录逐项提交，失败指出对应文件且不回滚成功项；不隐式安装根密钥，不 watch，也不按缺项 prune。
+
+<a id="group-support-publication"></a>
+
+### Registry 如何发布 Group support
+
+Group 变更在提交时推进 Node SQLite 的全局 Group 目录序号。归一化 context 和 ManifestKey 载体相同时，单独为原凭据对续租会保留 Group 版本。Node 在同一快照读取目录序号与 support 行，每行投影 Group 版本、可选默认模板以及按鉴权引用区分的路由信息。私有 Group context 保存在 Node。
+
+Registry 将全量报告绑定到原 Node 注册、同步 ID、序号和总条数。Registry 检查每批偏移，每批最多 128 行、128 个鉴权条目，行数据编码后最多 256 KiB。某批提交结果未知时，调用方重试须使用相同身份、偏移与内容。Registry 每次写事务都重新核验注册，分批清理不再上报的 support 后才发布目录。反向索引、鉴权引用、support 行和进度一并提交。重连、序号缺口或订阅缓冲溢出会触发新快照。
+
+选点在同一次读取中核对 Group 行、稳定的发布标记和当前 Node 注册。增量更新推进独立游标，其他 Group 的变化不会改写选中行或发布标记。Registry 分别为 support 行和 Sandbox/Build 所有权保留鉴权引用。生命周期事务同步保留或释放对应的对象引用。Registry 通过有界、可串行化的前缀检查确认最后一条引用消失后才回收材料。Node 回收在原 claim 下完成有界清理，保护新注册及已有对象仍在使用的凭据。
+
+<a id="placement-responsibilities"></a>
+<a id="placer-placement"></a>
+<a id="placer-placesandbox"></a>
+<a id="placer-placebuild"></a>
 
 ### Registry 选择和请求输入
 
@@ -590,6 +604,8 @@ Create 可传规范的显式 `templateID`，省略/null 则使用目标 Group �
 Registry 有界扫描已正式发布的 Group 支持，校验完整 API-key MAC，再过滤 Node 存活、draining/zone、请求 selector、runtime 兼容性和 Build 准入容量。对不同候选采样后按负载选择；intent 事务再次检查选定 publication、原注册代次和相关 Node 条件。`placement.candidates`、`placement.zone_admit_max` 属于 Registry 配置。
 
 有效的历史无注解 SNP 继续可用。带注解的 SNP 额外要求同一 Node 的 runtime label 同时匹配 bundle basename 和声明 digest。非法注解直接失败，不剥离注解或回退。调度不读取 artifact，也不猜测宿主默认 runtime。对于 opaque migration token，由目标 Node 解密并校验实际恢复模板；Registry 不用 Group 默认值或历史 initial template 推断其 runtime 要求。
+
+<a id="cluster-selection-diagnostics"></a>
 
 ### Runtime 目录与选点诊断
 
@@ -621,11 +637,22 @@ cluster:
 
 退出码零表示已认证的观测成功；`published`、`group_version`、`eligible` 应分别检查。`storage_readable:true` 只覆盖本次元数据/鉴权读取，不认证数据库 HA 或未来写入。`eligible` 检查该 Node 对默认/显式模板 Create 的前置条件，不包含请求 selector。`registration.fence` 是不透明比较 token，不是时间或凭据。实际工作使用逐对象 status 和原生 resource 工具诊断；不要把私有 Group read 内容写入共享日志。
 
-### 受理、恢复与交付顺序
+### Node 命令投递与恢复
 
 Intent 绑定稳定逻辑 ID 和明确的 Node 本地 generation。超时、丢失 ACK、普通 400/409/429、NotFound、报告中缺失，都不能证明未执行；清理责任保留到权威对象事实或现有回收规则解决。迟到失败不能倒退新事实。只有 Node 初始准入、复制输入和 core 副作用之前产生的结构化 `GroupVersionConflict`，才可通过原注册及精确 intent 的原子检查撤销这次新投递。冲突返回调用方，Registry 不隐式重试隐藏它。不增加持久执行日志，也不承诺 exactly-once。
 
-先发布并交付实际可用的 reader SDK、工具及二进制，再允许 producer 输出带注解的引用。RouteLink v2 分离控制和数据投影，不把不兼容的旧 peer 当成兼容客户端。部署时应先完成消费端和协议升级，再启用新 writer。
+RouteLink v2 要求通信双方支持独立的控制和数据投影。滚动升级时先升级读取端，再启用生成带注解引用的写入端。快照读取要求见[快照 runtime 兼容性](sandbox-lifecycle_zh.md#snapshot-runtime-compatibility)。
+
+<a id="placer-responsibilities"></a>
+<a id="placer-principles"></a>
+<a id="placer-provider--importer"></a>
+<a id="placer-import-reconciliation"></a>
+<a id="placer-source-owner-selection"></a>
+<a id="placer-page-processing"></a>
+<a id="placer-selector-patch-refresh"></a>
+<a id="placer-key-distribution"></a>
+<a id="provider-import-boundary"></a>
+<a id="importsource"></a>
 
 ### Placer 导入与显式 apply
 
@@ -639,20 +666,6 @@ Ready importer 经 Registry 竞争有界、带 fence 的 source lease。页内�
 
 响应丢失后保留原定义、expected version 和绝对 key 到期时间。后续读到相同 context 只能证明 context 当前状态，不能证明 key 续租成功；只有对应的正向 Node ACK 才确认续租。未知写使用原条件重试；版本已变化则报告冲突，不自动重选版本。内存缓存有上限，可淘汰已确认的优化项，不能为新写丢弃未决写。来源移除或目标集合缩小不会隐式删除 Group；删除需要显式 Node 操作。
 
-<a id="placement-responsibilities"></a>
-<a id="placer-responsibilities"></a>
-<a id="placer-principles"></a>
-<a id="placer-provider--importer"></a>
-<a id="placer-import-reconciliation"></a>
-<a id="placer-source-owner-selection"></a>
-<a id="placer-page-processing"></a>
-<a id="placer-selector-patch-refresh"></a>
-<a id="placer-placement"></a>
-<a id="placer-registry-selection-of-a-placer"></a>
-<a id="placer-placesandbox"></a>
-<a id="placer-placebuild"></a>
-<a id="placer-key-distribution"></a>
-<a id="provider-import-boundary"></a>
 <a id="configuration"></a>
 
 ## 角色配置与节点接入
@@ -1119,15 +1132,15 @@ Registry 将其适配到既有 node_list 协议：reset、初始条目、bookmar
 
 #### 规模与时延边界
 
-千万级 sandbox 的设计目标不等于为每个 sandbox 分配 watch、Registry 副本或 cache entry。Router 热路径使用有界 cache 并直连 node；元数据写入只访问受影响的身份、精确索引与归属；列表及 reaping 使用分页。高频 node usage 不进入低频目录。
+Router 热路径使用有界 cache 并直连 node；元数据写入只访问受影响的身份、精确索引与归属；列表及 reaping 使用分页。高频 node usage 不进入低频目录。
 
-持久事务时延仍在冷 Reserve/注册路径中。性能比较必须对齐 workload、并发、数据量及持久化条件；旧内存/no-WAL 基线不能作为相同持久性下的时延承诺。接口、native ABI 与正确性测试通过，不等于已经达到千万对象容量或 p99 SLO；这些需要交付负载实测。
+冷 Reserve 和注册请求的时延包含持久事务耗时。容量规划时使用部署的后端与持久化设置，并采用预期并发和数据规模测量。
 
 <a id="registry-gc"></a>
 
 #### 删除与清理
 
-数据库负责物理空间回收；领域删除仍使用完整 expected version 和精确归属。Node terminal retention 与有界、claim-fenced reaping 决定业务记录删除。共享层保留删除后的修订单元防止 ABA，不能按任意 TTL 清除；详见[修订保留与历史边界](cluster-storage.md#shared-implementation-and-engine-contract)。
+数据库负责物理空间回收；领域删除仍使用完整 expected version 和精确归属。Node terminal retention 与有界、claim-fenced reaping 决定业务记录删除。共享层保留删除后的修订单元防止 ABA，不能按任意 TTL 清除；详见[修订保留与历史边界](cluster-storage_zh.md#storage-engine-contract)。
 
 <a id="registry-membership-changes"></a>
 
@@ -1642,6 +1655,8 @@ command digest、Ack/result 或临时去重状态.
 
 <a id="placer-discovery"></a>
 
+<a id="placer-registry-selection-of-a-placer"></a>
+
 #### placer 发现
 
 ```text
@@ -1655,8 +1670,6 @@ ready placer view from memberlist meta
 ```
 
 Memberlist 提供 source lease 的 ready importer 候选，不参与 Create/Build 请求路径。Source 分页、lease fence 和有条件 Node 命令遵循 [Group 导入](#groups-and-placement)；不再暴露 Place、verify-key 或 selector-patch 入口。
-
-<a id="importsource"></a>
 
 <a id="router-boundary"></a>
 
@@ -1760,8 +1773,7 @@ value:
 `target_port`.`target_port>0` 表示强制端口:请求未显式带端口时使用它;请求显式
 端口与它不一致时拒绝 400.所有来源都缺失时,legacy 拒绝 400,
 Router 不默认 49983.`exec` 是无端口逻辑服务;请求可以携带 port,
-但 Router 不用它选择 backend,缺失 port 也不拒绝.其它显式 service 的 port 合同
-属于 #63 边界.
+但 Router 会独立于该端口选择 exec 后端。
 
 <a id="router-in-flight-requests"></a>
 
@@ -1948,44 +1960,11 @@ Group 输入和租户根凭据由其管理入口/导入源保留。Node 数据�
 
 <a id="registry-cluster-stub-e2e"></a>
 
-### 集群 stub e2e
+### 验证集群连接与故障恢复
 
-`node-stub-ctl` 是本仓 cluster e2e 节点桩。它使用真实 node_link 协议接入 registry,一个进程可模拟多个
-node,但不启动 microVM.每个进程使用彼此不同的 admin,API 和 Data listener;ready JSON 返回
-`admin`,`api`,`data`,每个 node 注册 APIEndpoint 与 DataEndpoint.除 microVM/应用进程外,它模拟节点控制面行为:
+在匹配的源码工作区执行 `REQUIRE_CLUSTER_STUB=1 bash test/source/cluster_stub.sh`，可以通过真实 Registry 和 Router 检查注册、命令传递及重连续报。每个 `node-stub-ctl` 进程可模拟多个 Node，分别暴露 admin、API 和 data 三个 listener。用 `restart-link` 检查重连，`reboot-empty` 会清空模拟状态。默认使用隔离的 FDB，设 `CLUSTER_STUB_BACKEND=sqlite` 可运行单 Registry 配置；PostgreSQL 需要 `CLUSTER_STUB_BACKEND=postgres` 和指向隔离测试库的 `STORAGE_TEST_POSTGRES_DSN`。
 
-- 注册 node、心跳、drain、水位和 build 预算。
-- 接收 `key_put/key_drop/create/connect/exec_session/delete/build_register` 命令并返回 ack.
-- 按 sandbox 行为配置发布 READY/dead route event。
-- 发布 Build full snapshot、BuildUpsert 与 BuildDelete；可在重连时用空 snapshot 收敛丢失的 Delete。
-- admin listener 只提供 node-stub-ctl 管理查询;API listener 只模拟 conductor control API;
-  Data listener 只模拟 ordinary data,CONNECT 与 exec.
-- 支持 `restart-link`、`reboot-empty`、`crash/start` 等节点动作。
-
-源码 stub 集成使用 `REQUIRE_CLUSTER_STUB=1 bash test/source/cluster_stub.sh`，
-也由必需的 `make test-source` 执行。它使用所选源码工作区，启动真实控制面进程而不启动
-MicroVM。默认使用隔离 FDB；`CLUSTER_STUB_BACKEND=sqlite|postgres` 选择其他真实后端。必需 source gate 执行各后端支持的拓扑矩阵，并在 PostgreSQL 事务/repository 契约前明确创建测试库，不能因 DSN 缺失而静默漏测。准备后的产品 E2E 使用[统一公开 runner 和独立用例](../CONTRIBUTING_zh.md#node-validation)。
-`test/source/cluster_stub.sh` 覆盖 N=1 registry、多 registry、membership joint/old_grace cutover、group
-import、key 分发、显式 create/Reserve、稳定 SandboxID 的 CmdConnect、SandboxID 与 NodeSandboxID
-转换,control/build 命中 API listener,data/exec 命中 Data listener,ExecSession Reserve/CmdExecSession 签发,
-`service=exec` KAT 拒绝/双层校验与第二跳 buffered tunnel,route cache,BuildRegister,
-孤儿 route 清理、Build Delete 丢失后的 reconnect full-sync 收敛和节点清空收敛。
-桩的 `reboot-empty` 故意清空模拟状态，不是实际 conductor 启动删除 durable SQLite row 的证明。
-
-常规 prepared-product 用例分别覆盖：
-
-| 用例 | 真实路径 |
-|---|---|
-| `orchestrator.cluster-lifecycle.sh` | FDB + Placer 生命周期/Build、Router 重启与保留状态 |
-| `orchestrator.cluster-lifecycle-sqlite.sh` | 一个 SQLite Registry + 两个 Node，无 Placer；直接 root/Group apply、CRUD/CAS/tombstone/重建、Registry 重启与 VM 生命周期 |
-| `orchestrator.cluster-lifecycle-postgres.sh` | 三个 PostgreSQL Registry + 两个 Node，执行同一直接 Group 与 VM 验收 |
-| `orchestrator.cluster-recovery.sh` | 三个 FDB Registry；重启真实 redirect NodeLink owner，等待新发布后单次 Create/data/Delete |
-| `orchestrator.cluster-reset.sh` | dead 所有权保留、Reset/Wake 与精确父对象删除 |
-| `orchestrator.cluster-faults.sh` | 交付 NodeLink fault relay，验证真实执行中的模糊 ACK 和初始 Group version conflict |
-| `orchestrator.cluster-migration.sh` | 真实 VM migration/KMT 与迟到 source 清理 |
-| `orchestrator.cluster-legacy-runtime.sh` | 真实当前 capture 的无注解引用，以及不同的有效 runtime identity；验证选点和最终 Node 拒绝。这是引用兼容性，不声称旧 producer 来源。 |
-
-readiness 将 Node 已提交 Group revision 与同一当前 registration 的 Registry 完整发布对应；仅 key verification 不能开放门禁。owner 恢复用例先确认真实 redirect owner，再重启它；恢复 readiness 必须先于单次 Create。只读 guest health 轮询不授权重放有副作用操作。最终清理从 Registry 稳定身份追踪到实际 node-local generation。语法/helper/source gate 不能替代必需原生 KVM 运行；声明了 PostgreSQL 镜像或 fault relay 的用例必须获得相应 prepared 输入，缺少 helper 是失败，不是静默跳过覆盖的理由。
+验证运行中的 Sandbox、主机重启后的持久状态或迁移时，在真实 Node 上运行[贡献指南中的对应产品用例](../CONTRIBUTING_zh.md#node-validation)。复核 Group 恢复时，先将本地 revision 与当前注册已完成的 Registry 发布记录对齐，再发起 Create。
 
 <a id="router-reliability"></a>
 
@@ -2024,7 +2003,7 @@ Importer 故障会停止新维护和续租；Registry 仍可鉴权已有对象�
 
 ### Placer 性能
 
-Node view 和 source page 均有界。Import 遍历静态目标，不负责每个请求的调度。已确认 lease binding 是有界优化；未决写在协调完成前占用容量。Registry 对已发布支持采样执行 P2C，不调用 Placer 或读取 artifact。验收应在相同负载下对比 Registry 请求时延和导入/报告开销。
+Node view 和 source page 均有界。Import 遍历静态目标，不负责每个请求的调度。已确认 lease binding 是有界优化；未决写在协调完成前占用容量。Registry 对已发布支持采样执行 P2C，不调用 Placer 或读取 artifact。
 
 <a id="related-contracts"></a>
 

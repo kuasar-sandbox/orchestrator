@@ -6,8 +6,6 @@
 
 通过公共 Go API 构建自定义 Conductor、Proxy 或 Telemetry 应用。静态 bootstrap/配置、对象源、生命周期 Hook 与请求 wrapper 是不同扩展边界。先运行完整示例，再阅读实现边界的契约。
 
-Create 身份在 Hook 前已选定，`SandboxOperation.SandboxID` 不可变；把 `kuasar-sandbox.identity` 重新加入已清理的可变 metadata 会被拒绝。完整契约见 [Node Create 身份](sandbox-lifecycle_zh.md#create-identity)。
-
 Conductor、独立 Proxy 和 Telemetry 支持静态链接的运行期扩展，使部署能在进程内集成而不必长期维护 fork。扩展是编入 xconductor、xproxy 或 xtelemetry 的受信代码，共享 core 的地址空间、UID、生命周期、文件系统及网络权限。API 组织 ownership 与并发，不构成安全沙箱。
 
 每个 Conductor/Telemetry/Proxy master 进程持有一个扩展对象，每个 Proxy worker epoch 新建一个对象。框架不在运行期发现或加载插件，不维护扩展 registry，不设 priority、DI container 或 URL namespace。私有项目可在各角色单一对象后自行组合模块。
@@ -20,14 +18,15 @@ Conductor、独立 Proxy 和 Telemetry 支持静态链接的运行期扩展，�
 
 按部署使用的同一 orchestrator revision 构建并运行对应示例。安装受保护的 executable，通过角色配置选择它，验证完整配置，并继续使用 `node-ctl <role> serve` 启动。自定义二进制参与这一 bootstrap，不是另外手工启动的替代 CLI。启动后同时验证普通客户端流程及定制行为。
 
-
 <a id="examples"></a>
 
 ## 可运行示例
 
-- [Conductor](../examples/custom-conductor/README_zh.md)
-- [Proxy](../examples/custom-proxy/README_zh.md)
-- [Telemetry](../examples/custom-telemetry/README_zh.md)
+| 示例和构建步骤 | 角色配置中的可执行文件路径 | 扩展的执行时机 |
+| --- | --- | --- |
+| [Conductor](../examples/custom-conductor/README_zh.md) | `paths.conductor_executable` | 在服务启动时提供配置和材料，按操作运行生命周期 Hook |
+| [Proxy](../examples/custom-proxy/README_zh.md) | `paths.proxy_executable` | 在 master 集成路由源，在各 worker 处理请求 |
+| [Telemetry](../examples/custom-telemetry/README_zh.md) | `paths.telemetry_executable` | 在启动时注册 Collector 组件或查询扩展 |
 
 <a id="component-bootstrap-and-process-local-material"></a>
 
@@ -513,6 +512,8 @@ Core 先订阅，再查询 SQLite 快照，避免修改永久落入 snapshot/liv
 <a id="conductor-lifecycle-hooks"></a>
 
 ## Conductor 生命周期 Hook
+
+Create 身份在 Hook 前已选定，`SandboxOperation.SandboxID` 不可变；把 `kuasar-sandbox.identity` 重新加入已清理的可变 metadata 会被拒绝。完整契约见 [Node Create 身份](sandbox-lifecycle_zh.md#create-identity)。
 
 扩展可在公共的、按操作区分的副本上实现以下一个或两个准入回调：
 

@@ -22,11 +22,6 @@ Use this contract to create, inspect, pause, resume, reset, delete, export and i
 For a `dead` sandbox with useful data, inspect the execution result and [Reset/retention choices](#reset-and-retention) before Delete. Reset creates a cold-startable paused E; it does not restore the failed process's memory.
 
 <a id="reading-path"></a>
-
-## Reading the lifecycle
-
-For API use, read the operation table and identity rules, then the capture/resume and export/import sections. `running`, `starting`, `pausing`, `paused`, `dead` and `deleting` are distinct management states. Successful Create/Connect acceptance can precede runtime readiness. A memoryless pause retains disk artifact E; resume with `memory=false` cold-starts from E. A dead Sandbox retains its data until explicit Delete or `sandbox.dead_ttl` drives final deletion; `autoReset` is a separate policy, defined below. Implementation ownership and launch preparation follow the public contracts.
-
 <a id="public-api"></a>
 
 ## e2b API contract
@@ -62,7 +57,7 @@ sets the deadline to now. Create retains its nonpositive-value node-default
 selection; the resolved timeout and any Hook replacement must also fit the upper
 bound before Sandbox admission.
 
-Compatibility is bounded by the upstream API/SDK versions and actual tests. The upstream [Create](https://docs.e2b.dev/api-reference/sandboxes/create-sandbox), [Pause](https://docs.e2b.dev/api-reference/sandboxes/pause-sandbox) and [Connect](https://docs.e2b.dev/api-reference/sandboxes/connect-to-sandbox) references checked on 2026-09-07 document autoPauseMemory and memory selection, including Connect memory=false. Thus the field is not exclusively a Kuasar extension. Kuasar's nil→source-dependent auto behavior and its existing authorized-traffic Wake of both E and S are specific local semantics; upstream documents restrictions on traffic-triggered resume of filesystem-only snapshots. Kuasar does not claim the complete E2B autoResume policy.
+The E2B [Create](https://docs.e2b.dev/api-reference/sandboxes/create-sandbox), [Pause](https://docs.e2b.dev/api-reference/sandboxes/pause-sandbox) and [Connect](https://docs.e2b.dev/api-reference/sandboxes/connect-to-sandbox) APIs describe TTL capture and explicit memory selection. On Kuasar, Connect without a memory preference uses the paused source, and authorized traffic can wake either E or S. Upstream restricts traffic-triggered resume for filesystem-only snapshots.
 
 Create templateID accepts a persistent ID ([Template IDs and artifact authority](node-build.md#artifact-identity)), registration-time transient ID, or a ready Build's name/alias. The latter two resolve to persistent ID before the common path. envdVersion is `0.6.1` for e2b and compatibility stub `0.1.0` for bare (SDKs require at least 0.1.0). Bare has no envd or Envd/Traffic tokens. Both profiles return a separate forwardAccessToken signed at creation and persisted with the Sandbox.
 
@@ -70,7 +65,7 @@ Create preserves the existing response body without adding state; response/cache
 
 Every successful standalone Connect, including Running, Starting and imported targets, waits for the current Proxy registrations to apply the preceding route updates and acknowledge an ordered barrier. It does not wait for runtime or envd readiness; the first data request can park on Starting. The existing park timeout, caller cancellation and node shutdown bound this wait. A route-barrier failure returns 503 without undoing timeout updates or resume acceptance that already committed; accepted launch work continues independently. This response fence does not change the cluster CmdConnect acceptance/ownership protocol.
 
-An explicit deadline intent on paused/starting survives a failed resume back to paused within one conductor process, and is consumed only after exact-run commit to running. V1 has no persistent intent discriminator. Reconcile can infer an interrupted starting resume and conservatively restore intent in that process, preventing a following ordinary Wake/Connect from overwriting it with node defaults. If it had already returned to paused before another conductor restart, the database cannot distinguish that intent from ordinary paused/default-rearm state. Exact preservation across multiple restarts needs the separately approved schema work in #139; #135 does not hide it in an implicit encoding or sidecar.
+An explicit deadline intent on paused/starting survives a failed resume back to paused within one conductor process, and is consumed only after exact-run commit to running. V1 has no persistent intent discriminator. Reconcile can infer an interrupted starting resume and conservatively restore intent in that process, preventing a following ordinary Wake/Connect from overwriting it with node defaults. If it had already returned to paused before another conductor restart, the database cannot distinguish that intent from ordinary paused/default-rearm state.
 
 The complete Exec session request, CEL conditions, credentials and failure semantics are defined in [access and proxy](node-proxy.md#exec-session-api).
 
@@ -241,6 +236,8 @@ Synchronous Create performs request validation and pure parsing, selects the req
 
 The cold-image background path retains its single-stage fast path: prepare resources/network/YAML, then allocate a RunID from the runner pool. Artifact launch first creates directories and binds `ready.sock`; the pool commit callback binds an exact RunID with `starting AND run_id=''` CAS. The assigned parent immediately connects readiness and obtains bootstrap using its already-locked RunID pidfile. After authentication, ManifestKey overrides its environment. Based on E/S kind and LaunchMode, the task opens the root, selects PreparedSource and submits a non-secret capacity/network/ref-closure summary. The sole launch worker then resolves resources/network, attaches networking, persists ownership with `starting AND run_id=<exact>` CAS, writes root-credential-free YAML and returns the final LaunchSpec. The resident runner appends its retained ref-locations and starts `sandbox-ctl run` as a direct child. While the parent waits for that child, conductor independently consumes the strict runtime readiness wire, performs e2b `POST /init` for environment/default user and commits `running` with an exact-RunID CAS before opening traffic. Only when the child later exits does the parent's single Wait return and its bounded result report begin.
 
+<a id="workspace-storage"></a>
+
 ## Workspace storage
 
 A workspace gives one named data disk one or more paths inside the guest. An application can write to these paths, pause sandbox A and pass the disk to sandbox B. B can use different guest paths. Each consumer gets its own writable layer.
@@ -360,15 +357,18 @@ The list reports `unattached` for an empty slot, `attaching` while the conductor
 
 ## Capture and Pause
 
-Create autoPauseMemory has tri-state parsing:
+Call `POST /sandboxes/{id}/pause` on a running Sandbox. Choose the request body according to the state you want to recover.
 
-```text
-omitted/null -> true
-true         -> true
-false        -> false
-```
+| Goal | Example body | Outcome |
+|---|---|---|
+| Freeze the process and resume from memory | `{}` | Saves Snapshot S and its paired disk E. |
+| Save disks for a cold start | `{"memory":false}` | Saves E only. |
+| Retain this capture for separate export or deletion | `{"checkpoint":true}` | Registers the capture within quota and returns its `checkpointID`. Can be combined with `"memory":false`. |
+| Check online Proxy traffic before pausing | `{"ifIdle":true}` | If a participating Proxy reports activity, Pause returns 409 and the Sandbox keeps running. |
 
-The independent durable auto_pause_memory field selects TTL CaptureKind only; it does not enter checkpoint namespace or snapshot.cfg. Standalone and cluster share a typed chain: public Router → route-link reserve → Registry reservation → node-link command → node CreateReq → Sandbox row, without metadata tunneling.
+Omitted, null or true `memory` selects S on explicit Pause. Only snapshot capture accepts `merge_ref` and `drop_caches`. For a disk Pause, the presence of `checkpoint_merge_ref` or `checkpoint_drop_caches` in the body or either corresponding checkpoint Header field returns 400, even for explicit null. Set `max_checkpoints` at Create.
+
+**Expiry and idle pause.** Create's `autoPauseMemory` selects the TTL capture: omitted, null or true selects S, and false selects E. This policy is stored on the Sandbox independently of explicit Pause.
 
 Create `idleTimeout` is a nullable instance policy, in integer seconds. Omission
 or `null` disables it; `0` schedules immediately after a trusted idle observation;
@@ -410,17 +410,11 @@ a retained checkpoint, or acquire resource recovery responsibility. A running
 Sandbox with `ResourceObligation` is deferred until that responsibility converges,
 then receives a fresh idle interval. TTL, resource pressure and explicit Pause
 retain their own behavior. Upgrade Conductor, Proxy and cluster peers together
-(routesync v11) before enabling this policy. Migration tokens with non-null
+with [matching routesync versions](node-proxy.md#route-synchronization) before enabling this policy. Migration tokens with non-null
 `idleTimeout` require a receiver that supports the field; omitted/null policy
 keeps the existing token shape.
 
-Explicit Pause body may be empty or:
-
-```json
-{"memory":false}
-```
-
-Omitted/null/true memory selects CaptureSnapshot; false selects CaptureSandbox. Explicit Pause always defaults to S independently of autoPauseMemory. Thus Create(autoPauseMemory=false) plus Pause({}) captures S, while TTL captures E. SnapshotPolicy alone owns checkpoint_merge_ref/drop_caches. With memory=false, presence of either field, even with a null value, returns 400 before freeze/capture/lifecycle side effects. Explicit merge_ref/drop_caches fields in the Pause Header have the same restriction. Pause and Build checkpoint inputs permit only `merge_ref`/`drop_caches`. The quota `max_checkpoints` is Create-only, and `memory` is never a checkpoint namespace field.
+<a id="checkpoint-memory-saving"></a>
 
 ### Checkpoint memory saving
 
@@ -688,82 +682,7 @@ first working set together with Open time. Retained versions can increase space
 and shared-write cost; ordinary active-DIFF export still traverses its index.
 Storage-layer measurements alone are not platform pause/resume measurements.
 
-For platform validation, the public `orchestrator.checkpoint.sh` case requires
-named versions, same-directory DIFF reuse, correct guest data across memory/cold
-resume and portable publication, export-time retention, and actual allocated-byte
-reclamation after release. It allows bounded background-GC grace; `List=[]` alone
-does not satisfy reclamation. Its Build stages must use single-layer disks, managed business
-launches must enable Checkpoint, and the final template capture remains ordinary.
-
-For an optional comparison, prepare independent baseline-copy and candidate
-workspaces through the central E2E preparation process, both including the current
-`orchestrator.checkpoint.sh` dependencies/helpers. Select the baseline `node-ctl`
-from its own source and the candidate from its source; keep sandboxer, other
-products, execute image, architecture and host resources identical. From the
-orchestrator repository, run sequentially with fresh output directories:
-
-```sh
-sudo python3 test/perf/run_checkpoint_platform.py --workspace /path/to/baseline-prepared \
-  --mode baseline-copy --sizes 0,1 --out /path/to/baseline-observations
-sudo python3 test/perf/run_checkpoint_platform.py --workspace /path/to/candidate-prepared \
-  --mode checkpoint --sizes 0,1 --out /path/to/candidate-observations
-```
-
-This separate measurement driver calls the prepared public `workspace.verify`,
-capability probe, `load_images` and `case_environment`, and verifies inputs again
-after execution. It changes no prepared product and has no host-product fallback;
-its result is not an E2E acceptance result. It records full prepared provenance,
-product SHA-256 values, image identity, actual argv and capture layouts. The
-baseline must omit Checkpoint startup/capture flags and metadata, while the
-candidate must use the new mode and distinct UUID v7 identities. Both modes publish
-through the same public UDS export API with a 1,200-second client budget; this
-avoids the older CLI's fixed 30-second timeout without changing its server.
-
-Both runs use the same Build request and filesystem capacity (the largest selected
-payload plus 2 GiB). The default samples are 0/1 GiB dense data and a 1 GiB sparse
-file with 64 MiB mapped payload; zero still includes guest/filesystem writes.
-`--sizes 10` explicitly selects a larger run after memory and free-space checks.
-The serial test configures the controller's startup factor to 0.8 so its 6 GiB
-Build fits developer hosts; production defaults and physical-memory detection
-are unchanged. Startup metadata and encryption can change template identity.
-
-Build preparation is timed separately from Create, Pause, hot/cold resume,
-publication and Create from a published template. Each restore verifies data,
-including after deleting the source. Full SHA-256 verification separately records
-cache preparation, hashing and host elapsed time, with a size-based bounded
-budget. After hashing, a separately timed guest
-sync/cache-drop fixes the file-cache condition before capture; normal Pause
-policy remains unchanged. Direct reads separately measure the first payload
-page and a 256-page working set after readiness. A second cold Pause has no
-explicit intervening payload write, although guest housekeeping can still write.
-These timings do not isolate internal Drain, index registration or DIFF Open.
-
-A fully initialized 128 MiB workload compares a real publisher retaining a fixed
-version with the same guest after publication, version release and observed
-physical reclamation. It performs sequential/random 4 KiB writes, 2 MiB hot-set
-writes, sector-aligned 512-byte partial-page writes and mixed reads/writes with
-`O_DIRECT|O_DSYNC`, QD1. Retained and released stages use different 64 MiB halves;
-the retained half alternates between rounds. Each half contains five disjoint
-12 MiB regions. Thus the released stage first overwrites previously untouched
-payload pages, rather than repeating writes to pages already privatized while
-retained. Recorded offsets distinguish this `fresh-v3` protocol from earlier
-same-address samples, which must not be pooled with it.
-
-Unsupported direct I/O fails explicitly. The default 1,024 operations per pattern
-retain raw syscall latency, read/write p50/p95/p99 and throughput. Throughput also
-includes deterministic buffer generation. Both states use the same relative
-address seed and different content to force writes. Retention always runs first;
-cache, index, allocator, ordering and background-GC effects remain, so this is not
-an isolated causal measurement of Delete. Use `--rounds 3` for repeated samples;
-`--skip-lifecycle` or `--skip-workloads` selects one group.
-
-`checkpoint-platform.jsonl` reports BaseDir/RunDir and DIFF allocation separately.
-Workload observations sample runtime-unit RSS/cgroup memory and `/proc/PID/io`/
-cgroup `io.stat` every 250 ms, retaining counter resets and before/after deltas.
-The sampled memory maximum is not a process peak. Shared caches, Store output
-and the node daemon are outside these scopes. Short workload I/O deltas are not
-a physical-media write-amplification ratio. Report source revisions, filesystem,
-cache conditions, raw samples and these limits with any comparison.
+Background garbage collection can continue after the checkpoint name disappears. Check the allocated bytes of the DIFF files to confirm disk space reclamation.
 
 <a id="managed-checkpoint-history-and-selective-cleanup"></a>
 
@@ -893,7 +812,7 @@ and terminal retention. A graph validation error prevents version deletion.
 
 ## Resume admission, Connect and Wake
 
-Connect accepts a bounded strict JSON object with timeout and optional bool/null memory. The upstream Connect reference checked on 2026-09-07 also exposes memory; Kuasar's exact source-dependent rules below define local behavior rather than claiming complete upstream policy equivalence. Omitted/null maps to ResumeAuto, true to ResumeMemory, false to ResumeCold:
+Connect accepts a bounded strict JSON object with timeout and optional bool/null memory. Omitted/null maps to ResumeAuto, true to ResumeMemory, false to ResumeCold:
 
 | Paused source | Request | LaunchMode | sandbox-ctl |
 |---|---|---|---|
@@ -1154,6 +1073,30 @@ under a different node-local ID.
 
 Standalone import defaults to source NodeSandboxID; an explicit target changes only local ID while retaining StableID/service credentials. Atomic insert-only conflicts with 409. Connect can synchronously import a missing target from X-Kuasar-Migration-Token; existing targets ignore it. Paused routes project only kind-independent artifact_location local/remote for trusted migration consumers. Proxy does not inspect artifact kind; migration tokens are sensitive Sandbox credentials and never route-broadcast.
 
+<a id="snapshot-runtime-compatibility"></a>
+
+### Selecting a compatible runtime for a Snapshot template
+
+SNP templates use the existing `<profile>-<kind>-<base64url(ref)>` encoding.
+A snapshot reference may end with `@runtime:<basename>:digest:<64-lowercase-hex>`.
+Registry matches that name and digest against the Node's advertised
+[runtime inventory](cluster.md#cluster-selection-diagnostics). IMG and SBX have no such declaration.
+Legacy SNP references without a declaration skip this filter and still undergo the
+Node's runtime checks at restore. Parsers reject malformed declarations.
+
+Capture returns an annotated reference in the `snapshot --json` result when the
+C0 runtime basename is representable. Otherwise it preserves the unannotated
+reference and C0 runtime identity. Build, publication, export and restore carry
+the full reference. The base reference is limited to 256 bytes, the basename to
+255 and the declaration suffix to 336. The complete reference can reach 592 bytes
+and the encoded TemplateID can reach 799 bytes.
+
+Upgrade readers before enabling producers that emit annotated references. To
+advertise different filenames, extend the default `cluster.runtime_bundle.glob`
+of `["*.bundle"]` with patterns such as `"*.bundle-*"` or `"*.erofs"`. The Node
+inspects matching Bundles before advertising them. Single-node execution and
+restore-time digest validation are independent of these discovery patterns.
+
 <a id="import-selection"></a>
 
 ### Import selection and runtime compatibility
@@ -1173,7 +1116,7 @@ The platform adds runtime admission at exactly two entries: fresh Create from an
 
 Import selecting S uses an internal four-second admission context, or the caller's earlier deadline, for the metadata/helper check and passes it to insertion. Normal helper output drains within that context; cancellation closes the parent pipe endpoints, with a separate 250 ms bound on process cancellation cleanup. The existing same-sandbox lifecycle fence does not support cancellation, so waiting for that lock can exceed the admission budget. Import checks the context again after acquiring it and rejects an expired insertion. A failed or timed-out metadata check inserts no row. The budget is therefore not a hard deadline for the entire Import request, a user option or sandbox TTL; fresh snp Create keeps its existing task deadline. These checks do not add component-aware scheduling.
 
-The token remains KMT V1. `RuntimeDigest` still means the whole-file SHA-256 of the node's default runtime when the token is minted, but Import no longer compares it with the target default file. Minting a migration token during Export therefore still needs that default runtime file and retains its hashing cost. Old receivers can parse V1 but retain their old compatibility rules. Upgrade the receiving Conductor and matching tools before relying on Import memory selection: older HTTP handlers can silently ignore the unknown `memory:false` field. See [the upgrade compatibility proposal](https://github.com/kuasar-sandbox/orchestrator/issues/519).
+The token remains KMT V1. `RuntimeDigest` still means the whole-file SHA-256 of the node's default runtime when the token is minted, but Import no longer compares it with the target default file. Minting a migration token during Export therefore still needs that default runtime file and retains its hashing cost. Old receivers can parse V1 but retain their old compatibility rules. Upgrade the receiving Conductor and matching tools before relying on Import memory selection: older HTTP handlers can silently ignore the unknown `memory:false` field.
 
 Running means runtime readiness and mandatory e2b /init, not application-port health. Generic backend health/dial retry is separate work. Cluster Create/Connect reuse node primitives. Secrets-only CONNECT import remains standalone-only; node-link carries no MMDS route-value plaintext.
 
@@ -1189,7 +1132,7 @@ node-ctl import-sandbox <token> [--memory=true|false] [--socket S]
 ```
 
 - `--timeout` bounds the complete export request (default `20m`, positive Go duration). Publication materializes disk contents and can exceed short administrative deadlines. A timeout cancels this client request; it is not proof that an already accepted server operation rolled back. Check the source/result before retrying.
-- `export-sandbox <sid>` prints one opaque `kmt1.` migration token. By default, success means the valid result is ready and source deletion is durably accepted; physical cleanup may finish after the response; `--keep-source` retains it paused with its original ResumeSource and local checkpoint — the source resumes from exactly where it would have resumed without the export (#336).
+- `export-sandbox <sid>` prints one opaque `kmt1.` migration token. By default, success means the valid result is ready and source deletion is durably accepted; physical cleanup may finish after the response; `--keep-source` retains it paused with its original ResumeSource and local checkpoint — the source resumes from exactly where it would have resumed without the export.
 - `export-sandbox <sid> --to-template` publishes paused E or S and prints persistent `sbx`/`snp` templateID for fan-out. Source retention is identical: `--keep-source` retains it; omission accepts its deletion with the same eventual cleanup semantics.
 - Resume remains allowed during local-artifact upload. If Resume wins first, KMT Export cancels upload and returns 409, whereas Template Export continues and returns templateID. Both abandon the source finalizer without updating/deleting source or local artifact.
 - `import-sandbox <token>` defaults to source NodeSandboxID, inserts a paused row without overwriting and prints SID; an existing target, including a source still in `deleting`, returns 409. Reusing the same node-local ID requires cleanup to finish; import does not wait for it. API body may choose another node-local `sandboxID`, retaining logical authentication identity and service credentials. A subsequent Connect accepts asynchronous resume.
@@ -1530,11 +1473,3 @@ non-204 remain terminal. Cleanup stops the exact runner, confirms inactive, then
 detaches/removes resources. Positive app_start or explicit PingFatal policy opts
 into bounded termination; default PingFatalThreshold stays zero. See the
 [conductor example](../deploy/conductor.example.yaml).
-
-The prepared [launch recovery case](../test/e2e/cases/orchestrator.launch-recovery.sh)
-observes actual Manifest Get failures for more than 60 seconds on image, E and S
-startup paths. It compares SID, RunID, exact runner/process identities and network
-ownership, checks one runtime spawn, and deletes a still-blocked accepted attempt.
-E/S preparation precedes VM creation; the Sandboxer recovery case separately
-proves VM survival across post-ACK and ordinary-read failures. Record the actual
-selected SDK and Guest Bundle, not just a successful local relative replace build.

@@ -8,9 +8,11 @@ Node owns private Group context; Registry authenticates and selects from publish
 support. Router and the optional Placer use Registry protocols and do not open
 the database. Start with the [minimum two-node cluster](cluster.md#minimum-cluster).
 
+[Choose a backend](#storage-backend-choice) · [Upgrade or restore Registry](#storage-restore-boundary) · [Look up transaction and revision semantics](#storage-engine-contract) · [Check size and observation limits](#storage-bounds)
+
 <a id="storage-backend-choice"></a>
 
-## Configuration and deployment
+## Choose and configure a backend
 
 Choose a backend before first startup:
 
@@ -78,8 +80,9 @@ runtime. `make build-cluster-native` / `run-cluster-ctl` remain its supported
 build/launch path. Selecting FDB in a pure-Go build fails with an explicit error.
 
 <a id="storage-restore-boundary"></a>
+<a id="schema-and-upgrade-boundary"></a>
 
-## Schema and upgrade boundary
+## Upgrade or restore Registry
 
 This is record schema v2. SQL uses the private `kuasar_storage_v2` KV table with
 a namespace hash; FDB uses the configured namespace plus private record keys.
@@ -87,30 +90,23 @@ When `storage.namespace` is omitted, it defaults to
 `foundationdb.prefix + "records-v2/"`. With the default legacy prefix this is
 `kuasar-sandbox/cluster/records-v2/`.
 
-There is no automatic in-place conversion of the prior experimental FDB schema.
-Do not point the new codec at old record bytes or treat an empty new namespace
-as a migrated database. There is no supported execution-state export/import API
-and no tool that rebuilds Registry ownership from Node databases, route events,
-Group definitions or portable snapshots. Do not fabricate old SID/Node/ready rows.
+### Rebuild from the experimental FDB schema
 
-For disposable pre-release state, stop new admission, finish or explicitly remove
-test-owned work through the old version, stop the old roles and retain any needed
-evidence. Start the new release with a fresh Registry database/namespace and
-fresh Node state, reinstall roots and Groups, then create new Sandboxes from
-compatible retained canonical artifacts. This is a rebuild with new execution
-identities, not an in-place migration or same-ID recovery. Keep old data isolated
-until its retention decision has been made; do not delete unrelated state.
+The earlier experimental schema has no in-place conversion. Use this procedure for execution state that can be recreated:
 
-For a same-schema database restore, stop all Registry/Router/Placer processes
-that could write or cache that history and preserve the corresponding Node
-ownership evidence. Restore a database-consistent backup by that backend's
-native procedure, including SQLite WAL consistency. A database backup alone
-cannot roll running Nodes back to that point in time. Keep admission closed
-until ownership reconciliation is demonstrated; a new empty namespace does not
-repair mismatches. Node DB/encryption keys, tenant roots, canonical artifacts and
-their complete dependencies are separate backup inputs. The [recovery contract](cluster.md#registry-state-ownership-and-disaster-recovery-boundaries)
-defines the current limit; loss of required ownership state cannot promise
-identity-preserving recovery.
+1. Close admission on the old version, finish or explicitly remove work owned by this deployment, then stop the old roles. Retain the old database separately.
+2. Start the new version with a fresh Registry database or namespace and fresh Node state. Reinstall tenant roots and apply Groups.
+3. Recreate Sandboxes from compatible canonical artifacts and their dependencies. The new Sandboxes receive new execution identities.
+
+### Restore a backup of the same schema
+
+1. Close admission and stop all Registry, Router and Placer processes that could write or cache the old history. Preserve the corresponding Node databases, encryption keys and execution ownership information.
+2. Restore a consistent backup of the same namespace with the backend's native procedure. For SQLite, include committed data still in its WAL. Restore the [list cursor key](cluster.md#cluster-list-pagination) with its namespace. Keep separate backups for tenant roots, canonical artifacts and their complete dependencies.
+3. Reconcile restored Registry ownership with the actual Node execution state, restart consumers of the old history and reopen admission only after ownership is confirmed. Restoring Registry metadata does not roll back running Nodes.
+
+If Registry execution ownership is lost, the control plane cannot reconstruct the old identities from Node databases, route events, Group definitions or portable snapshots. See [execution ownership and recovery](cluster.md#registry-state-ownership-and-disaster-recovery-boundaries).
+
+<a id="storage-engine-contract"></a>
 
 ## Shared implementation and engine contract
 
@@ -159,6 +155,8 @@ This does not promise user-string lexicographic ordering of hashed components.
 Fields requiring ordering use short, fixed-width encodings. Hashing is shared
 by all backends, not a hidden SQL-driver behavior.
 
+<a id="storage-bounds"></a>
+
 ## Bounds and observation
 
 | Bound | Contract |
@@ -184,25 +182,6 @@ connection loss invalidates active observations. Missing/coalesced notifications
 cannot replace or lose the persistent revision check. Cancel and Close wait for
 resource reclamation; reservations survive sequential rearming.
 
-## Validation and future metadata extensions
+## Validate storage changes
 
-`storagetest` runs the same transaction, record, ABA, retry, unknown-outcome,
-observation and representative repository tests on real backends. The production
-Group-support repository also tests registration guards, completed publication,
-selection competition, retained object authentication and bounded cleanup. These
-business contracts remain above the engine; they do not require Group/Create
-methods in a driver. `MaxCheckpoints` remains part of current business regression.
-
-```sh
-go test -race ./internal/storage/... ./internal/cluster/metastore
-# Set STORAGE_TEST_POSTGRES_DSN to a real isolated database for PostgreSQL cases.
-STORAGE_TEST_BACKEND=postgres go test -race ./test/e2e/cluster_stub
-python3 scripts/with-test-fdb.py -- python3 scripts/cluster-native.py test --arch x86_64 -- -race
-```
-
-PostgreSQL tests skip without their explicit DSN. Native FDB tests require an
-explicit test cluster and do not silently skip. The shared benchmark harness
-reports latency percentiles, throughput and Go allocations for resolution,
-intent/ownership, 128-record listing and observation wakeup. Paired FDB runs use
-the same workload, dependencies and durable database settings. These tests do
-not establish production high-availability behavior or ten-million-object SLOs.
+Use the [source build and test workflow](../CONTRIBUTING.md#build-and-test) in a matching source workspace. `make test-source` covers storage and repository behavior on all three backends, including conditional updates, deletion and recreation, unknown commit outcomes, route observation, Group publication and credential reclamation. The [source gate](../test/source/source_gate.py) defines the commands and environment. Use the [cluster product cases](../CONTRIBUTING.md#node-validation) to exercise a particular topology with real Nodes.

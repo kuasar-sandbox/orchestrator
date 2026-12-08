@@ -24,20 +24,9 @@ Start with the project [Quick Start](https://github.com/kuasar-sandbox/kuasar-sa
 
 A template's canonical ID is an output of a successful Build, not an arbitrary image name. An accepted Create starts a lifecycle operation; it does not certify guest readiness. The guides explain what to wait for and which identifiers to retain.
 
-### Capability references
+<a id="capability-references"></a>
 
-Each topic owns its fields and behavior. User workflows appear first, followed by configuration, recovery and implementation contracts. English and Chinese editions cover the same capabilities.
-
-| Topic | Scope |
-|---|---|
-| [Node operation](docs/node.md) | Services, configuration, systemd workers, local channels and recovery |
-| [Sandbox lifecycle](docs/sandbox-lifecycle.md) | Create, Pause/Resume, workspace, Reset, Delete and migration |
-| [Template Build](docs/node-build.md) | Build inputs, target choice, canonical artifacts, cancellation and retention |
-| [Access and proxy](docs/node-proxy.md) | SDKs, credentials, native exec, forwarding, MMDS and traffic admission |
-| [Resources and admission](docs/node-resource.md) | Capacity, startup policy, resource pools, drain and pressure recovery |
-| [Observability](docs/observability.md) | Logs, current stats, exact usage, OTLP metrics and history queries |
-| [Cluster control](docs/cluster.md) | Registry/Router, Group publication, Node selection, routing and recovery |
-| [Application extensions](docs/extensions.md) | Custom Conductor/Proxy/Telemetry applications and public Go APIs |
+Use the [documentation index](docs/index.md) for node, sandbox, cluster storage and extension guides, including troubleshooting by task.
 
 <a id="responsibilities"></a>
 

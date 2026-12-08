@@ -427,26 +427,7 @@ Native sends are synchronous and best-effort. Successful sends are not copied
 to stderr; failed sends fall back to the original sink. No exactly-once durable
 logging or zero-blocking guarantee is implied.
 
-Tests cover generated runner/Build arguments, fallback and independent StableID,
-resume/import/new-object isolation, escaping and file/capture preservation.
-The owner E2E runner brackets its real sandbox, cluster and Build cases with
-journal cursors and filters by the exact sandbox-ctl executable. Every observed
-native application, console or component record must have the correct complete
-identity, without cross-object leakage or conflicting StableIDs in one attempt.
-
-The emitting cluster fixture requires application, console and component records
-for the same attempt with distinct stable and local IDs. The Build fixture also
-requires all three streams for one Build attempt. The standalone Envd fixture
-may be quiet and captures exec output separately: it instead requires native
-component and console records proving the default `StableID == SandboxID`.
-Any application records it does emit are still checked. The validator has
-positive and negative tests for quiet workloads, missing streams/fields, mixed
-identities, native transport and incorrectly combining different attempts.
-
-Source workspaces also run the complete module unit tests, race tests and vet;
-binary packages do not require a Go toolchain. Sandboxer's companion suite
-exercises cold/restore/exec native output, partial tails, independent same-tag
-fields and startup failure without deliberate stderr duplication.
+For missing records, narrow the query to the host, object and execution that produced the output. Confirm that the application wrote to the selected stream. An Envd command can return its output to the client separately.
 
 <a id="telemetry"></a>
 
@@ -666,8 +647,7 @@ bucket's actual open/closed interval. Native bucket counts are absolute, not
 cumulative. These derived attributes can be selected at the Reader boundary.
 Classic histogram `_bucket`/`_sum`/`_count` series and summary quantile labels
 retain the standard exporter's physical representation. Stale markers do not
-become observations or extend a previous value. Both unit-suffix settings and
-all five metric kinds are verified against the real server.
+become observations or extend a previous value.
 
 <a id="clickhouse-standard-schema-and-read-only-queries"></a>
 
@@ -774,62 +754,13 @@ resources. Retained extension work is canceled even when startup fails. Keep the
 storage path persistent and do not make conductor/Proxy systemd dependencies
 require telemetry; telemetry failure must not change sandbox lifecycle.
 
-Reproducible checks (initialize the selected sibling workspace as described in [Building from source](../CONTRIBUTING.md#build-and-test)):
+To verify telemetry on a node, record the SandboxID and time of an observation for a sandbox you own.
 
-```sh
-go test ./internal/telemetry ./internal/telemetryapp ./internal/configsock ./internal/api ./app/telemetry ./config ./cmd/node-ctl
-go test -race ./internal/telemetry ./internal/telemetryapp ./internal/configsock ./internal/api
-go test ./internal/telemetry -run '^$' -bench BenchmarkEnvdDensity -benchtime=2x -benchmem
-go test ./internal/telemetry -run '^$' -bench 'Benchmark(Local|Scrape)' -benchtime=100x -benchmem
-bash test/source/telemetry_backends.sh # compiler-capable source contracts
-make test vet build
-ORG=/path/to/exact/sources make test-source
-```
+1. On a deployment with writes enabled, check the sample and its identity labels at the configured destination. This also works for a write-only deployment.
+2. For E2B history, select a time bucket containing all seven configured resource fields from the configured source (`envd` by default). Use the owning tenant's API key to [query that sandbox and time window](#e2b-metrics-history). An incomplete bucket yields no entry. On a query-only deployment, use observations already stored in the selected backend.
+3. If a complete bucket is present at the destination but missing from the API, check the [query backend](#telemetry-storage-and-query) and the [Telemetry query lease](#telemetry-registration).
 
-The component-owned backend case creates disposable Prometheus 3.5.0 and
-ClickHouse 25.8 containers from pinned manifest digests, publishes loopback-only
-ports, records actual versions and image identities, and owns a private Docker
-network. Containers, volumes and that network are removed on exit, including
-partial startup failure; the shared default bridge is not required or modified.
-Both engines and every named contract are required. Product case
-`telemetry.backends.sh` consumes the prepared node-ctl and backend images through
-the [shared runner](../CONTRIBUTING.md#node-validation), without source discovery, compilation or
-fallback pulls. Its per-case output retains versions, image/executable identities,
-query results and logs. The independent `test/source/telemetry_backends.sh` source
-gate prepares disposable pinned backends, runs the Go exporter/Reader integration
-tests and builds exact node-ctl/custom-telemetry for sealed-bootstrap/query-only
-extension validation. Missing or skipped source groups fail that gate.
-
-The product case runs the prepared node-ctl with a trusted infrastructure OTLP
-fixture, native batch/queue, the standard remote exporter and the matching Reader
-through the private E2B query UDS. Assertions cover exact SID/source isolation,
-StableID as a label only, independent MAX, inclusive boundaries, incomplete
-buckets, no Gauge extension, no local DB and clean shutdown. This backend case
-does not replace the real guest/conductor authentication and namespace cases.
-
-Coverage includes actual native deployment startup, name/unit/resource-label
-conversion, all metric kinds, duplicate/out-of-order samples, raw/MAX edges,
-gaps, exact SID, local/remote fan-out and accepted batches after route deletion.
-Source validation additionally builds and executes node-ctl and custom-telemetry from the exact sources,
-passes sealed bootstrap, queries a non-E2B metric from real Prometheus through
-the actual Plugin lease/query UDS, and verifies query-only cleanup with no
-Collector graph or local DB. Ordinary unit invocations may skip these external
-fixtures; those skips are never backend acceptance. Density
-benchmarks measure real 5s periods for 1k/10k/50k
-synthetic targets, scrape counts, peak goroutines/FDs (including fixture server),
-allocations, TSDB batch writes and local query cost. Receiver and TSDB benchmarks
-are separate diagnostics, not a claim of end-to-end production capacity. Timing
-numbers are not ordinary CI gates; repeat on representative hosts/workloads.
-
-The real guest fixtures additionally export conductor resource/traffic observations
-through sandboxstats, native batch and an HTTP sink on the host network. A paused
-sandbox exports its actual saved usage through the same lease-authorized reader;
-assertions compare CPU/memory cumulative values and the original saved timestamp
-with the public native API and confirm the sandbox stays paused.
-
-The independent `telemetry.guest.sh` case exercises envd → Collector → local DB,
-guest OTLP through connector mgmt-extract, auth, paused queries, unavailable
-telemetry, lease revocation and TSDB restart, using its own real guest lifecycle.
+The [contributor test guide](../CONTRIBUTING.md#node-validation) identifies the backend and real-guest test cases.
 
 <a id="guest-otlp"></a>
 
@@ -874,11 +805,7 @@ address in the mappings and the existing FloatingIP return route. See the
 [connector management network](https://github.com/kuasar-sandbox/connector/blob/main/docs/vswitch.md#packet-paths).
 Use the actual management namespace/device names of the node, not a second switch.
 The [deployment template](../deploy/telemetry.example.yaml) includes the matching
-management-service mappings. Both protocols are exercised through that existing
-path by the component's real guest E2E. The privileged Collector regression also
-reserves the same ports on the host, sends HTTP and gRPC inside an isolated
-namespace, verifies source identity and checks export to a host-only destination.
-Unprivileged skips are not evidence for this network behavior.
+management-service mappings.
 
 The route view indexes SandboxID and FloatingIP and reuses MMDS's IPv4 parsing,
 active-state and reverse-lookup consistency rules. Identity comes from the

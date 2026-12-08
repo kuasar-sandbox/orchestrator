@@ -11,7 +11,7 @@ snapshot 生命周期均由 sandboxer 自闭环管理,不属于 node controller�
 
 先读单位与配置，再读请求 patch。capacity、allocatable memory、startup target 与 host reservation 各有不同的职责；后续模型、线协议及恢复部分维护扩展和诊断 controller 所需的完整实现契约。
 
-**阅读路径：** [术语](#units-and-terms) · [配置](#resource-policy) · [请求资源](#request-resources) · [资源池](#resource-pools) · [模型](#resource-model) · [协议](#controller-protocol) · [准入](#admission-and-pressure) · [恢复](#recovery)
+**阅读路径：** [术语](#units-and-terms) · [配置](#resource-policy) · [请求资源](#request-resources) · [资源池](#resource-pools) · [缓存额度](#elastic-cache-memory) · [模型](#resource-model) · [协议](#controller-protocol) · [准入](#admission-and-pressure) · [恢复](#recovery)
 
 <a id="operate-resources"></a>
 
@@ -493,6 +493,65 @@ units:
 Builder 原有业务配额独立保留：启动前预留潜在串行阶段的最大容量；实际阶段开始后，
 以该阶段 VM 的 Capacity 替换预留。下一阶段必须等待上一阶段的运行资源释放。
 
+<a id="elastic-cache-memory"></a>
+
+### diff_cow 弹性缓存额度
+
+支持 `cache_budget_v1` 的沙箱将 `resources.diff_cow.cache_size` 作为可达上限。
+启动准入原子核准 Guest 初始内存与最小缓存额度；运行中缓存按使用量申请增加，
+申请仅受单沙箱上限与可选的独立 `cache_capacity` 约束；未设置池级容量时不限制缓存总授额。
+缓存不计入沙箱 `allocatable.memory`，不消耗 Guest 应急额度、保护余额、授额令牌或历史。
+显式缓存容量可大于沙箱内存容量。实际物理分配仍可能失败，沿用既有分配失败回滚路径。
+缓存内存仍由 `sandbox-ctl` 在原有 `ctl/` cgroup 分配，不修改 Guest balloon 和 `vmm/` 控制。
+
+首次和运行期授额均以 4 MiB 为单位，配置上限不足一个单位的尾部按页对齐授予。
+`cache_idle_after`（默认 `10s`）只决定 Clean 页何时计入闲置统计；页面仍有效，命中后恢复活跃。
+
+#### 节点协调主动回收
+
+Admit 协商 `cache_reclaim_v1`，StateSync 再次确认。闲置机会只生成有限意图，
+沙箱获得节点许可后才运行现有温和回收线程。先归还空闲缓冲，再按 Clean LRU 淘汰，
+保留最低授额和 Dirty/Loading/Writeback 安全约束，执行时不逐页重查闲置时间。
+普通缓存替换和退出释放不受后台低水位暂停控制。
+
+节点统一限制授权字节：初始内部速率为 64 MiB/s，突发容量 16 MiB，最多 4 笔/16 MiB
+未结任务，每笔最多 4 MiB。授权限速不保证物理释放在每个短窗口都均匀；在途界限用于约束
+延迟完成的突发。长期暂停不积累无界回收债务，回收令牌与 Guest 分配器完全独立。
+
+可选 `resource_listen.pools[].cache_low_watermark` 是绝对字节阈值，与
+`watermarks.memory/cpu` 分开。未设置就不启用低水位暂停；仅设置缓存容量也不会隐式启用。
+没有有限缓存容量时也可以单独设置该阈值。某池缓存已授量不高于阈值，且该池没有合法请求
+超过已确认缓存余额时，保留意图并暂停新许可。只有该池真实缓存缺口能解除暂停；其他池
+缺口、Guest 压力及普通限速等待不能解除。已发有限批次继续安全收尾。
+
+主动回收是主线。正常等速率的意图仍属于可调度供给；仅因本池低水位暂停、或尚未授权即
+断线的意图保留，但暂不可调度。任何已发未结束的主动许可始终在整节点抑制补充让渡，
+包括断线、尚未开始和完成未被节点接收的任务。只有没有可调度主动供给、没有未结主动任务
+且本池有真实缓存缺口时，才请求本池大缓存持有者有限让渡。两来源共用许可、限速和执行器。
+让渡期间出现可调度主动供给，已发小批收尾后主动优先，不再新增让渡。归还只抵扣原池。
+
+任务的运行身份、序号、来源、原意图、最大字节和绝对目标不可变。目标为授权时授额减去
+许可字节，不能扩大上限。意图对应稳定观察和有限剩余额度，重传不补额度。完成同时携带
+真实容量与后续意图或明确暂无机会，节点先原子结算并更新主动状态，再调度下一批。
+部分和零结果均结束本批；未改善的零结果观察不能只刷新 ID/时间而永久抑制让渡。
+低频重新验证也需普通有限许可，且不抢占可发出的让渡。
+
+纯意图和完成使用独立 `cache_reclaim_update`，不清除缓存增长等待。完成结果保留到对应
+序号明确确认，重复完成不再次扣除后续增长额度。已授额度与 worker 确认的物理容量分别
+维护：实际扩容或安全回退完成前，不以未确认增长量发任务；StateSync 同样保留这个边界。
+缓存锁和节点协调锁都不跨网络通信或物理释放持有。
+
+超时不取消已发许可。重启后先通过现有清单和认证 StateSync 恢复可能持有者、任务与完成
+outbox，再发新许可。已知缓存上限保守独立占账；无法确认的活实例使用独立缓存恢复屏障，
+新增缓存授额等待对账，不按零占用处理，也不重新转记 Guest 预算。确认进程退出后，沿用
+现有生命周期清理执行权。降低配置容量后仍保留实际/保守占账，只限制新增授额。
+
+混合版本保持兼容：新客户端首次连接旧节点后保持本次运行的 legacy 模式；已协商协调的
+运行不能在重连时静默降级。旧客户端仍可能自行回收，完整整节点限速和来源互斥保证须等
+全部弹性参与者支持新能力、未决旧任务完成对账后才成立。`resource status` 分开显示
+回收速率、在途量、低水位保留意图、恢复等待与旧参与者。池快照和 `node.cache.*` 指标
+分开显示缓存容量/已授量和 Guest 内存；缓存容量省略时表示不限，不产生虚假的百分比分母。
+
 <a id="pool-growth-limits"></a>
 
 ### 增长限速与数值校验
@@ -591,16 +650,9 @@ headroom；SNP memory 和 memory Resume 使用 sandboxer 的权威快照预算�
 
 <a id="pool-regression"></a>
 
-### 真实环境回归
+### 验证 NUMA 放置
 
-真实环境回归使用已有 prepared E2E 的 `BIN`、`E2E_LIB`、`WORK`、`OUT`、execute image
-及 Zot 输入。在具备 KVM、systemd、cgroup v2 和磁盘临时目录的隔离 workbench 中，设置
-`RESOURCE_POOL_NUMA_NODES="0 1"` 运行 `test/e2e/manual/resource-pools.sh`，验证双 NUMA
-VMM 放置、Builder 释放、账本重建、主动均衡和保留进程/磁盘的跨池恢复。
-该手动场景要求两个实际带内存的 NUMA 节点；source gate 的 systemd fixture 也支持单节点。
-`test/e2e/cases/orchestrator.static-startup.sh` 覆盖控制器缺省/禁用的 IMG、SNP、SBX
-以及显式 startup 的 memory/cold Resume。每秒一字节等 allocator 边界使用虚拟时钟，
-并通过实际 sandboxer 预算适配器与 node 协议 Server 验证。
+在[双 NUMA 节点用例](../test/e2e/manual/resource-pools.sh)中，用 `RESOURCE_POOL_NUMA_NODES="0 1"` 指定两个实际带内存的节点。使用准备好的 E2E 产品和 helper，在具备 KVM、systemd、cgroup v2 和磁盘临时目录的隔离主机执行。检查 VMM 的 CPU 和内存掩码、Conductor 重启后的两套池账本，以及跨池恢复后的 guest 进程和磁盘数据。[单节点部署步骤](node_zh.md#numa-deployment-with-multiple-pools)给出了生产配置及检查命令。
 
 <a id="controller-design"></a>
 
@@ -780,8 +832,7 @@ R>=Tc 为 critical。零池在 preflight 拒绝，运行期防御性处理为 cr
 | critical | 不允许 | 不允许 | 有资格 | 继续合格不足，或符合原始 critical 主动均衡条件 |
 
 资格仍受完整 initial memory、启动协调、rate token 和既有认证/归属约束。
-直接 API、Proxy、内部路径、节点命令共用规则。Cluster 的选址偏好属于 #46；
-yellow 不是节点拒绝 cluster-create 的模式。NodeList 不新增动态水位或别名。
+直接 API、Proxy、内部路径、节点命令共用规则。来自集群的创建请求也可以在 yellow 水位准入。NodeList 不新增动态水位或别名。
 
 失败轮次按同一有效需求及 launch/token 身份在时间推进后复核。并发重复、认证/参数错误、
 不可能满足的容量、drain、传输错误以及单纯启动槽/token 等待不计入。
@@ -1116,61 +1167,3 @@ pool。allocator 可返回 cooldown,由 sandbox 后续 observation/pressure even
 - `sandboxer/pkg/resource`
 - `internal/nodectl`
 - `internal/sandboxcfg/resource.go`
-
-
-### diff_cow 弹性缓存额度
-
-支持 `cache_budget_v1` 的沙箱将 `resources.diff_cow.cache_size` 作为可达上限。
-启动准入原子核准 Guest 初始内存与最小缓存额度；运行中缓存按使用量申请增加，
-申请仅受单沙箱上限与可选的独立 `cache_capacity` 约束；未设置池级容量时不限制缓存总授额。
-缓存不计入沙箱 `allocatable.memory`，不消耗 Guest 应急额度、保护余额、授额令牌或历史。
-显式缓存容量可大于沙箱内存容量。实际物理分配仍可能失败，沿用既有分配失败回滚路径。
-缓存内存仍由 `sandbox-ctl` 在原有 `ctl/` cgroup 分配，不修改 Guest balloon 和 `vmm/` 控制。
-
-首次和运行期授额均以 4 MiB 为单位，配置上限不足一个单位的尾部按页对齐授予。
-`cache_idle_after`（默认 `10s`）只决定 Clean 页何时计入闲置统计；页面仍有效，命中后恢复活跃。
-
-#### 节点协调主动回收
-
-Admit 协商 `cache_reclaim_v1`，StateSync 再次确认。闲置机会只生成有限意图，
-沙箱获得节点许可后才运行现有温和回收线程。先归还空闲缓冲，再按 Clean LRU 淘汰，
-保留最低授额和 Dirty/Loading/Writeback 安全约束，执行时不逐页重查闲置时间。
-普通缓存替换和退出释放不受后台低水位暂停控制。
-
-节点统一限制授权字节：初始内部速率为 64 MiB/s，突发容量 16 MiB，最多 4 笔/16 MiB
-未结任务，每笔最多 4 MiB。授权限速不保证物理释放在每个短窗口都均匀；在途界限用于约束
-延迟完成的突发。长期暂停不积累无界回收债务，回收令牌与 Guest 分配器完全独立。
-
-可选 `resource_listen.pools[].cache_low_watermark` 是绝对字节阈值，与
-`watermarks.memory/cpu` 分开。未设置就不启用低水位暂停；仅设置缓存容量也不会隐式启用。
-没有有限缓存容量时也可以单独设置该阈值。某池缓存已授量不高于阈值，且该池没有合法请求
-超过已确认缓存余额时，保留意图并暂停新许可。只有该池真实缓存缺口能解除暂停；其他池
-缺口、Guest 压力及普通限速等待不能解除。已发有限批次继续安全收尾。
-
-主动回收是主线。正常等速率的意图仍属于可调度供给；仅因本池低水位暂停、或尚未授权即
-断线的意图保留，但暂不可调度。任何已发未结束的主动许可始终在整节点抑制补充让渡，
-包括断线、尚未开始和完成未被节点接收的任务。只有没有可调度主动供给、没有未结主动任务
-且本池有真实缓存缺口时，才请求本池大缓存持有者有限让渡。两来源共用许可、限速和执行器。
-让渡期间出现可调度主动供给，已发小批收尾后主动优先，不再新增让渡。归还只抵扣原池。
-
-任务的运行身份、序号、来源、原意图、最大字节和绝对目标不可变。目标为授权时授额减去
-许可字节，不能扩大上限。意图对应稳定观察和有限剩余额度，重传不补额度。完成同时携带
-真实容量与后续意图或明确暂无机会，节点先原子结算并更新主动状态，再调度下一批。
-部分和零结果均结束本批；未改善的零结果观察不能只刷新 ID/时间而永久抑制让渡。
-低频重新验证也需普通有限许可，且不抢占可发出的让渡。
-
-纯意图和完成使用独立 `cache_reclaim_update`，不清除缓存增长等待。完成结果保留到对应
-序号明确确认，重复完成不再次扣除后续增长额度。已授额度与 worker 确认的物理容量分别
-维护：实际扩容或安全回退完成前，不以未确认增长量发任务；StateSync 同样保留这个边界。
-缓存锁和节点协调锁都不跨网络通信或物理释放持有。
-
-超时不取消已发许可。重启后先通过现有清单和认证 StateSync 恢复可能持有者、任务与完成
-outbox，再发新许可。已知缓存上限保守独立占账；无法确认的活实例使用独立缓存恢复屏障，
-新增缓存授额等待对账，不按零占用处理，也不重新转记 Guest 预算。确认进程退出后，沿用
-现有生命周期清理执行权。降低配置容量后仍保留实际/保守占账，只限制新增授额。
-
-混合版本保持兼容：新客户端首次连接旧节点后保持本次运行的 legacy 模式；已协商协调的
-运行不能在重连时静默降级。旧客户端仍可能自行回收，完整整节点限速和来源互斥保证须等
-全部弹性参与者支持新能力、未决旧任务完成对账后才成立。`resource status` 分开显示
-回收速率、在途量、低水位保留意图、恢复等待与旧参与者。池快照和 `node.cache.*` 指标
-分开显示缓存容量/已授量和 Guest 内存；缓存容量省略时表示不限，不产生虚假的百分比分母。
