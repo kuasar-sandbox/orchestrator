@@ -16,6 +16,7 @@
 | 构建应用模板 | [选择产物，注册、触发并轮询 Build](node-build_zh.md#client-workflow) | 当 Build 达到 `ready` 时，保存返回的 canonical TemplateID。 |
 | 用临时 Sandbox 验证新部署 | [通过 SDK 验证 API 和数据路径](node-proxy_zh.md#connect-a-client) | 示例会创建 Sandbox、执行命令、写入并读取文件，最后删除这个临时 Sandbox。 |
 | 运行工作负载并保存状态 | [创建、执行、暂停和重新连接](sandbox-lifecycle_zh.md#recommended-workflow) | [捕获 Checkpoint](sandbox-lifecycle_zh.md#capture-and-pause) · [选择导出来源，确认保留对象](sandbox-lifecycle_zh.md#export-source-retention) |
+| 交接单块 Workspace 磁盘 | [声明、接入和导出 Workspace](sandbox-lifecycle_zh.md#workspace-storage) | [调用 Workspace HTTP API](node-api_zh.md#workspace-api) · [使用导出结果](node-api_zh.md#export-results) |
 
 <a id="cluster-and-extensions"></a>
 

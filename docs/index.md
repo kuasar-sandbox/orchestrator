@@ -16,6 +16,7 @@ For a first installation, follow the [platform Quick Start](https://github.com/k
 | Build an application template | [Select the output and register, trigger and poll the Build](node-build.md#client-workflow) | Save the canonical TemplateID when the Build reaches `ready`. |
 | Validate a new deployment with a disposable sandbox | [Exercise the SDK API and data paths](node-proxy.md#connect-a-client) | The example creates a sandbox, runs a command, writes and reads a file, and deletes that sandbox. |
 | Run and preserve a workload | [Create, execute, pause and reconnect](sandbox-lifecycle.md#recommended-workflow) | [Capture a checkpoint](sandbox-lifecycle.md#capture-and-pause) · [Choose what to export and retain](sandbox-lifecycle.md#export-source-retention) |
+| Hand off one Workspace disk | [Declare, attach and export a Workspace](sandbox-lifecycle.md#workspace-storage) | [Use the Workspace HTTP API](node-api.md#workspace-api) · [Consume the export result](node-api.md#export-results) |
 
 <a id="cluster-and-extensions"></a>
 

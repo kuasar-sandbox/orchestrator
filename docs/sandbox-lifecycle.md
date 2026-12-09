@@ -366,7 +366,7 @@ retries, pause/resume and subsequent node configuration changes keep that same
 choice and private writer. An unavailable owner cannot cause an invented
 capacity to be saved.
 
-The list reports `unattached` for an empty slot, `attaching` while the conductor completes an attach to a published disk, and `attached` for the published disk after the operation. It includes `sizeBytes` when known. Retry an attach with the same Workspace name and disk source. The API returns 409 for a conflicting disk or sandbox state and 503 when the disk state is unavailable.
+The list reports `unattached` for an empty slot, `attaching` while the conductor completes an attach to a published disk, and `attached` for the published disk after the operation. It includes `sizeBytes` when known. `sizeBytes` is the disk capacity in bytes, not filesystem used/free space, allocated blocks, host-side active data or shared-storage snapshot usage; the Workspace API does not expose those usage measurements. The `node-ctl workspace list` `BYTES` column reports the same capacity. Retry an attach with the same Workspace name and disk source. The API returns 409 for a conflicting disk or sandbox state and 503 when the disk state is unavailable.
 
 <a id="capture-and-pause"></a>
 
