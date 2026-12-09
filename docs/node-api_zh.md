@@ -49,7 +49,19 @@ curl --fail-with-body -X POST "${E2B_API_URL}/sandboxes/${SANDBOX_ID}/export" \
 
 | 操作 | 方法与路径 | 请求与前置条件 | 成功响应与影响 |
 | --- | --- | --- | --- |
-| 列举 Workspace | `GET /sandboxes/{id}/workspaces` | 传入当前租户拥有的 Sandbox ID。 | **200**，返回 `workspaces` 数组，每项包含盘名、挂载路径、状态，以及可用时的容量。 |
+| 列举 Workspace | `GET /sandboxes/{id}/workspaces` | 传入当前租户拥有的 Sandbox ID。沙箱须处于 running 或 paused；其他生命周期状态或磁盘状态暂不可读时返回 **503**。 | **200**，返回 `workspaces` 数组，每项包含 `name`、`mounts`、`state`（`unattached`、`attaching` 或 `attached`）及可选的 `sizeBytes`（磁盘容量，单位字节）。 |
+
+响应示例：
+
+```json
+{
+  "workspaces": [
+    {"name":"project","mounts":[{"path":"/data","subpath":"src"}],"state":"attached","sizeBytes":8589934592}
+  ]
+}
+```
+
+`sizeBytes` 表示磁盘容量，不是文件系统已用/可用空间、已分配块数、宿主机活动数据量或共享存储快照占用。该接口不提供这些用量指标。`node-ctl workspace list` 输出的 `BYTES` 列也是同一容量值。
 | 接入磁盘 | `POST /sandboxes/{id}/workspaces/attach` | 用一个 `name` 查询参数指定运行中沙箱的空盘位。请求体可为 `{"disk":{}}`（默认盘）、以 `disk` 包裹的 DiskV1，或 `{"disk":{"migrationToken":"kwt1.…"}}`。 | **204**，磁盘已接入。Guest 在访问配置的路径时挂载磁盘。 |
 
 <a id="workspace-export"></a>
