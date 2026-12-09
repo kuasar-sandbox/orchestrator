@@ -253,6 +253,7 @@ node worker 统计一次.
 | `telemetry serve` | 启动独立 metrics 采集与查询服务（[Telemetry](observability_zh.md#telemetry)） |
 | `run-sandbox` / `run-builder` | systemd 单元内启动器,非给人用([`node-ctl run-sandbox` / `run-builder`](#task-launcher-commands)、[本机控制 socket(run / task / admin / plugin / api 平面)](#local-control-channels)) |
 | `resource` | `status`/`list`/`drain`/`pressure`:巡检 reservation、资源/worker 池及压力恢复，并控制 admission 排空(node-resource.md [命令行接口](node-resource_zh.md#resource-command)) |
+| `workspace list` / `attach` / `export` | 查看已声明的磁盘、向运行中沙箱的空盘位接盘，或从已暂停沙箱导出具名磁盘。需要磁盘属主的 `E2B_API_KEY`（[Workspace 存储](sandbox-lifecycle_zh.md#workspace-storage)）。 |
 | `builder status` / `builder cancel <build-id>` / `builder delete <transient-template-id> [--cancel]` | 查看持久用量、transient ID、操作意图与 claim; 取消执行或删除一条 Build 记录 ([取消与删除 Build 记录](node-build_zh.md#cancel-and-delete-a-build-record)) |
 | `config` | 配置规范化/校验,或输出带注释骨架 |
 | `manifest-key` | `add`/`remove`/`check`/`list`:create/build/import 凭据对白名单管理([密钥与归属模型(APISecret + ManifestKey 凭据对,加密存 sqlite)](node-proxy_zh.md#credential-model);集群下另由 registry 租约写入,[集群接入(node-link)](cluster_zh.md#node-attachment)) |
