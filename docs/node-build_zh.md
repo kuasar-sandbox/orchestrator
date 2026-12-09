@@ -19,7 +19,7 @@ Build 服务接收结构化输入；它不是 Docker daemon，也不会在服务
 | `fromImage` | 拉取已有 OCI 镜像作为构建来源。 | Build Guest 必须能够访问该镜像。生产输入建议固定 digest；需要认证时配置租户镜像仓库凭据。 |
 | `fromTemplate` | 从已有 canonical Image、Sandbox E 或 Snapshot S 制品开始。 | 保留 canonical TemplateID、制品完整依赖及租户密钥。Snapshot S 用于定位配对 E；Build 不恢复来源 VM 的内存。 |
 | `steps` | 在 Build Guest 中执行结构化构建步骤。 | 每次完整执行，不提供 step cache；`force` 不会启用或绕过缓存。 |
-| `COPY` / `ADD` 上下文 | 将文件传入 Build 根文件系统。 | 配置 `builder.files_storage`；在所属 Node 上调用 `GET /templates/{tid}/files/{hash}` 协商上传，并在 Trigger 前将字节直接 PUT 到预签名对象存储 URL。控制 API 不中转上下文数据。未配置存储返回 501；上下文未上传会在执行前被拒绝。每个 COPY 操作仅支持一个 source/destination 对。 |
+| `COPY` / `ADD` 上下文 | 将文件传入 Build 根文件系统。 | 配置 `builder.files_storage`；必须直连持有该 Build 的 Node 调用 `GET /templates/{tid}/files/{hash}` 协商上传（cluster Router 不提供此上传协商接口），并在 Trigger 前将字节直接 PUT 到预签名对象存储 URL。控制 API 不中转上下文数据。未配置存储返回 501；上下文未上传会在执行前被拒绝。每个 COPY 操作仅支持一个 source/destination 对。 |
 | `startCmd` / `readyCmd` | 初始化应用，并为 S 目标判断应用是否就绪。 | 未注册显式 target 时，这些命令会影响目标选择；见[按目标执行与发布](#execution-and-publication)。 |
 
 下面的[客户端配方](#client-workflow)刻意使用预先构建、固定 digest 的 `APP_IMAGE`，不需要 COPY 存储。[Build API](#build-api)及 [COPY 上传接口](node-api_zh.md#build-api)说明另一条上下文上传路径。e2b CLI 在客户端处理 Dockerfile 转换/构建步骤；Node 接收转换后的结构化 Build 请求，而不是 Dockerfile 本身。
