@@ -256,7 +256,7 @@ The cold-image background path retains its single-stage fast path: prepare resou
 The [Workspace HTTP API](node-api.md#workspace-api) covers listing, attaching and exporting disks. See [Export one workspace](node-api.md#workspace-export) for a complete HTTP request.
 
 A workspace gives one named data disk one or more paths inside the guest. An application can write to these paths, pause sandbox A and pass the disk to sandbox B. B can use different guest paths. Each consumer gets its own writable layer.
-Workspace mounting does not change on-disk ownership or mode bits, and the declaration has no UID/GID override. If the workload runs as a non-root user, prepare the disk root and selected subpaths so their Unix ownership, mode bits or ACLs grant that workload UID/GID access; otherwise the mount may succeed while application reads or writes fail with permission errors.
+Workspace mounting does not change on-disk ownership or mode bits, and the declaration has no UID/GID override. If the workload runs as a non-root user, prepare the disk root and selected subpaths so their Unix ownership, mode bits or ACLs grant that workload UID/GID access; otherwise the mount may succeed while application reads or writes fail with permission errors. For the distinction between disk capacity and Guest filesystem occupancy, see [Workspace filesystem occupancy](observability.md#workspace-filesystem-usage).
 
 Declare workspaces in the existing `POST /sandboxes` or `POST /v3/templates` request. Send a JSON array in `X-Kuasar-Sandbox-Workspace`, or encode the same array as the string value of `metadata["kuasar-sandbox.workspace"]`. The header takes precedence. For example, send this array as a single-line header to reserve a device before assigning work:
 
