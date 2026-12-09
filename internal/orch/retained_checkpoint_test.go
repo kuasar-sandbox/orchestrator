@@ -3,6 +3,8 @@ package orch
 import (
 	"context"
 	"errors"
+	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -33,12 +35,152 @@ func TestPauseCheckpointReturnsCaptureIDAndRejectsFullQuota(t *testing.T) {
 	if _, err := o.Pause(ctx, sb.ID, key, sandboxcfg.CaptureRequest{Kind: types.CaptureSandbox, Checkpoint: true}); !errors.Is(err, api.ErrCheckpointLimit) {
 		t.Fatalf("quota=%v", err)
 	}
-	if err := o.DeleteCheckpoint(ctx, key, sb.ID, id); err != nil {
+	// Model a caller that lost the successful Pause response: discover the ID
+	// from durable state and clean it up through the existing delete operation.
+	listed, err := o.ListCheckpoints(ctx, key, sb.ID)
+	if err != nil || len(listed) != 1 || listed[0].CheckpointID != id || !listed[0].Memory {
+		t.Fatalf("recovered checkpoint=%+v %v", listed, err)
+	}
+	if err := o.DeleteCheckpoint(ctx, key, sb.ID, listed[0].CheckpointID); err != nil {
 		t.Fatal(err)
 	}
 	current, err := o.st.Get(ctx, sb.ID)
 	if err != nil || current.State != types.StatePaused || current.ResumeSource != retained.Source {
 		t.Fatal("consumption damaged current resume source")
+	}
+	if got, err := o.ListCheckpoints(ctx, key, sb.ID); err != nil || got == nil || len(got) != 0 {
+		t.Fatalf("deleted checkpoint list=%+v %v", got, err)
+	}
+	if err := o.st.CheckCheckpointQuota(ctx, sb.ID); err != nil {
+		t.Fatalf("cleanup did not release quota: %v", err)
+	}
+}
+
+func TestListCheckpointsDurableMetadata(t *testing.T) {
+	ctx := context.Background()
+	cfg := &config.Config{}
+	dbPath := filepath.Join(t.TempDir(), "checkpoints.db")
+	o := testOrchCfgAt(t, cfg, dbPath)
+	secret, key := defaultTestCredentials(t, strings.Repeat("1", 64))
+	sb := &types.Sandbox{ID: "list-checkpoints", Profile: types.ProfileBare, State: types.StatePausing, RunID: "run", APISecret: secret, ManifestKey: strings.Repeat("1", 64), MaxCheckpoints: 3}
+	materializeTestSandboxCredentials(t, sb)
+	for _, cp := range []struct {
+		id     string
+		source types.ResumeSource
+	}{
+		{"b-memory", types.ResumeSource{Kind: types.ResumeSourceSnapshot, Ref: "file://private.snapshot", SandboxRef: "file://private.sandbox"}},
+		{"a-disk", types.ResumeSource{Kind: types.ResumeSourceSandbox, Ref: "file://private.sandbox"}},
+		{"", types.ResumeSource{Kind: types.ResumeSourceSandbox, Ref: "file://ordinary.sandbox"}},
+	} {
+		if err := o.st.Put(ctx, sb); err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := o.st.CommitPaused(ctx, sb.ID, sb.RunID, cp.source, cp.id); err != nil || !ok {
+			t.Fatalf("commit=%v %v", ok, err)
+		}
+	}
+	sb.ResumeSource = types.ResumeSource{Kind: types.ResumeSourceSandbox, Ref: "file://ordinary.sandbox"}
+	want := []api.CheckpointInfo{{CheckpointID: "a-disk"}, {CheckpointID: "b-memory", Memory: true}}
+	for _, state := range []types.State{types.StatePaused, types.StateStarting, types.StateRunning, types.StatePausing, types.StateDead, types.StateDeleting} {
+		sb.State = state
+		sb.DeadUnix = 0
+		if state == types.StateDead {
+			sb.RunID = ""
+			sb.DeadUnix = 1
+		}
+		if state == types.StateStarting {
+			sb.LaunchMode = types.LaunchCold
+		} else {
+			sb.LaunchMode = ""
+		}
+		if err := o.st.Put(ctx, sb); err != nil {
+			t.Fatal(err)
+		}
+		before, err := o.st.Get(ctx, sb.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Even a lifecycle operation that owns physical cleanup must not block
+		// this metadata query.
+		unlock := o.lifecycle.Lock(sb.ID)
+		got, err := o.ListCheckpoints(ctx, key, sb.ID)
+		unlock()
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s: list=%+v %v", state, got, err)
+		}
+		after, err := o.st.Get(ctx, sb.ID)
+		if err != nil || !reflect.DeepEqual(before, after) {
+			t.Fatalf("%s: query changed parent", state)
+		}
+	}
+	_, foreignKey := defaultTestCredentials(t, strings.Repeat("2", 64))
+	if _, err := o.ListCheckpoints(ctx, foreignKey, sb.ID); !errors.Is(err, api.ErrNotFound) {
+		t.Fatalf("foreign owner=%v", err)
+	}
+	if _, err := o.ListCheckpoints(ctx, key, "missing"); !errors.Is(err, api.ErrNotFound) {
+		t.Fatalf("missing=%v", err)
+	}
+	if err := o.st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	o = testOrchCfgAt(t, cfg, dbPath)
+	if got, err := o.ListCheckpoints(ctx, key, sb.ID); err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("reopened list=%+v %v", got, err)
+	}
+	if err := o.st.Delete(ctx, sb.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := o.ListCheckpoints(ctx, key, sb.ID); !errors.Is(err, api.ErrNotFound) {
+		t.Fatalf("deleted parent=%v", err)
+	}
+}
+
+func TestListCheckpointsConcurrentParentReplacement(t *testing.T) {
+	o := testOrchCfg(t, &config.Config{})
+	ctx := context.Background()
+	manifestKey := strings.Repeat("1", 64)
+	secretA, keyA := defaultTestCredentials(t, manifestKey)
+	secretB, _ := defaultTestCredentials(t, strings.Repeat("2", 64))
+	done := make(chan struct{})
+	listed := make(chan struct{})
+	go func() {
+		defer close(listed)
+		for {
+			select {
+			case <-done:
+				return
+			default:
+			}
+			items, err := o.ListCheckpoints(ctx, keyA, "replacement")
+			if err != nil && !errors.Is(err, api.ErrNotFound) {
+				t.Errorf("list during replacement: %v", err)
+				return
+			}
+			for _, item := range items {
+				if item.CheckpointID != "owner-a" {
+					t.Errorf("foreign checkpoint exposed: %+v", item)
+					return
+				}
+			}
+		}
+	}()
+	defer func() { close(done); <-listed }()
+	for i := 0; i < 40; i++ {
+		if err := o.st.Delete(ctx, "replacement"); err != nil {
+			t.Fatal(err)
+		}
+		secret, id := secretA, "owner-a"
+		if i%2 == 1 {
+			secret, id = secretB, "owner-b"
+		}
+		sb := &types.Sandbox{ID: "replacement", Profile: types.ProfileBare, State: types.StatePausing, RunID: "run", APISecret: secret, ManifestKey: manifestKey}
+		materializeTestSandboxCredentials(t, sb)
+		if err := o.st.Put(ctx, sb); err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := o.st.CommitPaused(ctx, sb.ID, sb.RunID, types.ResumeSource{Kind: types.ResumeSourceSandbox, Ref: "file://private.sandbox"}, id); err != nil || !ok {
+			t.Fatalf("commit=%v %v", ok, err)
+		}
 	}
 }
 
@@ -53,6 +195,11 @@ func TestRetainedCheckpointExportSurvivesConcurrentResume(t *testing.T) {
 			done := make(chan error, 1)
 			go func() { _, err := f.o.ExportSandbox(f.ctx, f.apiKey, f.sb.ID, toTemplate, false, id); done <- err }()
 			waitPublisherStarted(t, publisher)
+			// Metadata listing must remain available while Export owns the source.
+			listed, err := f.o.ListCheckpoints(f.ctx, f.apiKey, f.sb.ID)
+			if err != nil || len(listed) != 1 || listed[0].CheckpointID != id {
+				t.Fatalf("publishing list=%+v %v", listed, err)
+			}
 			current, err := f.o.Connect(f.ctx, f.sb.ID, f.apiKey, "", api.ConnectOptions{})
 			if err != nil || current.State != types.StateStarting {
 				t.Fatalf("resume=%+v %v", current, err)
@@ -77,6 +224,9 @@ func TestRetainedCheckpointExportSurvivesConcurrentResume(t *testing.T) {
 				t.Fatal("export did not consume retained checkpoint")
 			}
 			assertLocalResumeWon(t, f)
+			if got, err := f.o.ListCheckpoints(f.ctx, f.apiKey, f.sb.ID); err != nil || got == nil || len(got) != 0 {
+				t.Fatalf("consumed list=%+v %v", got, err)
+			}
 		})
 	}
 }

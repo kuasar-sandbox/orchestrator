@@ -561,6 +561,25 @@ Resume 只删除当前 ResumeSource 与用户 checkpoint 都不再依赖的版�
 调用方也可直接 `DELETE /sandboxes/{id}/checkpoints/{checkpointID}` (204, 不存在为 404).
 消费释放配额; 当前 ResumeSource 仍需要的文件保留, 其余文件/DIFF 由 sandbox 的既有清理路径回收.
 
+<a id="retained-checkpoint-query"></a>
+
+### Pause 结果不确定时找回 checkpointID
+
+`Pause(checkpoint=true)` 报错、超时或响应丢失时，服务端可能已经提交保留项。可先查询持久列表，再决定重试或清理：
+
+```sh
+curl --fail-with-body "${E2B_API_URL}/sandboxes/${SANDBOX_ID}/checkpoints" \
+  -H "X-API-KEY: ${E2B_API_KEY}"
+# 选择业务确认不再需要的 checkpoint 后：
+curl --fail-with-body -X DELETE \
+  "${E2B_API_URL}/sandboxes/${SANDBOX_ID}/checkpoints/${CHECKPOINT_ID}" \
+  -H "X-API-KEY: ${E2B_API_KEY}"
+```
+
+列表只包含已持久提交、尚未消费的保留项，按 `checkpointID` 排序。`memory:true` 表示内存快照及配对磁盘状态，`false` 表示仅磁盘捕获；普通 Pause 的恢复来源不在列表中。查询只读元数据，不恢复沙箱，也不等待 Export 或物理回收。保留项在 Resume、服务重启后仍可查询，直到被消费或随父对象删除。不公开制品路径和 holder 细节。
+
+结果是查询时刻的视图：Pause 仍在执行时，一次空列表不能证明之后不会提交，应检查沙箱状态并在操作收敛后重新查询。并发 Export/Delete 可能消费已列出的 ID，随后删除返回 **404** 时可重新对账。多个调用方应协调保留项的归属，不能因为一次 Pause 失败就删除列表里的所有 checkpoint。删除释放配额；Resume 或读者仍需要的文件会延迟到安全时回收。经集群 Router 调用时使用稳定 Sandbox ID，并携带通常的 Group、RouteKey 和 API-key Header；请求转发到节点控制 API，不唤醒 Guest。
+
 checkpoint 始终归属于 sandbox，父对象删除时一并删除，不建立独立生命周期。
 终止保留当前磁盘、必要依赖、原 ResumeSource 和用户 checkpoint（[终止、Reset 与数据保留](#reset-and-retention)）。
 既有 checkpoint schema 仍拒绝缺少 `max_checkpoints` 的数据库；本次 Reset 元数据采用 additive

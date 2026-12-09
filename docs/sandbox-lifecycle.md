@@ -599,6 +599,25 @@ does not preempt it. Successful export consumes the checkpoint, failure retains 
 Consumption releases quota; files still required by the current ResumeSource remain, while
 existing sandbox cleanup collects obsolete files and DIFF versions.
 
+<a id="retained-checkpoint-query"></a>
+
+### Recover a checkpoint ID after an uncertain Pause result
+
+If `Pause(checkpoint=true)` fails or its response is lost, it may already have committed a retained checkpoint. Query the durable list before retrying or cleaning up:
+
+```sh
+curl --fail-with-body "${E2B_API_URL}/sandboxes/${SANDBOX_ID}/checkpoints" \
+  -H "X-API-KEY: ${E2B_API_KEY}"
+# Select a checkpoint that the application no longer needs, then:
+curl --fail-with-body -X DELETE \
+  "${E2B_API_URL}/sandboxes/${SANDBOX_ID}/checkpoints/${CHECKPOINT_ID}" \
+  -H "X-API-KEY: ${E2B_API_KEY}"
+```
+
+The list contains only committed, unconsumed retained captures, ordered by `checkpointID`. `memory:true` identifies a memory snapshot with its paired disk state; `false` identifies a disk-only capture. Ordinary Pause sources are excluded. Listing reads metadata only: it neither resumes the sandbox nor waits for Export or physical cleanup. Captures remain visible after Resume and service restart until consumed or deleted with their parent. Artifact paths and holder details are not exposed.
+
+A list is a view at query time. If Pause is still executing, an empty result does not prove it will not commit later; check sandbox state and query again after it settles. A concurrent Export/Delete can consume a listed ID, so a subsequent Delete may return **404**. Multiple callers must coordinate which captures they own; a failed Pause does not make every listed checkpoint disposable. Deletion releases quota; files still needed by Resume or readers can remain until safe cleanup. Through a cluster Router, use the stable Sandbox ID and the usual Group, RouteKey and API-key headers; the request goes to the node’s control API without waking the guest.
+
 Checkpoints always belong to their sandbox and disappear with parent deletion.
 Termination retains current disks, dependencies, the original ResumeSource and user checkpoints ([Termination, Reset and retained data](#reset-and-retention)).
 The existing checkpoint schema still rejects databases missing `max_checkpoints`;
