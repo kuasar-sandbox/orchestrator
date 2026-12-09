@@ -2,7 +2,7 @@
 
 # Orchestrator guides
 
-For a first installation, follow the [platform Quick Start](https://github.com/kuasar-sandbox/kuasar-sandbox/blob/main/docs/quickstart.md) through the first guest command. If a request has already failed, start with [the existing sandbox or Build](#diagnose-existing-work). For a service upgrade or database incident, go to [upgrade and recovery](#upgrade-and-recovery).
+For a first local trial, follow the [platform Quick Start](https://github.com/kuasar-sandbox/kuasar-sandbox/blob/main/docs/quickstart.md) through the first Guest command; it starts a private quickstart node and is not a site deployment. For an application or production installation, start with the platform [production deployment path](https://github.com/kuasar-sandbox/kuasar-sandbox/blob/main/docs/deployment.md#production-start), then use this guide for the Orchestrator component contracts. If a request has already failed, start with [the existing sandbox or Build](#diagnose-existing-work). For a service upgrade or database incident, go to [upgrade and recovery](#upgrade-and-recovery).
 
 [Node HTTP API reference](node-api.md) · [Export a sandbox](node-api.md#sandbox-export) · [Export one workspace](node-api.md#workspace-export)
 

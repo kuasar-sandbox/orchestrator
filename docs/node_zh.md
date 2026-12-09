@@ -4,7 +4,7 @@
 
 # 节点运行
 
-本篇维护计算节点的服务角色、共享配置、systemd 池、可信本地通道与运行依赖。完整平台部署从[项目快速开始](https://github.com/kuasar-sandbox/kuasar-sandbox/blob/main/docs/quickstart_zh.md)进入。[Sandbox 生命周期](sandbox-lifecycle_zh.md)、[Build](node-build_zh.md)、[访问](node-proxy_zh.md)、[资源](node-resource_zh.md)、[观测](observability_zh.md)、[集群](cluster_zh.md)及[扩展](extensions_zh.md)分别维护能力的精确定义。
+本篇维护计算节点的服务角色、共享配置、systemd 池、可信本地通道与运行依赖。首次本地体验请使用主项目[快速开始](https://github.com/kuasar-sandbox/kuasar-sandbox/blob/main/docs/quickstart_zh.md)；部署自己的应用或生产环境，应按主项目[生产部署流程](https://github.com/kuasar-sandbox/kuasar-sandbox/blob/main/docs/deployment_zh.md#production-start)及其 [node-infra 安装指南](https://github.com/kuasar-sandbox/kuasar-sandbox/blob/main/docs/node-infra_zh.md)操作。[Sandbox 生命周期](sandbox-lifecycle_zh.md)、[Build](node-build_zh.md)、[访问](node-proxy_zh.md)、[资源](node-resource_zh.md)、[观测](observability_zh.md)、[集群](cluster_zh.md)及[扩展](extensions_zh.md)分别维护能力的精确定义。
 
 **阅读路径：** [节点 HTTP API 清单](node-api_zh.md) · [启动服务](#conductor-command) · [配置](#conductor-configuration) · [Pool 与 unit](#systemd-pools) · [本地通道](#local-control-channels) · [恢复](#recovery)
 
