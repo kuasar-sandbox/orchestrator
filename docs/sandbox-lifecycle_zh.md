@@ -556,6 +556,8 @@ Resume 只删除当前 ResumeSource 与用户 checkpoint 都不再依赖的版�
 调用方也可直接 `DELETE /sandboxes/{id}/checkpoints/{checkpointID}` (204, 不存在为 404).
 消费释放配额; 当前 ResumeSource 仍需要的文件保留, 其余文件/DIFF 由 sandbox 的既有清理路径回收.
 
+Pause 报错或响应丢失时，可通过 `GET /sandboxes/{id}/checkpoints` 找回已提交的保留 ID，再按需删除。只读列表在 Resume 和重启后仍有效；Pause 尚未收敛时，空列表不能证明操作已回滚。参见[查询与清理示例](node-api_zh.md#sandbox-api)。
+
 checkpoint 始终归属于 sandbox，父对象删除时一并删除，不建立独立生命周期。
 终止保留当前磁盘、必要依赖、原 ResumeSource 和用户 checkpoint（[终止、Reset 与数据保留](#reset-and-retention)）。
 既有 checkpoint schema 仍拒绝缺少 `max_checkpoints` 的数据库；本次 Reset 元数据采用 additive

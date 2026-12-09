@@ -606,6 +606,8 @@ does not preempt it. Successful export consumes the checkpoint, failure retains 
 Consumption releases quota; files still required by the current ResumeSource remain, while
 existing sandbox cleanup collects obsolete files and DIFF versions.
 
+If Pause fails or its response is lost, use `GET /sandboxes/{id}/checkpoints` to discover committed retained IDs before deleting an unwanted capture. The metadata-only list survives Resume and restart; an empty list during an in-flight Pause is not proof of rollback. See [checkpoint discovery and cleanup](node-api.md#sandbox-api).
+
 Checkpoints always belong to their sandbox and disappear with parent deletion.
 Termination retains current disks, dependencies, the original ResumeSource and user checkpoints ([Termination, Reset and retained data](#reset-and-retention)).
 The existing checkpoint schema still rejects databases missing `max_checkpoints`;

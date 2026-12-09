@@ -22,8 +22,26 @@
 | 设置超时 | `POST /sandboxes/{id}/timeout` | 请求体为 `{"timeout":秒数}`，取 0 至 9223372036 的整数。 | **204**，已更新截止时间。取 0 会将截止时间设为当前时刻。 |
 | 重置沙箱 | `POST /sandboxes/{id}/reset` | 传入处于 dead 状态且当前磁盘可恢复的 Sandbox ID。 | **204**，已持久化为仅含磁盘恢复来源的暂停沙箱。在此状态下重复重置也返回 **204**。 |
 | 删除沙箱 | `DELETE /sandboxes/{id}` | 指定要连同其自有本地数据一起删除的沙箱。 | **204**，删除已被持久受理。物理清理完成后才可复用该 ID。 |
+| 查询保留的 checkpoint | `GET /sandboxes/{id}/checkpoints` | 使用所属沙箱 ID，支持所有生命周期状态。 | **200**，返回 `{"checkpoints":[{"checkpointID":"…","memory":true}]}`；没有保留项时返回 `{"checkpoints":[]}`。不存在或不属于调用方的沙箱返回 **404**。 |
 | 删除保留的 checkpoint | `DELETE /sandboxes/{id}/checkpoints/{checkpointID}` | 使用暂停时返回的 `checkpointID`。 | **204**，释放该 checkpoint 的配额，保留父沙箱。物理清理会保留仍在使用的文件。 |
 | 导入沙箱 | `POST /sandboxes/import` | 用节点已准入且匹配的租户凭据提交 `{"token":"kmt1.…"}`。可用 `sandboxID` 指定未被占用的目标 ID，用 `memory` 选择[导入方式](sandbox-lifecycle_zh.md#import-selection)。 | **200**，返回 `sandboxID`。导入后的沙箱处于暂停态，需要运行时再调用 Connect。 |
+
+### Pause 结果不确定时找回 checkpointID
+
+`Pause(checkpoint=true)` 报错、超时或响应丢失时，服务端可能已经提交保留项。可先查询持久列表，再决定重试或清理：
+
+```sh
+curl --fail-with-body "${E2B_API_URL}/sandboxes/${SANDBOX_ID}/checkpoints" \
+  -H "X-API-KEY: ${E2B_API_KEY}"
+# 选择业务确认不再需要的 checkpoint 后：
+curl --fail-with-body -X DELETE \
+  "${E2B_API_URL}/sandboxes/${SANDBOX_ID}/checkpoints/${CHECKPOINT_ID}" \
+  -H "X-API-KEY: ${E2B_API_KEY}"
+```
+
+列表只包含已持久提交、尚未消费的保留项，按 `checkpointID` 排序。`memory:true` 表示内存快照及配对磁盘状态，`false` 表示仅磁盘捕获；普通 Pause 的恢复来源不在列表中。查询只读元数据，不恢复沙箱，也不等待 Export 或物理回收。保留项在 Resume、服务重启后仍可查询，直到被消费或随父对象删除。不公开制品路径和 holder 细节。
+
+结果是查询时刻的视图：Pause 仍在执行时，一次空列表不能证明之后不会提交，应检查沙箱状态并在操作收敛后重新查询。并发 Export/Delete 可能消费已列出的 ID，随后删除返回 **404** 时可重新对账。多个调用方应协调保留项的归属，不能因为一次 Pause 失败就删除列表里的所有 checkpoint。删除释放配额；Resume 或读者仍需要的文件会延迟到安全时回收。经集群 Router 调用时使用稳定 Sandbox ID，并携带通常的 Group、RouteKey 和 API-key Header；请求转发到节点控制 API，不唤醒 Guest。
 
 <a id="sandbox-export"></a>
 
