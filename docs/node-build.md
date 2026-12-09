@@ -6,7 +6,23 @@
 
 Build and publish a template from an application image. The [node guide](node.md) covers shared processes and credentials. In a cluster, [Registry](cluster.md) handles Build placement.
 
-**Read by task:** [Run a Build](#client-workflow) · [Artifacts](#artifact-identity) · [API](#build-api) · [Configure](#build-configuration) · [Worker handoff](#task-handoff) · [Publish](#execution-and-publication) · [Recover](#recovery)
+**Read by task:** [Build input model](#build-input-model) · [Run a Build](#client-workflow) · [Artifacts](#artifact-identity) · [API](#build-api) · [Configure](#build-configuration) · [Worker handoff](#task-handoff) · [Publish](#execution-and-publication) · [Recover](#recovery)
+
+<a id="build-input-model"></a>
+
+## Build input model
+
+The Build service accepts structured inputs; it is not a Docker daemon and does not parse a Dockerfile or build context on the server. A Build starts from an existing OCI image (`fromImage`) or a published template (`fromTemplate`), then optionally runs the supplied `steps` and application start/ready commands. Client tooling must turn a Dockerfile workflow into the supported inputs before submitting the Build; do not send a Dockerfile and expect the Node to execute it.
+
+| Input | What it does | Operational requirement |
+|---|---|---|
+| `fromImage` | Pull an existing OCI image as the build source. | The image must be reachable from the Build guest. Pin production inputs by digest and configure tenant registry credentials when needed. |
+| `fromTemplate` | Start from an existing canonical Image, Sandbox E or Snapshot S artifact. | Retain the canonical TemplateID, its artifact dependency closure and the tenant keys. Snapshot S is used to locate its paired E; Build does not restore the source VM's memory. |
+| `steps` | Run the structured build steps in the Build guest. | Steps execute fully; there is no step cache. `force` does not enable or bypass a cache. |
+| `COPY` / `ADD` context | Transfer files into the Build root filesystem. | Configure `builder.files_storage`; negotiate each context with `GET /templates/{tid}/files/{hash}` directly on the Node that owns the Build (the cluster Router does not expose this upload-negotiation endpoint), then upload bytes directly to its presigned object-storage URL before Trigger. The control API does not proxy context bytes. Missing storage returns 501; missing uploaded context is rejected before execution. Only one source/destination pair is supported per COPY operation. |
+| `startCmd` / `readyCmd` | Initialize the application and determine readiness for an S target. | These commands affect target selection when no explicit target is registered; see [target-aware execution](#execution-and-publication). |
+
+The [client recipe](#client-workflow) below deliberately uses a prebuilt, digest-pinned `APP_IMAGE` and needs no COPY storage. The [Build API](#build-api) and [COPY upload endpoint](node-api.md#build-api) describe the separate context-upload path. The e2b CLI handles Dockerfile conversion/build steps on the client side; the Node receives the resulting structured Build request, not the Dockerfile itself.
 
 <a id="client-workflow"></a>
 
