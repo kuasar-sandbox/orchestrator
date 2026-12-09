@@ -7,6 +7,36 @@ import (
 	"github.com/kuasar-sandbox/orchestrator/internal/types"
 )
 
+func (o *Orchestrator) ListCheckpoints(ctx context.Context, apiKey, sid string) ([]api.CheckpointInfo, error) {
+	// Read only durable metadata, without waiting for capture, publication or
+	// physical cleanup to release lifecycle/source-operation locks.
+	sb, err := o.Get(ctx, sid, apiKey)
+	if err != nil {
+		return nil, err
+	}
+	checkpoints, err := o.st.Checkpoints(ctx, sid)
+	if err != nil {
+		return nil, err
+	}
+	// Parent deletion and same-ID recreation can interleave with the list.
+	// Revalidate the immutable incarnation before exposing any captured IDs.
+	current, err := o.Get(ctx, sid, apiKey)
+	if err != nil {
+		return nil, err
+	}
+	if current.InstanceID != sb.InstanceID {
+		return nil, api.ErrNotFound
+	}
+	out := make([]api.CheckpointInfo, 0, len(checkpoints))
+	for _, checkpoint := range checkpoints {
+		out = append(out, api.CheckpointInfo{
+			CheckpointID: checkpoint.ID,
+			Memory:       checkpoint.Source.Kind == types.ResumeSourceSnapshot,
+		})
+	}
+	return out, nil
+}
+
 func (o *Orchestrator) DeleteCheckpoint(ctx context.Context, apiKey, sid, checkpointID string) error {
 	ctx, unlock, err := o.lockLifecycleMutation(ctx, sid)
 	if err != nil {

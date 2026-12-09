@@ -22,8 +22,26 @@ For guest commands and file transfers, use the [Proxy data endpoint](node-proxy.
 | Set timeout | `POST /sandboxes/{id}/timeout` | Body `{"timeout":seconds}`, an integer from 0 to 9223372036. | **204** after updating the deadline. Zero sets it to the current time. |
 | Reset | `POST /sandboxes/{id}/reset` | Supply the ID of a dead sandbox with recoverable current disks. | **204** once the node commits a disk-only paused sandbox. Repeating Reset on that state also returns **204**. |
 | Delete sandbox | `DELETE /sandboxes/{id}` | Supply the ID of the sandbox to remove with its owned local data. | **204** when deletion is durably accepted. The ID becomes available after physical cleanup. |
+| List retained checkpoints | `GET /sandboxes/{id}/checkpoints` | Supply the owner’s Sandbox ID, in any lifecycle state. | **200** with `{"checkpoints":[{"checkpointID":"…","memory":true}]}`; no captures returns `{"checkpoints":[]}`. Missing or foreign sandbox returns **404**. |
 | Delete retained checkpoint | `DELETE /sandboxes/{id}/checkpoints/{checkpointID}` | Use the retained ID returned by Pause. | **204** releases that checkpoint’s quota. The parent sandbox remains. Physical cleanup accounts for files still in use. |
 | Import sandbox | `POST /sandboxes/import` | Supply `{"token":"kmt1.…"}` using admitted matching tenant credentials. Optional `sandboxID` selects an unused target ID. Optional `memory` selects the [import mode](sandbox-lifecycle.md#import-selection). | **200** with `sandboxID`. Import creates a paused sandbox. Use Connect when it should run. |
+
+### Recover a checkpoint ID after an uncertain Pause result
+
+If `Pause(checkpoint=true)` fails or its response is lost, it may already have committed a retained checkpoint. Query the durable list before retrying or cleaning up:
+
+```sh
+curl --fail-with-body "${E2B_API_URL}/sandboxes/${SANDBOX_ID}/checkpoints" \
+  -H "X-API-KEY: ${E2B_API_KEY}"
+# Select a checkpoint that the application no longer needs, then:
+curl --fail-with-body -X DELETE \
+  "${E2B_API_URL}/sandboxes/${SANDBOX_ID}/checkpoints/${CHECKPOINT_ID}" \
+  -H "X-API-KEY: ${E2B_API_KEY}"
+```
+
+The list contains only committed, unconsumed retained captures, ordered by `checkpointID`. `memory:true` identifies a memory snapshot with its paired disk state; `false` identifies a disk-only capture. Ordinary Pause sources are excluded. Listing reads metadata only: it neither resumes the sandbox nor waits for Export or physical cleanup. Captures remain visible after Resume and service restart until consumed or deleted with their parent. Artifact paths and holder details are not exposed.
+
+A list is a view at query time. If Pause is still executing, an empty result does not prove it will not commit later; check sandbox state and query again after it settles. A concurrent Export/Delete can consume a listed ID, so a subsequent Delete may return **404**. Multiple callers must coordinate which captures they own; a failed Pause does not make every listed checkpoint disposable. Deletion releases quota; files still needed by Resume or readers can remain until safe cleanup. Through a cluster Router, use the stable Sandbox ID and the usual Group, RouteKey and API-key headers; the request goes to the node’s control API without waking the guest.
 
 <a id="sandbox-export"></a>
 
