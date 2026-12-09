@@ -49,7 +49,19 @@ When export finishes on the current paused source with `keepSource:false`, the n
 
 | Operation | Method and path | Request and prerequisites | Success and effects |
 | --- | --- | --- | --- |
-| List workspaces | `GET /sandboxes/{id}/workspaces` | Supply the owner’s Sandbox ID. | **200** with a `workspaces` array containing each disk’s name, mounts, state and size when available. |
+| List workspaces | `GET /sandboxes/{id}/workspaces` | Supply the owner’s Sandbox ID. The sandbox must be running or paused; other lifecycle states or unavailable disk state return **503**. | **200** with a `workspaces` array containing each disk’s `name`, `mounts`, `state` (`unattached`, `attaching` or `attached`) and optional `sizeBytes` (disk capacity in bytes). |
+
+Example response:
+
+```json
+{
+  "workspaces": [
+    {"name":"project","mounts":[{"path":"/data","subpath":"src"}],"state":"attached","sizeBytes":8589934592}
+  ]
+}
+```
+
+`sizeBytes` is the disk capacity, not filesystem used/free space, allocated blocks, host-side active data or shared-storage snapshot usage. Those usage measurements are not exposed by this endpoint. The `node-ctl workspace list` `BYTES` column reports the same capacity.
 | Attach a disk | `POST /sandboxes/{id}/workspaces/attach` | Supply one `name` query parameter identifying an empty slot on a running sandbox. Use `{"disk":{}}` for the default disk, a DiskV1 under `disk`, or `{"disk":{"migrationToken":"kwt1.…"}}`. | **204** once the disk is attached. The guest mounts it when the configured path is accessed. |
 
 <a id="workspace-export"></a>
