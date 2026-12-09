@@ -234,6 +234,20 @@ extension 共用 conductor 领域实现及最终当前绑定校验, 包括 pause
 被复用时既有的插入绑定凭据和系统身份校验. Stats 和 telemetry 均不
 创建 Create/Resume barrier.
 
+<a id="workspace-filesystem-usage"></a>
+
+### Workspace 文件系统占用
+
+`GET /sandboxes/{id}/workspaces` 返回 `sizeBytes`，表示磁盘逻辑容量，不是已用空间。需要读取 Guest 文件系统占用时，使用原生 `GET /sandboxes/{id}/stats/usage`，查看 `current`、`saved` 或 `history` 中的 `filesystem.root` 和 `filesystem.disk-N`。
+
+- `filesystem.root` 表示 Guest 根目录对应的受管理可写 ext4 文件系统。
+- `filesystem.disk-N` 表示一块受管理可写 ext4 数据盘。`N` 是从零开始的受管理磁盘顺序（`disk-0` 至 `disk-7`），不是 Workspace 名称。应通过 portable sandbox 配置中对应的 `boot.disks[]` 项进行映射；指标不会附加 Workspace 名称属性。
+- 每个值表示文件系统块占用：`(f_blocks - f_bfree) * unit`，其中 `unit` 优先使用非零 `f_frsize`，否则使用 `f_bsize`。不使用 `f_bavail`。原生 Gauge 还保留采样值、时间积分面积和采样覆盖率；它不是持续刷新的即时查询。
+
+这是 Guest 文件系统占用，不是原始块设备写入/分配计数。只观测受管理的可写 ext4 文件系统；不会枚举任意挂载、NFS/FUSE 文件系统或单个 Workspace 子目录。一个 Workspace 即使映射多个挂载路径，仍只有一个磁盘级观测。这些原生逐文件系统名称不同于 envd 的单组 E2B `disk_total`/`disk_used` 指标；后者没有 Workspace 身份，不能归属到具名 Workspace。原生 usage 独立于 Telemetry，并可在不唤醒暂停沙箱的情况下读取，详见[原生用量](#native-usage)。
+
+Workspace API 和原生 usage 均不提供按 Workspace 统计的宿主机活动 diffstore 字节数或共享存储快照层字节数。Telemetry 的 `cache`、`store` Host 来源是节点级服务观测，不是按 Workspace 归属的物理存储计量接口。不能从 `sizeBytes` 或 Guest 文件系统占用推导这些物理消耗。
+
 <a id="node-observation-configuration"></a>
 
 ## 节点观测配置

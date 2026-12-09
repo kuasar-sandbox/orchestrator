@@ -62,7 +62,7 @@ Example response:
 }
 ```
 
-`sizeBytes` is the disk capacity, not filesystem used/free space, allocated blocks, host-side active data or shared-storage snapshot usage. Those usage measurements are not exposed by this endpoint. The `node-ctl workspace list` `BYTES` column reports the same capacity.
+`sizeBytes` is the disk capacity, not filesystem used/free space, allocated blocks, host-side active data or shared-storage snapshot usage. Those usage measurements are not exposed by this endpoint. For Guest-side filesystem occupancy, use [native usage](observability.md#workspace-filesystem-usage); it reports managed filesystems by disk order, not by Workspace name. Per-Workspace host active diffstore bytes and shared-storage snapshot-layer bytes are not exposed. The `node-ctl workspace list` `BYTES` column reports the same capacity.
 
 <a id="workspace-export"></a>
 

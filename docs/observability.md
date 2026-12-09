@@ -238,6 +238,20 @@ insert-bound credentials and system identity when a paused SandboxID is reused.
 Neither stats nor
 telemetry creates a Create/Resume barrier.
 
+<a id="workspace-filesystem-usage"></a>
+
+### Workspace filesystem occupancy
+
+`GET /sandboxes/{id}/workspaces` reports `sizeBytes`, the disk's logical capacity. It does not report used space. For Guest-side filesystem occupancy, use the native `GET /sandboxes/{id}/stats/usage` endpoint and inspect `filesystem.root` and `filesystem.disk-N` in its `current`, `saved` or `history` data.
+
+- `filesystem.root` measures the managed writable ext4 filesystem for the Guest root.
+- `filesystem.disk-N` measures one managed writable ext4 data disk. `N` is the zero-based managed disk order (`disk-0` through `disk-7`), not the Workspace name. Map it through the matching `boot.disks[]` entry in the portable sandbox configuration; the Workspace name is not added as a metric attribute.
+- Each value is filesystem block occupancy: `(f_blocks - f_bfree) * unit`, where `unit` is nonzero `f_frsize`, otherwise `f_bsize`. It does not use `f_bavail`. The native Gauge also retains its sampled value, time-integrated area and sampling coverage; it is not a continuously refreshed query.
+
+This is Guest filesystem occupancy, not a raw block-device write/allocation counter. Only managed writable ext4 filesystems are observed; arbitrary mounts, NFS/FUSE filesystems and individual Workspace subpaths are not enumerated. A Workspace with multiple mount paths still has one disk-level observation. These native per-filesystem names are distinct from envd's single E2B `disk_total`/`disk_used` metric pair, which has no per-Workspace identity and cannot attribute usage to a named Workspace. The native usage reader is independent of Telemetry and can read a paused sandbox without waking it; see [native usage](#native-usage).
+
+The Workspace API and native usage do not expose per-Workspace host-side active diffstore bytes or shared-storage snapshot-layer bytes. Telemetry's `cache` and `store` Host sources are node-scope service observations, not a per-Workspace physical-storage accounting interface. Do not infer those physical costs from `sizeBytes` or Guest filesystem occupancy.
+
 <a id="node-observation-configuration"></a>
 
 ## Node observation configuration
