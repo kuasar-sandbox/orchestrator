@@ -284,6 +284,7 @@ runtime 严格完成 readiness wire→(e2b)直接 `POST /init` 置 env/默认用
 [Workspace HTTP API](node-api_zh.md#workspace-api) 列出查看、接盘和导出操作。[导出单个 Workspace](node-api_zh.md#workspace-export) 提供可直接调用的 HTTP 示例。
 
 一个 workspace 将一块具名数据盘映射到 Guest 的一个或多个目录。任务可写入这些目录，暂停沙箱 A，然后把盘交给沙箱 B。B 可以选择不同的挂载路径。每个使用该盘的实例均有独立的可写层。
+挂载 Workspace 不会修改磁盘上已有的属主或权限位，声明中也没有 UID/GID 覆盖项。若工作负载以非 root 用户运行，需预先确保磁盘根目录及选定 subpath 的 Unix 属主、权限位或 ACL 允许该 UID/GID 访问；否则挂载可以成功，但应用读写会因权限不足失败。
 
 通过现有的 `POST /sandboxes` 或 `POST /v3/templates` 声明 workspace。在 `X-Kuasar-Sandbox-Workspace` 请求头中传 JSON 数组，或将同一数组编码为 `metadata["kuasar-sandbox.workspace"]` 的字符串值。同时提供时以请求头为准。例如，以下单行数组为任务预留盘位和两个挂载目录：
 
