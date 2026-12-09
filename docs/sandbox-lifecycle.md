@@ -316,7 +316,7 @@ node-ctl workspace export "$A" --name project |
   node-ctl workspace attach "$B" --name project --token-file -
 ```
 
-Workspace export returns the token and complete disk reference report from the
+Workspace export returns [the token and complete disk reference report](node-api.md#export-results) from the
 same final DiskV1. `diskRefs` is sorted and unique, containing `base` and every
 `base_from_refs` entry; capacity and recovery order stay in the unchanged kwt1
 payload. There is no `diskRef` field at either layer. For example, a disk with
@@ -904,7 +904,7 @@ The name itself is the directory key: every publication of one logical entity â€
 
 The authenticated `POST /sandboxes/{id}/export` request remains
 `{"toTemplate":false,"keepSource":true}`. Its successful response preserves the
-existing `result` field and includes the corresponding publication report.
+existing `result` field and includes the corresponding [publication report](node-api.md#export-results).
 A complete Sandbox report is:
 
 ```json

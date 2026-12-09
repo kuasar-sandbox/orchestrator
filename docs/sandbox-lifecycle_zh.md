@@ -338,7 +338,7 @@ node-ctl workspace export "$A" --name project |
   node-ctl workspace attach "$B" --name project --token-file -
 ```
 
-Workspace 导出的 token 与完整磁盘报告来自同一份最终 DiskV1。`diskRefs` 排序去重，
+Workspace 导出的 [token 与完整磁盘报告](node-api_zh.md#export-results)来自同一份最终 DiskV1。`diskRefs` 排序去重，
 包含 `base` 与全部 `base_from_refs`；容量及恢复层序仍保存在未改变的 kwt1 载荷中。
 各层均不设 `diskRef`。例如，仅含一个不可变层且没有已知移除引用的磁盘返回：
 
@@ -839,7 +839,7 @@ conductor 与 task reader 共用 `internal/reflocation` 的 deterministic 解析
 
 需属主鉴权的 `POST /sandboxes/{id}/export` 请求仍为
 `{"toTemplate":false,"keepSource":true}`。成功响应保留既有 `result`，并包含对应
-发布报告。完整的 Sandbox 报告为：
+[发布报告](node-api_zh.md#export-results)。完整的 Sandbox 报告为：
 
 ```json
 {"result":"kmt1.…","refs":true,"sandboxRef":"manifest://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","sandboxRefs":["manifest://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],"removedRefs":[]}

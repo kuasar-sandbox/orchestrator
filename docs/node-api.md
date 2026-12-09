@@ -4,7 +4,7 @@
 
 Use a node's Conductor API address (`E2B_API_URL`) for these requests. Supply the tenant's `X-API-KEY` header. The health check is public. Group operations and exec-session creation require the explicit `X-API-KEY` header. Other authenticated routes also accept the same key as `Authorization: Bearer <key>`. Operations on an existing sandbox use its node-local Sandbox ID.
 
-[Sandbox lifecycle](#sandbox-api) · [Export a sandbox](#sandbox-export) · [Workspaces](#workspace-api) · [Export one workspace](#workspace-export) · [Template builds](#build-api) · [Groups](#groups) · [Stats and metrics](#observations) · [Traffic hold](#traffic-hold) · [Exec sessions](#exec-session) · [Health](#health)
+[Sandbox lifecycle](#sandbox-api) · [Export a sandbox](#sandbox-export) · [Workspaces](#workspace-api) · [Export one workspace](#workspace-export) · [Export result formats](#export-results) · [Template builds](#build-api) · [Groups](#groups) · [Stats and metrics](#observations) · [Traffic hold](#traffic-hold) · [Exec sessions](#exec-session) · [Health](#health)
 
 For guest commands and file transfers, use the [Proxy data endpoint](node-proxy.md#connect-a-client). For a deployment with a cluster Router, see its [supported inputs and routing rules](cluster.md#request-inputs).
 
@@ -41,7 +41,7 @@ curl --fail-with-body -X POST "${E2B_API_URL}/sandboxes/${SANDBOX_ID}/export" \
   -d '{"keepSource":true}'
 ```
 
-When export finishes on the current paused source with `keepSource:false`, the node accepts deletion of that sandbox. When `checkpointID` is supplied, success consumes only that checkpoint and preserves its parent, including a parent that has resumed. Combining `checkpointID` with `keepSource:true` returns **400**. See [source retention and concurrent Resume](sandbox-lifecycle.md#export-source-retention) and the [response fields](sandbox-lifecycle.md#publication-and-migration).
+When export finishes on the current paused source with `keepSource:false`, the node accepts deletion of that sandbox. When `checkpointID` is supplied, success consumes only that checkpoint and preserves its parent, including a parent that has resumed. Combining `checkpointID` with `keepSource:true` returns **400**. See [export result formats](#export-results), [source retention and concurrent Resume](sandbox-lifecycle.md#export-source-retention) and the [response fields](sandbox-lifecycle.md#publication-and-migration).
 
 <a id="workspace-api"></a>
 
@@ -70,7 +70,74 @@ curl --fail-with-body -X POST "${E2B_API_URL}/sandboxes/${SANDBOX_ID}/workspaces
 
 A missing or repeated `name` returns **400**. Exporting a declared workspace while its sandbox is running returns **409**.
 
-The token covers the whole disk, including directories outside the guest mounts. Use it as `disk.migrationToken` to attach that disk to an empty slot on another sandbox of the same tenant. See [workspace declaration, attachment and export](sandbox-lifecycle.md#workspace-storage).
+The token covers the whole disk, including directories outside the guest mounts. Use it as `disk.migrationToken` to attach that disk to an empty slot on another sandbox of the same tenant. See [disk token and reference fields](#workspace-migration-token) and [workspace declaration, attachment and export](sandbox-lifecycle.md#workspace-storage).
+
+<a id="export-results"></a>
+
+## Export results and artifact references
+
+Both export endpoints return a JSON object. Save the complete `result` string and pass it unchanged to the receiving API. Disk and memory contents stay in the published artifacts, which the receiving node must be able to read.
+
+| What you want to do | Result to save | How to use it |
+| --- | --- | --- |
+| Move a sandbox and preserve its identity | [Sandbox migration token](#sandbox-migration-token) (`kmt1.…`) | Send `{"token":"<result>"}` to `POST /sandboxes/import`. The sandbox is imported paused. |
+| Create another sandbox from the exported state | [Persistent TemplateID](#export-template-id), returned with `toTemplate:true` | Send `{"templateID":"<result>"}` to `POST /sandboxes`. Create assigns the new instance its own identity and lifecycle. |
+| Give another sandbox one workspace disk | [Disk migration token](#workspace-migration-token) (`kwt1.…`) | Send `{"disk":{"migrationToken":"<result>"}}` to `POST /sandboxes/{id}/workspaces/attach?name=project` on a running sandbox owned by the same tenant. The name selects its empty slot. |
+
+When exporting the current paused state, `toTemplate` selects the result and `keepSource` controls retention of the source sandbox after successful finalization. To keep the original sandbox and create another from that state, export with `{"toTemplate":true,"keepSource":true}`, then pass the returned TemplateID to Create.
+
+**Token encoding.** Both migration tokens use their text prefix (`kmt1.` or `kwt1.`) followed by unpadded Base64URL of a random 12-byte nonce, AES-256-GCM ciphertext and a 16-byte authentication tag. The two formats use distinct key derivations. Each complete token is limited to 512 KiB. Clients can pass tokens through without access to the tenant root keys.
+
+<a id="sandbox-migration-token"></a>
+
+### What a sandbox migration token preserves
+
+The node encrypts a version 1 JSON record. Only `env`, `metadata`, `idleTimeout` and `autoReset` may be omitted. An explicit JSON `null` fails token validation.
+
+| Fields | Meaning |
+| --- | --- |
+| `v`, `nodeSandboxID`, `stableID` | Format version, source node-local ID and stable instance identity. Import can use a different local ID while preserving `stableID`. |
+| `templateID`, `profile`, `runtimeDigest` | The template originally used by this sandbox, its profile and the digest of the source node's default runtime at export. For memory restore, the target checks the runtime required by the [selected snapshot](sandbox-lifecycle.md#import-selection). |
+| `resumeSourceKind`, `resumeSourceRef`, `resumeSandboxRef` | The state chosen for this export. The table below shows which artifact each field references. |
+| `createdUnix`, `deadlineUnix`, `idleTimeout`, `autoPauseMemory`, `autoReset` | The sandbox's creation time, original lifecycle deadline, idle timeout and automatic pause/reset settings. |
+| `env`, `metadata` | Application environment and portable metadata. |
+| `apiSecretFingerprint`, `manifestKeyFingerprint` | The receiving node checks these against its admitted tenant credential pair. The tenant root keys stay on the nodes. |
+| `serviceSecret`, `envdAccessToken`, `trafficAccessToken`, `forwardAccessToken` | The sandbox's existing service credentials. The `bare` profile carries empty envd and traffic token fields. |
+
+**E** is a sandbox artifact containing disk state and configuration. **S** is a memory snapshot with a paired E. Both this token and a persistent TemplateID use the artifacts selected for export. Supplying `checkpointID` selects that checkpoint's artifacts. The instance metadata in the token still comes from the parent sandbox at export time.
+
+| Published state | Migration token fields | Persistent TemplateID root | Separate fields in the HTTP response |
+| --- | --- | --- | --- |
+| Disk and configuration (E) | `resumeSourceKind="sandbox"`, `resumeSourceRef=E`, `resumeSandboxRef=""` | `sbx` encodes E | `sandboxRef=E` |
+| Memory snapshot and paired disk state (S/E) | `resumeSourceKind="snapshot"`, `resumeSourceRef=S`, `resumeSandboxRef=E` | `snp` encodes S alone | `snapshotRef=S` and `sandboxRef=E` |
+
+To import a memory snapshot for cold start, send `memory:false` to select its paired E. A whole-sandbox report with `refs:true` includes `sandboxRefs` and `removedRefs`, plus `snapshotRefs` for a memory snapshot. With `refs:false` the full dependencies are unknown. The response still carries `result` and the roots above and omits those lists. See [publication reports](sandbox-lifecycle.md#publication-and-migration).
+
+<a id="export-template-id"></a>
+
+### How to read a persistent TemplateID
+
+The format is `<profile>-<kind>-<base64url(ref)>`. The profile is `e2b` or `bare`. Decode the final component as unpadded Base64URL to read one canonical portable root reference, such as a `manifest://` reference or a file reference with a named storage location. Whole-sandbox export produces `sbx` or `snp`. Build can also produce `img`. Clients can reuse the ID while the referenced artifacts and matching credentials remain available. See [template IDs and artifact references](node-build.md#artifact-identity).
+
+<a id="workspace-migration-token"></a>
+
+### What a workspace migration token preserves
+
+The encrypted JSON is one `DiskV1` object. This example describes an 8 GiB disk with a top layer and one parent. `size` is the logical capacity in bytes. `base_from_refs` lists older layers from nearest to farthest and can be omitted for a single-layer disk.
+
+```json
+{
+  "kind": "disk",
+  "version": 1,
+  "size": 8589934592,
+  "base": "manifest://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "base_from_refs": [
+    "manifest://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  ]
+}
+```
+
+The destination sandbox chooses the disk name and guest mount paths. The HTTP response places `refs:true`, `diskRefs` and `removedRefs` alongside `result`. For the disk above, `diskRefs` lists the `a…` parent before the `b…` top layer because it is sorted and deduplicated. Attach uses the layer order preserved inside the token.
 
 <a id="build-api"></a>
 

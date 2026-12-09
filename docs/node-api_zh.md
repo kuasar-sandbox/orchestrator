@@ -4,7 +4,7 @@
 
 以下请求发往节点 Conductor 的 API 地址（`E2B_API_URL`）。使用租户的 `X-API-KEY` 请求头。健康检查可匿名访问。Group 操作和创建 exec 会话要求显式传入 `X-API-KEY`，其余需要鉴权的接口也接受 `Authorization: Bearer <key>`。操作已有沙箱时，路径中的 `{id}` 填该沙箱在节点上的本地 ID。
 
-[沙箱生命周期](#sandbox-api) · [导出整个沙箱](#sandbox-export) · [Workspace 磁盘](#workspace-api) · [导出单个 Workspace](#workspace-export) · [模板构建](#build-api) · [Group 管理](#groups) · [统计和指标](#observations) · [流量保活计数](#traffic-hold) · [Exec 会话](#exec-session) · [健康检查](#health)
+[沙箱生命周期](#sandbox-api) · [导出整个沙箱](#sandbox-export) · [Workspace 磁盘](#workspace-api) · [导出单个 Workspace](#workspace-export) · [导出结果](#export-results) · [模板构建](#build-api) · [Group 管理](#groups) · [统计和指标](#observations) · [流量保活计数](#traffic-hold) · [Exec 会话](#exec-session) · [健康检查](#health)
 
 在 Guest 中执行命令或传输文件，请使用 [Proxy 数据入口](node-proxy_zh.md#connect-a-client)。通过集群 Router 访问时，见其[支持的请求输入与路由规则](cluster_zh.md#request-inputs)。
 
@@ -41,7 +41,7 @@ curl --fail-with-body -X POST "${E2B_API_URL}/sandboxes/${SANDBOX_ID}/export" \
   -d '{"keepSource":true}'
 ```
 
-以 `keepSource:false` 导出当前暂停状态并完成源端收尾后，节点受理删除该沙箱。指定 `checkpointID` 时，成功后只消费选中的 checkpoint，保留父沙箱，父沙箱可已恢复运行。同时传 `checkpointID` 和 `keepSource:true` 返回 **400**。详见[源对象保留与并发恢复规则](sandbox-lifecycle_zh.md#export-source-retention)及[响应字段](sandbox-lifecycle_zh.md#publication-and-migration)。
+以 `keepSource:false` 导出当前暂停状态并完成源端收尾后，节点受理删除该沙箱。指定 `checkpointID` 时，成功后只消费选中的 checkpoint，保留父沙箱，父沙箱可已恢复运行。同时传 `checkpointID` 和 `keepSource:true` 返回 **400**。详见[导出结果与制品引用](#export-results)、[源对象保留与并发恢复规则](sandbox-lifecycle_zh.md#export-source-retention)及[响应字段](sandbox-lifecycle_zh.md#publication-and-migration)。
 
 <a id="workspace-api"></a>
 
@@ -70,7 +70,74 @@ curl --fail-with-body -X POST "${E2B_API_URL}/sandboxes/${SANDBOX_ID}/workspaces
 
 遗漏或重复传入 `name` 返回 **400**。沙箱仍在运行时，导出它已声明的 Workspace 返回 **409**。
 
-令牌覆盖整盘，包括未映射到 Guest 挂载路径的目录。将该令牌作为 `disk.migrationToken` 即可接入同一租户另一个沙箱的空盘位。详见 [Workspace 声明、接盘和导出](sandbox-lifecycle_zh.md#workspace-storage)。
+令牌覆盖整盘，包括未映射到 Guest 挂载路径的目录。将该令牌作为 `disk.migrationToken` 即可接入同一租户另一个沙箱的空盘位。详见[磁盘令牌与引用字段](#workspace-migration-token)及 [Workspace 声明、接盘和导出](sandbox-lifecycle_zh.md#workspace-storage)。
+
+<a id="export-results"></a>
+
+## 导出结果与制品引用
+
+两个导出接口均返回 JSON 对象。保存完整的 `result` 字符串，在接收端原样传入对应接口。磁盘和内存内容保存在已发布的制品中，接收节点需要能读取这些制品。
+
+| 要完成的操作 | 保存哪个结果 | 接收端如何使用 |
+| --- | --- | --- |
+| 迁移沙箱，保留实例身份 | [沙箱迁移令牌](#sandbox-migration-token)（`kmt1.…`） | 向 `POST /sandboxes/import` 提交 `{"token":"<result>"}`。导入后沙箱处于暂停态。 |
+| 从导出状态创建另一个沙箱 | [持久 TemplateID](#export-template-id)，整机导出时设置 `toTemplate:true` | 向 `POST /sandboxes` 提交 `{"templateID":"<result>"}`。新实例使用自己的身份和生命周期。 |
+| 把一块 Workspace 磁盘交给另一个沙箱 | [磁盘迁移令牌](#workspace-migration-token)（`kwt1.…`） | 在同一租户下选择运行中的接收沙箱，向 `POST /sandboxes/{id}/workspaces/attach?name=project` 提交 `{"disk":{"migrationToken":"<result>"}}`。`name` 选中接收方的空盘位。 |
+
+导出当前暂停状态时，`toTemplate` 选择返回值，`keepSource` 控制成功收尾后是否保留源沙箱。要保留原沙箱，同时从这一状态创建新实例，导出请求传 `{"toTemplate":true,"keepSource":true}`，再用返回的 TemplateID 调用 Create。
+
+**令牌编码。** 两种迁移令牌都以文本前缀（`kmt1.` 或 `kwt1.`）开头，后面是无填充 Base64URL，编码的内容依次为 12 字节随机 nonce、AES-256-GCM 密文和 16 字节认证标签。两种格式使用不同的密钥派生方式，完整令牌的大小上限均为 512 KiB。客户端原样传递令牌即可，租户根密钥由节点使用。
+
+<a id="sandbox-migration-token"></a>
+
+### 沙箱迁移令牌保留哪些信息
+
+节点将下列字段写入版本为 1 的 JSON 记录并加密。`env`、`metadata`、`idleTimeout`、`autoReset` 可以省略，其余字段均须存在。显式传入 JSON `null` 会导致令牌校验失败。
+
+| 字段 | 含义 |
+| --- | --- |
+| `v`、`nodeSandboxID`、`stableID` | 格式版本、源节点上的本地 ID、实例的稳定身份。导入时可以另选本地 ID，`stableID` 保留。 |
+| `templateID`、`profile`、`runtimeDigest` | 源沙箱最初使用的模板、运行配置类型，以及导出时源节点默认 runtime 的摘要。恢复内存时，目标节点检查[所选快照要求的 runtime](sandbox-lifecycle_zh.md#import-selection)。 |
+| `resumeSourceKind`、`resumeSourceRef`、`resumeSandboxRef` | 本次导出选中的恢复状态。各字段对应的制品见下表。 |
+| `createdUnix`、`deadlineUnix`、`idleTimeout`、`autoPauseMemory`、`autoReset` | 沙箱创建时间、原生命周期截止时间、空闲超时和自动暂停、重置策略。 |
+| `env`、`metadata` | 应用环境变量和可迁移的元数据。 |
+| `apiSecretFingerprint`、`manifestKeyFingerprint` | 接收节点用已准入的租户凭据对核验这两个指纹。租户根密钥保存在节点侧。 |
+| `serviceSecret`、`envdAccessToken`、`trafficAccessToken`、`forwardAccessToken` | 随实例保留的服务凭据。`bare` 模式下 envd 和 traffic 两个令牌字段为空字符串。 |
+
+**E** 是保存磁盘状态与配置的沙箱制品，**S** 是有配对 E 的内存快照。迁移令牌和持久 TemplateID 都引用本次选中的制品。传入 `checkpointID` 时使用该 checkpoint 的制品，令牌里的实例元数据仍取自导出时的父沙箱。
+
+| 导出的状态 | 迁移令牌中的恢复字段 | 持久 TemplateID 编码的根引用 | HTTP 响应中的独立字段 |
+| --- | --- | --- | --- |
+| 磁盘与配置（E） | `resumeSourceKind="sandbox"`、`resumeSourceRef=E`、`resumeSandboxRef=""` | `sbx` 编码 E | `sandboxRef=E` |
+| 内存快照与配对磁盘（S/E） | `resumeSourceKind="snapshot"`、`resumeSourceRef=S`、`resumeSandboxRef=E` | `snp` 只编码 S | `snapshotRef=S` 和 `sandboxRef=E` |
+
+导入带内存的迁移令牌时，传 `memory:false` 可选择配对的 E 冷启动。整机导出的发布报告在 `refs:true` 时返回 `sandboxRefs` 和 `removedRefs`，带内存时另有 `snapshotRefs`。`refs:false` 表示完整依赖关系未知，响应仍返回 `result` 和上表的根引用，并省略这些列表。详见[发布报告](sandbox-lifecycle_zh.md#publication-and-migration)。
+
+<a id="export-template-id"></a>
+
+### 如何读取持久 TemplateID
+
+格式为 `<profile>-<kind>-<base64url(ref)>`。`profile` 为 `e2b` 或 `bare`。按无填充 Base64URL 解码最后一段，即得到一个规范的可移植根引用，例如 `manifest://` 引用或带具名存储位置的文件引用。整机导出产生 `sbx` 或 `snp`，Build 还可以产生 `img`。只要引用的制品和对应凭据可用，就可以继续使用该 ID 创建沙箱。详见[模板 ID 与制品引用](node-build_zh.md#artifact-identity)。
+
+<a id="workspace-migration-token"></a>
+
+### Workspace 迁移令牌保留哪些信息
+
+加密的 JSON 是一个 `DiskV1` 对象。下面是一块 8 GiB 磁盘的示例，含最新层和一个父层。`size` 为逻辑容量，单位是字节。`base_from_refs` 从近到远列出更老的依赖层，单层磁盘可省略该字段。
+
+```json
+{
+  "kind": "disk",
+  "version": 1,
+  "size": 8589934592,
+  "base": "manifest://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "base_from_refs": [
+    "manifest://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  ]
+}
+```
+
+接收沙箱自行指定盘名和 Guest 挂载路径。HTTP 响应将 `refs:true`、`diskRefs`、`removedRefs` 与 `result` 并列返回。上例中的 `diskRefs` 会把 `a…` 父层列在 `b…` 最新层之前，因为它按引用排序并去重。接盘时使用令牌内保存的层序。
 
 <a id="build-api"></a>
 
