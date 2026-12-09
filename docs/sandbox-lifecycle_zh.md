@@ -374,7 +374,7 @@ Workspace export 与整机 export 共用节点发布目的地：配置
 几何不能作为创建容量。完整规范 DiskV1 在绑定前保存；重试、暂停恢复和之后的节点
 配置修改继续使用同一选择与私有 writer。owner 不可用时，不会保存猜测容量。
 
-列表对空盘位返回 `unattached`。盘已发布且 conductor 仍在完成 attach 时返回 `attaching`，操作结束后对已发布的磁盘返回 `attached`。容量已知时附带 `sizeBytes`。可使用相同的 Workspace 名称和盘源重试接盘。盘源或沙箱状态冲突返回 409，暂时无法取得磁盘状态时返回 503。
+列表对空盘位返回 `unattached`。盘已发布且 conductor 仍在完成 attach 时返回 `attaching`，操作结束后对已发布的磁盘返回 `attached`。容量已知时附带 `sizeBytes`。`sizeBytes` 是磁盘容量（字节），不是文件系统已用/可用空间、已分配块数、宿主机活动数据量或共享存储快照占用；Workspace API 不提供这些用量指标。`node-ctl workspace list` 输出的 `BYTES` 列也是同一容量值。可使用相同的 Workspace 名称和盘源重试接盘。盘源或沙箱状态冲突返回 409，暂时无法取得磁盘状态时返回 503。
 
 <a id="capture-and-pause"></a>
 
