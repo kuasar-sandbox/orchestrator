@@ -2,7 +2,7 @@
 
 # Orchestrator 使用指南
 
-首次安装请按主项目的[快速开始](https://github.com/kuasar-sandbox/kuasar-sandbox/blob/main/docs/quickstart_zh.md)执行第一个 Guest 命令。请求已经失败时，从[原 Sandbox 或 Build 的排查入口](#diagnose-existing-work)开始。升级服务或遇到数据库故障时，参见[升级与恢复](#upgrade-and-recovery)。
+首次本地体验请按主项目的[快速开始](https://github.com/kuasar-sandbox/kuasar-sandbox/blob/main/docs/quickstart_zh.md)执行第一个 Guest 命令；该流程启动的是私有 quickstart 节点，不是站点部署。部署自己的应用或生产环境，应从主项目的[生产部署流程](https://github.com/kuasar-sandbox/kuasar-sandbox/blob/main/docs/deployment_zh.md#production-start)开始，再使用本指南了解 Orchestrator 组件契约。请求已经失败时，从[原 Sandbox 或 Build 的排查入口](#diagnose-existing-work)开始。升级服务或遇到数据库故障时，参见[升级与恢复](#upgrade-and-recovery)。
 
 [节点 HTTP API 清单](node-api_zh.md) · [导出整个沙箱](node-api_zh.md#sandbox-export) · [导出单个 Workspace](node-api_zh.md#workspace-export)
 
