@@ -6,7 +6,23 @@
 
 从已有镜像构建并发布模板，按产物类型选择目标。节点进程和凭据由[节点指南](node_zh.md)说明，集群 Build 放置由 [Registry](cluster_zh.md) 负责。
 
-**阅读路径：** [运行 Build](#client-workflow) · [制品](#artifact-identity) · [API](#build-api) · [配置](#build-configuration) · [Worker 交接](#task-handoff) · [执行与发布](#execution-and-publication) · [恢复](#recovery)
+**阅读路径：** [Build 输入模型](#build-input-model) · [运行 Build](#client-workflow) · [制品](#artifact-identity) · [API](#build-api) · [配置](#build-configuration) · [Worker 交接](#task-handoff) · [执行与发布](#execution-and-publication) · [恢复](#recovery)
+
+<a id="build-input-model"></a>
+
+## Build 输入模型
+
+Build 服务接收结构化输入；它不是 Docker daemon，也不会在服务端解析 Dockerfile 或构建上下文。一次 Build 从已有 OCI 镜像（`fromImage`）或已发布模板（`fromTemplate`）开始，然后可选执行 `steps` 及应用启动/就绪命令。Dockerfile 工作流必须由客户端工具转换为受支持的输入后再提交；不能把 Dockerfile 直接交给 Node 并期待服务端执行。
+
+| 输入 | 作用 | 运维要求 |
+|---|---|---|
+| `fromImage` | 拉取已有 OCI 镜像作为构建来源。 | Build Guest 必须能够访问该镜像。生产输入建议固定 digest；需要认证时配置租户镜像仓库凭据。 |
+| `fromTemplate` | 从已有 canonical Image、Sandbox E 或 Snapshot S 制品开始。 | 保留 canonical TemplateID、制品完整依赖及租户密钥。Snapshot S 用于定位配对 E；Build 不恢复来源 VM 的内存。 |
+| `steps` | 在 Build Guest 中执行结构化构建步骤。 | 每次完整执行，不提供 step cache；`force` 不会启用或绕过缓存。 |
+| `COPY` / `ADD` 上下文 | 将文件传入 Build 根文件系统。 | 配置 `builder.files_storage`；在所属 Node 上调用 `GET /templates/{tid}/files/{hash}` 协商上传，并在 Trigger 前将字节直接 PUT 到预签名对象存储 URL。控制 API 不中转上下文数据。未配置存储返回 501；上下文未上传会在执行前被拒绝。每个 COPY 操作仅支持一个 source/destination 对。 |
+| `startCmd` / `readyCmd` | 初始化应用，并为 S 目标判断应用是否就绪。 | 未注册显式 target 时，这些命令会影响目标选择；见[按目标执行与发布](#execution-and-publication)。 |
+
+下面的[客户端配方](#client-workflow)刻意使用预先构建、固定 digest 的 `APP_IMAGE`，不需要 COPY 存储。[Build API](#build-api)及 [COPY 上传接口](node-api_zh.md#build-api)说明另一条上下文上传路径。e2b CLI 在客户端处理 Dockerfile 转换/构建步骤；Node 接收转换后的结构化 Build 请求，而不是 Dockerfile 本身。
 
 <a id="client-workflow"></a>
 
