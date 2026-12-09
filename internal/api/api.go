@@ -453,6 +453,7 @@ type Core interface {
 	// successful export consumes that capture and leaves the parent intact.
 	ExportSandbox(ctx context.Context, apiKey, sid string, toTemplate, keepSource bool, checkpointID string) (types.ExportResult, error)
 	DeleteCheckpoint(ctx context.Context, apiKey, sid, checkpointID string) error
+	ListCheckpoints(ctx context.Context, apiKey, sid string) ([]CheckpointInfo, error)
 	ImportSandbox(ctx context.Context, apiKey, token, targetID string, options ImportOptions) (string, error)
 }
 
@@ -539,6 +540,7 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("POST /sandboxes/{id}/workspaces/attach", a.auth(a.attachWorkspace))
 	mux.HandleFunc("POST /sandboxes/{id}/workspaces/export", a.auth(a.exportWorkspace))
 	mux.HandleFunc("POST /sandboxes/{id}/export", a.auth(a.exportSandbox))
+	mux.HandleFunc("GET /sandboxes/{id}/checkpoints", a.auth(a.listCheckpoints))
 	mux.HandleFunc("DELETE /sandboxes/{id}/checkpoints/{checkpointID}", a.auth(a.deleteCheckpoint))
 	mux.HandleFunc("POST /sandboxes/import", a.auth(a.importSandbox))
 	return mux
@@ -1379,6 +1381,28 @@ func (a *API) exportSandbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, out)
+}
+
+// CheckpointInfo is the public projection of a retained capture. Artifact
+// references and memory-holder details remain private to the node.
+type CheckpointInfo struct {
+	CheckpointID string `json:"checkpointID"`
+	Memory       bool   `json:"memory"`
+}
+
+func (a *API) listCheckpoints(w http.ResponseWriter, r *http.Request) {
+	checkpoints, err := a.core.ListCheckpoints(r.Context(), apiKeyFrom(r.Context()), r.PathValue("id"))
+	if err != nil {
+		a.fail(w, err)
+		return
+	}
+	if checkpoints == nil {
+		checkpoints = []CheckpointInfo{}
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, struct {
+		Checkpoints []CheckpointInfo `json:"checkpoints"`
+	}{Checkpoints: checkpoints})
 }
 
 func (a *API) deleteCheckpoint(w http.ResponseWriter, r *http.Request) {

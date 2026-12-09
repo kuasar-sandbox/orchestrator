@@ -23,6 +23,15 @@ func TestSandboxControlUsesOnlyAPIEndpoint(t *testing.T) {
 	var apiHits, dataHits atomic.Int32
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		apiHits.Add(1)
+		if strings.HasSuffix(r.URL.Path, "/checkpoints") {
+			if r.Method != http.MethodGet || r.URL.Path != "/sandboxes/sb-1-g0/checkpoints" || r.Header.Get(HeaderAPIKey) != "e2b_test" {
+				t.Errorf("checkpoint list: wrong node identity or credentials")
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Cache-Control", "no-store")
+			_, _ = io.WriteString(w, `{"checkpoints":[{"checkpointID":"capture-1","memory":true}]}`)
+			return
+		}
 		if strings.HasSuffix(r.URL.Path, "/traffic/hold") {
 			if r.URL.Path != "/sandboxes/sb-1-g0/traffic/hold" || r.Header.Get(HeaderAPIKey) != "e2b_test" {
 				t.Errorf("hold: wrong node identity or credentials")
@@ -71,6 +80,7 @@ func TestSandboxControlUsesOnlyAPIEndpoint(t *testing.T) {
 		{method: http.MethodGet, path: "/sandboxes/sb-1/traffic/hold"},
 		{method: http.MethodPut, path: "/sandboxes/sb-1/traffic/hold"},
 		{method: http.MethodDelete, path: "/sandboxes/sb-1/checkpoints/capture-1"},
+		{method: http.MethodGet, path: "/sandboxes/sb-1/checkpoints"},
 	}
 	for _, test := range requests {
 		var body io.Reader
@@ -95,6 +105,14 @@ func TestSandboxControlUsesOnlyAPIEndpoint(t *testing.T) {
 			}
 			if err != nil || resp.StatusCode != want || string(content) != `{"value":1}` {
 				t.Fatalf("hold %s status=%d body=%q err=%v", test.method, resp.StatusCode, content, err)
+			}
+			continue
+		}
+		if strings.HasSuffix(test.path, "/checkpoints") {
+			content, err := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if err != nil || resp.StatusCode != http.StatusOK || string(content) != `{"checkpoints":[{"checkpointID":"capture-1","memory":true}]}` || resp.Header.Get("Cache-Control") != "no-store" {
+				t.Fatalf("checkpoint list status=%d body=%q err=%v", resp.StatusCode, content, err)
 			}
 			continue
 		}
