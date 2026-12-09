@@ -62,7 +62,7 @@ curl --fail-with-body -X POST "${E2B_API_URL}/sandboxes/${SANDBOX_ID}/export" \
 }
 ```
 
-`sizeBytes` 表示磁盘容量，不是文件系统已用/可用空间、已分配块数、宿主机活动数据量或共享存储快照占用。该接口不提供这些用量指标。`node-ctl workspace list` 输出的 `BYTES` 列也是同一容量值。
+`sizeBytes` 表示磁盘容量，不是文件系统已用/可用空间、已分配块数、宿主机活动数据量或共享存储快照占用。该接口不提供这些用量指标。Guest 文件系统占用应使用[原生 usage](observability_zh.md#workspace-filesystem-usage)读取；它按磁盘顺序报告受管理文件系统，不按 Workspace 名称报告。按 Workspace 统计的宿主机活动 diffstore 字节数和共享存储快照层字节数均未开放。`node-ctl workspace list` 输出的 `BYTES` 列也是同一容量值。
 
 <a id="workspace-export"></a>
 
