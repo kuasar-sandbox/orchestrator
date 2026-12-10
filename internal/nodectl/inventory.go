@@ -58,7 +58,10 @@ func (i *Inventory) Recover(state *State) error {
 	}
 	controlPIDs := make(map[int]bool)
 	retiredVMMs := make(map[string]memorycheckpoint.VMMIdentity)
-	if err := i.recoverRetained(state, controlPIDs, retiredVMMs); err != nil {
+	if err := i.recoverClientAccounts(state, controlPIDs); err != nil {
+		return err
+	}
+	if err := i.requireLegacyDrained(); err != nil {
 		return err
 	}
 	if err := i.scanLeases(state, controlPIDs); err != nil {
@@ -114,6 +117,15 @@ func (i *Inventory) scanLeases(state *State, controlPIDs map[int]bool) error {
 				// cleanup. Re-inspect until it is either charged or safely removed.
 				continue
 			}
+			if lease.Version == resource.InstanceLeaseVersion {
+				covered, err := i.recoverInstanceLease(state, path, lease, controlPIDs)
+				if err != nil {
+					return err
+				}
+				if covered {
+					break
+				}
+			}
 			if !locked {
 				removed, removeErr := resource.RemoveUnlockedLease(path)
 				if removeErr != nil {
@@ -132,15 +144,16 @@ func (i *Inventory) scanLeases(state *State, controlPIDs map[int]bool) error {
 			controlPIDs[owner] = true
 			controllerSocket, socketErr := canonicalControllerSocket(lease.ControllerSocket)
 			if lease.PID != owner || socketErr != nil || controllerSocket != i.ControllerSocket ||
-				entry.Name() != resource.LeaseFilename(lease.SandboxID) || !i.cgroupAllowed(lease.CgroupPath) {
+				entry.Name() != filepath.Base(lease.Path()) || !i.cgroupAllowed(lease.CgroupPath) {
 				if err := i.installUnknownLease(state, path, owner, nil); err != nil {
 					return err
 				}
 				break
 			}
 			lease.ControllerSocket = controllerSocket
-			if state.retainedSourceLease(lease.SandboxID, owner, lease.CgroupPath) {
-				// The source is represented exactly once by its prepared B or R.
+			if covered, err := i.instanceLeaseCovered(state, lease); err != nil {
+				return err
+			} else if covered {
 				break
 			}
 			cacheMaximum, cacheErr := resource.CacheMaximumFromFeatures(lease.ClientFeatures)
@@ -157,6 +170,7 @@ func (i *Inventory) scanLeases(state *State, controlPIDs map[int]bool) error {
 				cacheMaximum, cacheUnknown = i.legacyManagedCacheMaximum(LiveLease{Lease: lease, Path: path, OwnerPID: owner})
 			}
 			err = state.InstallProvisional(ProvisionalSpec{
+				ClientID: lease.ClientID, Process: lease.Process,
 				SandboxID: lease.SandboxID, PeerPID: owner, CgroupPath: lease.CgroupPath,
 				Capacity:              Resources{MemoryBytes: lease.CapacityMemory, CPUMilli: lease.CapacityCPUMilli},
 				ConfiguredAllocatable: Resources{MemoryBytes: lease.FloorMemory, CPUMilli: lease.FloorCPUMilli},
@@ -566,6 +580,32 @@ func (i *Inventory) cgroupAllowed(path string) bool {
 }
 
 func (i *Inventory) ConsumerLive(r Reservation) bool {
+	if resource.ValidClientID(r.ClientID) {
+		alive, err := r.Process.Alive()
+		if err != nil || alive {
+			return true
+		}
+		if r.Role == resource.RoleRuntime && r.CleanupScope != "" {
+			// The exact runtime died. Its dedicated startup scope may still
+			// contain a child with an inherited FD before Register/Split. End
+			// the actual scope and retain Q until the kernel reports it empty.
+			if filepath.Join(r.CleanupScope, "vmm") != r.CgroupPath || !i.cgroupAllowed(r.CgroupPath) {
+				return true
+			}
+			populated, err := readCgroupPopulated(r.CleanupScope)
+			if os.IsNotExist(err) {
+				return false
+			}
+			if err != nil {
+				return true
+			}
+			if populated {
+				_ = os.WriteFile(filepath.Join(r.CleanupScope, "cgroup.kill"), []byte("1"), 0)
+				return true
+			}
+			return false
+		}
+	}
 	if r.LeasePath != "" {
 		_, locked, err := resource.LeaseLockOwner(r.LeasePath)
 		if err != nil && !os.IsNotExist(err) {

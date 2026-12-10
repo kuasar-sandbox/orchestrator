@@ -88,11 +88,21 @@ func (r Resources) Sub(other Resources) Resources {
 // Reservation is controller-owned mutable state. State methods return copies;
 // no caller receives a pointer stored in the maps.
 type Reservation struct {
-	ResourcePool string    `json:"resource_pool,omitempty"`
-	Token        string    `json:"token"`
-	SandboxID    string    `json:"sandbox_id"`
-	PeerPID      int       `json:"sandbox_ctl_pid,omitempty"`
-	CgroupPath   string    `json:"cgroup_path,omitempty"`
+	ClientID       string                   `json:"client_id"`
+	Role           string                   `json:"role,omitempty"`
+	Phase          string                   `json:"phase,omitempty"`
+	Revision       uint64                   `json:"revision,omitempty"`
+	Process        resource.ProcessIdentity `json:"process"`
+	SourceClientID string                   `json:"source_client_id,omitempty"`
+	SplitSource    string                   `json:"split_source,omitempty"`
+	SplitRevision  uint64                   `json:"split_revision,omitempty"`
+
+	ResourcePool string `json:"resource_pool,omitempty"`
+	Token        string `json:"token"`
+	SandboxID    string `json:"sandbox_id"`
+	PeerPID      int    `json:"sandbox_ctl_pid,omitempty"`
+	CgroupPath   string `json:"cgroup_path,omitempty"`
+	CleanupScope string
 	Capacity     Resources `json:"capacity"`
 	// ConfiguredAllocatable.MemoryBytes is settled guest headroom;
 	// ConfiguredAllocatable.CPUMilli retains the CPU guarantee/weight meaning.
@@ -126,9 +136,6 @@ type Reservation struct {
 	StartupExpired bool     `json:"startup_expired,omitempty"`
 	ClientFeatures []string `json:"client_features,omitempty"`
 	Conn           net.Conn `json:"-"`
-	// Protected while a capture's durable retention intent may own this
-	// Budget. Ordinary cleanup cannot mistake a lost commit ACK for release.
-	RetentionPrepared bool `json:"retention_prepared,omitempty"`
 }
 
 func (r Reservation) identity() string {
@@ -165,6 +172,9 @@ type cacheDemandAge struct {
 }
 
 type State struct {
+	accountDirectory string
+	runtimeBySID     map[string]string
+
 	mu sync.Mutex
 	// Configuration publishes State before durable inventory is recovered.
 	// Only the server that owns the controller socket may publish readiness.
@@ -172,11 +182,8 @@ type State struct {
 	// The root gate covers routed insertions and checkpoint ownership changes.
 	// Holding it across route + mutation prevents a stale Sync from recreating
 	// the same SID in its previous pool after a cross-pool handoff.
-	retentionMu   sync.Mutex
-	retentionOps  sync.Mutex // serializes durable receipt transactions, never held by ordinary RPCs
-	retentionRoot *State
-	retained      map[string]*retainedAccount
-	retainedBytes map[string]uint64
+	accountsMu   sync.Mutex
+	accountsRoot *State
 	// A multi-pool State routes the existing controller's operations to ledgers.
 	// Ledgers have no server, admission worker or lifecycle owner of their own.
 	pools         map[string]*State
@@ -188,9 +195,9 @@ type State struct {
 	poolAllocator *Allocator
 	ResolvePool   func(sid string, pid int, cgroup string) (string, error)
 
-	bySID       map[string]*Reservation
-	tokenToSID  map[string]string
-	cgroupToSID map[string]string
+	byCID       map[string]*Reservation
+	tokenToCID  map[string]string
+	cgroupToCID map[string]string
 
 	reservedMemory            uint64
 	reservedCache             uint64
@@ -218,7 +225,7 @@ type State struct {
 // cannot prove the absence of a retained memory obligation. Pool ledgers share
 // the readiness of their controller root.
 func (s *State) InventoryReady() bool {
-	return s != nil && s.retentionOwner().inventoryReady.Load()
+	return s != nil && s.accountsOwner().inventoryReady.Load()
 }
 
 func NewState(physicalMem uint64, physicalCPUMilli uint64,
@@ -233,8 +240,8 @@ func NewState(physicalMem uint64, physicalCPUMilli uint64,
 	return &State{
 		NodeBudget: node, HostReserved: host, OperationalMargin: margin,
 		AllocatablePool: budget.Sub(margin), Wm: wm,
-		bySID: make(map[string]*Reservation), tokenToSID: make(map[string]string),
-		cgroupToSID: make(map[string]string), cacheDemandSince: make(map[string]cacheDemandAge), admissionCacheDemand: make(map[string]cacheDemandAge),
+		byCID: make(map[string]*Reservation), tokenToCID: make(map[string]string),
+		cgroupToCID: make(map[string]string), cacheDemandSince: make(map[string]cacheDemandAge), admissionCacheDemand: make(map[string]cacheDemandAge),
 	}
 }
 
@@ -374,7 +381,7 @@ func (s *State) resourceSnapshotLocked() ResourceSnapshot {
 		Reserved:                  Resources{MemoryBytes: s.reservedMemory, CPUMilli: s.allocatedCPU},
 		CacheAllocated:            s.reservedCache,
 		CacheRecoveryUnknownCount: s.cacheRecoveryUnknownCount,
-		StartupInFlight:           s.startupInFlight, ReservationCount: len(s.bySID),
+		StartupInFlight:           s.startupInFlight, ReservationCount: len(s.byCID),
 		ProvisionalCount: s.provisionalCount, UnknownCount: s.unknownCount,
 		Zone: s.memoryZoneLocked(), RawZone: s.memoryZoneForReservedLocked(s.reservedMemory),
 	}
@@ -426,6 +433,10 @@ func (s *State) addAggregatesLocked(r *Reservation) error {
 // CPU is constant across startup/settled. Zero on the legacy wire means the
 // sandbox omitted allocatable.cpu, so use its declared capacity.
 func runtimeCPU(r *Reservation) uint64 {
+	if r.Role == resource.RoleHolder || r.Phase == resource.PhaseRetiring || r.Phase == resource.PhaseEnded {
+		return 0
+	}
+
 	if r.ConfiguredAllocatable.CPUMilli != 0 {
 		return r.ConfiguredAllocatable.CPUMilli
 	}
@@ -440,7 +451,7 @@ func reservationMemoryCharge(r *Reservation) (uint64, error) {
 }
 
 func aggregateStartupCharge(r *Reservation) uint64 {
-	if r != nil && IsPreSettled(r.Stage) {
+	if r != nil && r.Role != resource.RoleHolder && r.Phase != resource.PhaseRetiring && r.Phase != resource.PhaseEnded && IsPreSettled(r.Stage) {
 		return r.InitialBudget
 	}
 	return 0
@@ -547,8 +558,10 @@ func (s *State) replaceReservationMemoryLocked(r *Reservation, memory uint64) er
 	}
 	old := r.ReservationMemory
 	r.ReservationMemory = memory
+	r.Revision++
 	if err := s.addAggregatesLocked(r); err != nil {
 		r.ReservationMemory = old
+		r.Revision--
 		_ = s.addAggregatesLocked(r)
 		return err
 	}
@@ -608,29 +621,30 @@ func cloneReservation(r *Reservation) Reservation {
 }
 
 func (s *State) deleteLocked(sid string) (*Reservation, error) {
-	if r := s.bySID[sid]; r != nil && r.RetentionPrepared {
-		return nil, fmt.Errorf("checkpoint memory capture still owns reservation")
-	}
 	return s.detachLocked(sid, true)
 }
 
 // Replacement removes an index entry without claiming physical release.
 func (s *State) detachLocked(sid string, released bool) (*Reservation, error) {
-	r := s.bySID[sid]
+	r := s.byCID[sid]
 	if r == nil {
 		return nil, nil
 	}
 	if err := s.removeAggregatesLocked(r); err != nil {
 		return nil, err
 	}
-	delete(s.bySID, sid)
+	delete(s.byCID, sid)
+	activeRuntime := s.runtimeBySID[r.SandboxID] == r.ClientID
+	if activeRuntime {
+		delete(s.runtimeBySID, r.SandboxID)
+	}
 	s.initPressureLocked()
-	if ob, ok := s.pressure.obligations[sid]; released && ok && ob.cleanup && !ob.cleanupOwner && s.retainedBytes[sid] == 0 {
+	if ob, ok := s.pressure.obligations[r.SandboxID]; released && ok && ob.cleanup && !ob.cleanupOwner && !s.hasSandboxClientsLocked(r.SandboxID) {
 		ob.cleanup = false
 		if ob.retired {
-			delete(s.pressure.obligations, sid)
+			delete(s.pressure.obligations, r.SandboxID)
 		} else {
-			s.pressure.obligations[sid] = ob
+			s.pressure.obligations[r.SandboxID] = ob
 		}
 		s.pressure.cleanup--
 	}
@@ -638,37 +652,54 @@ func (s *State) detachLocked(sid string, released bool) (*Reservation, error) {
 	if r.Token != "" {
 		delete(s.cacheDemandSince, r.Token)
 	}
-	if released && s.pressure.exclusive == sid {
+	if released && activeRuntime && s.pressure.exclusive == r.SandboxID {
 		s.pressure.exclusive = ""
 	}
 	s.signalPressureLocked()
-	if r.Token != "" && s.tokenToSID[r.Token] == sid {
-		delete(s.tokenToSID, r.Token)
+	if r.Token != "" && s.tokenToCID[r.Token] == sid {
+		delete(s.tokenToCID, r.Token)
 		if s.poolAllocator != nil {
 			s.poolAllocator.CleanupHistory(r.Token)
 		}
 	}
-	if r.CgroupPath != "" && s.cgroupToSID[r.CgroupPath] == sid {
-		delete(s.cgroupToSID, r.CgroupPath)
+	if r.CgroupPath != "" && s.cgroupToCID[r.CgroupPath] == sid {
+		delete(s.cgroupToCID, r.CgroupPath)
 	}
 	return r, nil
 }
 
 func (s *State) insertLocked(r *Reservation) error {
+	r.ClientID = clientKey(r.ClientID, r.SandboxID)
+	if s.runtimeBySID == nil {
+		s.runtimeBySID = map[string]string{}
+	}
+	if r.Role == "" {
+		r.Role = resource.RoleRuntime
+	}
+	if r.Phase == "" {
+		r.Phase = resource.PhaseActive
+	}
+	if r.Revision == 0 {
+		r.Revision = 1
+	}
+
 	r.ResourcePool = s.PoolName
 	if err := validateReservation(r); err != nil {
 		return err
 	}
-	if _, exists := s.bySID[r.SandboxID]; exists {
+	if _, exists := s.byCID[r.ClientID]; exists {
 		return fmt.Errorf("sandbox %q already has a reservation", r.SandboxID)
 	}
+	if r.Role == resource.RoleRuntime && r.Phase == resource.PhaseActive && s.runtimeLocked(r.SandboxID) != nil {
+		return fmt.Errorf("sandbox %q already has an active runtime", r.SandboxID)
+	}
 	if r.Token != "" {
-		if _, exists := s.tokenToSID[r.Token]; exists {
+		if _, exists := s.tokenToCID[r.Token]; exists {
 			return fmt.Errorf("token already exists")
 		}
 	}
 	if r.CgroupPath != "" {
-		if sid, exists := s.cgroupToSID[r.CgroupPath]; exists && sid != r.SandboxID {
+		if sid, exists := s.cgroupToCID[r.CgroupPath]; exists && sid != r.ClientID {
 			return fmt.Errorf("cgroup %q already belongs to %q", r.CgroupPath, sid)
 		}
 	}
@@ -676,19 +707,25 @@ func (s *State) insertLocked(r *Reservation) error {
 		return err
 	}
 	if r.Token != "" {
-		s.tokenToSID[r.Token] = r.SandboxID
+		s.tokenToCID[r.Token] = r.ClientID
 	}
 	if r.CgroupPath != "" {
-		s.cgroupToSID[r.CgroupPath] = r.SandboxID
+		s.cgroupToCID[r.CgroupPath] = r.ClientID
 	}
-	s.bySID[r.SandboxID] = r
+	s.byCID[r.ClientID] = r
+	if r.Role == resource.RoleRuntime && r.Phase == resource.PhaseActive {
+		s.runtimeBySID[r.SandboxID] = r.ClientID
+	}
 	if err := s.addAggregatesLocked(r); err != nil {
-		delete(s.bySID, r.SandboxID)
-		if r.Token != "" && s.tokenToSID[r.Token] == r.SandboxID {
-			delete(s.tokenToSID, r.Token)
+		delete(s.byCID, r.ClientID)
+		if s.runtimeBySID[r.SandboxID] == r.ClientID {
+			delete(s.runtimeBySID, r.SandboxID)
 		}
-		if r.CgroupPath != "" && s.cgroupToSID[r.CgroupPath] == r.SandboxID {
-			delete(s.cgroupToSID, r.CgroupPath)
+		if r.Token != "" && s.tokenToCID[r.Token] == r.ClientID {
+			delete(s.tokenToCID, r.Token)
+		}
+		if r.CgroupPath != "" && s.cgroupToCID[r.CgroupPath] == r.ClientID {
+			delete(s.cgroupToCID, r.CgroupPath)
 		}
 		return err
 	}
@@ -708,9 +745,13 @@ func validateReservation(r *Reservation) error {
 }
 
 type ProvisionalSpec struct {
+	ClientID string
+	Process  resource.ProcessIdentity
+
 	SandboxID             string
 	PeerPID               int
 	CgroupPath            string
+	CleanupScope          string
 	Capacity              Resources
 	ConfiguredAllocatable Resources
 	ReservationMemory     uint64
@@ -726,17 +767,14 @@ type ProvisionalSpec struct {
 }
 
 func (s *State) InstallProvisional(spec ProvisionalSpec) error {
-	root := s.retentionOwner()
-	root.retentionMu.Lock()
-	defer root.retentionMu.Unlock()
-	if err := root.checkRetainedOwnerLocked(spec.SandboxID, spec.PeerPID, "", spec.ReservationMemory); err != nil {
-		return err
-	}
+	root := s.accountsOwner()
+	root.accountsMu.Lock()
+	defer root.accountsMu.Unlock()
 	return s.installProvisional(spec)
 }
 
 func (s *State) installProvisional(spec ProvisionalSpec) error {
-	if s.pools != nil && s.forSID(spec.SandboxID) == s && s.ResolvePool != nil {
+	if s.pools != nil && s.forClient(spec.ClientID, spec.SandboxID) == s && s.ResolvePool != nil {
 		name, err := s.ResolvePool(spec.SandboxID, spec.PeerPID, spec.CgroupPath)
 		if err != nil {
 			return err
@@ -746,7 +784,7 @@ func (s *State) installProvisional(spec ProvisionalSpec) error {
 		}
 
 	}
-	if p := s.forSID(spec.SandboxID); p != s {
+	if p := s.forClient(spec.ClientID, spec.SandboxID); p != s {
 		return p.installProvisional(spec)
 	}
 	if s.pools != nil {
@@ -773,19 +811,20 @@ func (s *State) installProvisional(spec ProvisionalSpec) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if existing := s.bySID[spec.SandboxID]; existing != nil {
+	if existing := s.byCID[clientKey(spec.ClientID, spec.SandboxID)]; existing != nil {
 		if existing.Provisional && existing.RecoveryKey == spec.RecoveryKey {
 			return nil
 		}
 		return fmt.Errorf("sandbox %q already reserved", spec.SandboxID)
 	}
 	if spec.CgroupPath != "" {
-		if sid, exists := s.cgroupToSID[spec.CgroupPath]; exists {
+		if sid, exists := s.cgroupToCID[spec.CgroupPath]; exists {
 			return fmt.Errorf("cgroup %q already belongs to %q", spec.CgroupPath, sid)
 		}
 	}
 	r := &Reservation{
-		SandboxID: spec.SandboxID, PeerPID: spec.PeerPID, CgroupPath: spec.CgroupPath,
+		ClientID: clientKey(spec.ClientID, spec.SandboxID), Process: spec.Process,
+		SandboxID: spec.SandboxID, PeerPID: spec.PeerPID, CgroupPath: spec.CgroupPath, CleanupScope: spec.CleanupScope,
 		Capacity: spec.Capacity, ConfiguredAllocatable: spec.ConfiguredAllocatable,
 		CacheRecoveryUnknown: spec.CacheRecoveryUnknown,
 		ReservationMemory:    spec.ReservationMemory, CacheReservation: spec.CacheReservation, CacheMax: spec.CacheMax, InitialBudget: spec.InitialBudget, Stage: StageStartup,
@@ -808,17 +847,20 @@ func (s *State) HasCgroup(path string) bool {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_, ok := s.cgroupToSID[path]
+	_, ok := s.cgroupToCID[path]
 	return ok
 }
 
 type AdmitSpec struct {
-	RetainedAdoption      string           // controller-only handoff operation; never trusted from ordinary Admit
+	ClientID string
+	Process  resource.ProcessIdentity
+
 	Admission             *LaunchAdmission // authenticated in-process launch; nil for inventory/tests
 	CacheCoordinated      bool
 	SandboxID             string
 	PeerPID               int
 	CgroupPath            string
+	CleanupScope          string
 	Capacity              Resources
 	ConfiguredAllocatable Resources
 	InitialBudget         uint64
@@ -850,7 +892,7 @@ func provisionalFeaturesMatch(r *Reservation, features []string) bool {
 // never authorizes a new consumer: identity and immutable resource contract
 // must match exactly, and Admit performs the same checks again atomically.
 func (s *State) CanReplayAdmit(spec AdmitSpec) bool {
-	if p := s.forSID(spec.SandboxID); p != s {
+	if p := s.forClient(spec.ClientID, spec.SandboxID); p != s {
 		return p.CanReplayAdmit(spec)
 	}
 	if spec.SandboxID == "" || spec.PeerPID <= 0 || spec.InitialBudget == 0 ||
@@ -859,7 +901,7 @@ func (s *State) CanReplayAdmit(spec AdmitSpec) bool {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	r := s.bySID[spec.SandboxID]
+	r := s.byCID[clientKey(spec.ClientID, spec.SandboxID)]
 	if r == nil || r.PeerPID != spec.PeerPID || r.CgroupPath != spec.CgroupPath ||
 		r.Capacity != spec.Capacity || r.ConfiguredAllocatable != spec.ConfiguredAllocatable || !cacheAdmitMatches(r, spec, false) ||
 		!provisionalFeaturesMatch(r, spec.ClientFeatures) {
@@ -877,17 +919,14 @@ func (s *State) CanReplayAdmit(spec AdmitSpec) bool {
 // new precise reservation. A retry by the same lease owner is idempotent and
 // receives a fresh session token without double charging.
 func (s *State) Admit(spec AdmitSpec) (Reservation, net.Conn, error) {
-	root := s.retentionOwner()
-	root.retentionMu.Lock()
-	defer root.retentionMu.Unlock()
-	if err := root.checkRetainedOwnerLocked(spec.SandboxID, spec.PeerPID, spec.RetainedAdoption, spec.InitialBudget); err != nil {
-		return Reservation{}, nil, err
-	}
+	root := s.accountsOwner()
+	root.accountsMu.Lock()
+	defer root.accountsMu.Unlock()
 	return s.admit(spec)
 }
 
 func (s *State) admit(spec AdmitSpec) (Reservation, net.Conn, error) {
-	if p := s.forSID(spec.SandboxID); p != s {
+	if p := s.forClient(spec.ClientID, spec.SandboxID); p != s {
 		return p.admit(spec)
 	}
 	if s.pools != nil {
@@ -903,8 +942,9 @@ func (s *State) admit(spec AdmitSpec) (Reservation, net.Conn, error) {
 		spec.Now = time.Now()
 	}
 	r := &Reservation{
+		ClientID: clientKey(spec.ClientID, spec.SandboxID), Role: resource.RoleRuntime, Phase: resource.PhaseActive, Revision: 1, Process: spec.Process,
 		Token: spec.Token, SandboxID: spec.SandboxID, PeerPID: spec.PeerPID,
-		CgroupPath: spec.CgroupPath, Capacity: spec.Capacity, ConfiguredAllocatable: spec.ConfiguredAllocatable,
+		CgroupPath: spec.CgroupPath, CleanupScope: spec.CleanupScope, Capacity: spec.Capacity, ConfiguredAllocatable: spec.ConfiguredAllocatable,
 		ReservationMemory: spec.InitialBudget,
 		CacheReservation:  spec.InitialCache,
 		CacheCoordinated:  spec.CacheCoordinated,
@@ -924,20 +964,20 @@ func (s *State) admit(spec AdmitSpec) (Reservation, net.Conn, error) {
 		if claim.Capacity != spec.Capacity {
 			return Reservation{}, nil, fmt.Errorf("resource capacity differs from reserved placement")
 		}
-	} else if s.bySID[spec.SandboxID] == nil && !fits(s.scheduledLocked(), spec.Capacity, s.CapacityLimit) {
+	} else if s.byCID[clientKey(spec.ClientID, spec.SandboxID)] == nil && !fits(s.scheduledLocked(), spec.Capacity, s.CapacityLimit) {
 		return Reservation{}, nil, fmt.Errorf("resource pool scheduling capacity exhausted")
 	}
 	var oldConn net.Conn
-	if s.bySID[spec.SandboxID] == nil && spec.InitialCache > 0 && s.cacheRecoveryUnknownCount > 0 {
+	if s.byCID[clientKey(spec.ClientID, spec.SandboxID)] == nil && spec.InitialCache > 0 && s.cacheRecoveryUnknownCount > 0 {
 		return Reservation{}, nil, &AdmissionWaitError{Outcome: Outcome{Status: OutcomeShortTermBlock, Block: BlockedByCacheRecovery}}
 	}
-	if s.bySID[spec.SandboxID] == nil && spec.Admission != nil {
+	if s.byCID[clientKey(spec.ClientID, spec.SandboxID)] == nil && spec.Admission != nil {
 		oc := s.admissionWithCacheLocked(spec.SandboxID, spec.InitialBudget, spec.InitialCache, *spec.Admission)
 		if oc.Status != OutcomeAdmitted {
 			return Reservation{}, nil, &AdmissionWaitError{Outcome: oc}
 		}
 	}
-	if existing := s.bySID[spec.SandboxID]; existing != nil {
+	if existing := s.byCID[clientKey(spec.ClientID, spec.SandboxID)]; existing != nil {
 		if existing.Provisional {
 			if spec.InitialCache > existing.CacheReservation {
 				return Reservation{}, nil, fmt.Errorf("sandbox %q initial cache reservation exceeds recovered charge", spec.SandboxID)
@@ -974,34 +1014,33 @@ func (s *State) admit(spec AdmitSpec) (Reservation, net.Conn, error) {
 			r.CacheRecoveryUnknown = existing.CacheRecoveryUnknown
 		}
 		oldConn = existing.Conn
-		r.RetentionPrepared = existing.RetentionPrepared
 	}
-	if sid := s.tokenToSID[spec.Token]; sid != "" && sid != spec.SandboxID {
+	if sid := s.tokenToCID[spec.Token]; sid != "" && sid != clientKey(spec.ClientID, spec.SandboxID) {
 		return Reservation{}, nil, fmt.Errorf("token already belongs to sandbox %q", sid)
 	}
-	otherSID := s.cgroupToSID[spec.CgroupPath]
-	if otherSID != "" && otherSID != spec.SandboxID {
-		other := s.bySID[otherSID]
+	otherSID := s.cgroupToCID[spec.CgroupPath]
+	if otherSID != "" && otherSID != clientKey(spec.ClientID, spec.SandboxID) {
+		other := s.byCID[otherSID]
 		if other == nil || !other.Provisional || other.RecoverySource != RecoveryCgroup {
 			return Reservation{}, nil, fmt.Errorf("cgroup %q already belongs to live sandbox %q", spec.CgroupPath, otherSID)
 		}
 	}
 	var replacements []*Reservation
-	if existing := s.bySID[spec.SandboxID]; existing != nil {
+	if existing := s.byCID[clientKey(spec.ClientID, spec.SandboxID)]; existing != nil {
 		replacements = append(replacements, existing)
 	}
-	if otherSID != "" && otherSID != spec.SandboxID {
-		replacements = append(replacements, s.bySID[otherSID])
+	if otherSID != "" && otherSID != clientKey(spec.ClientID, spec.SandboxID) {
+		replacements = append(replacements, s.byCID[otherSID])
 	}
 	if err := s.validateAggregateReplacementLocked(replacements, r); err != nil {
 		return Reservation{}, oldConn, err
 	}
-	if s.bySID[spec.SandboxID] != nil {
-		if _, err := s.detachLocked(spec.SandboxID, false); err != nil {
+	if s.byCID[clientKey(spec.ClientID, spec.SandboxID)] != nil {
+		if _, err := s.detachLocked(clientKey(spec.ClientID, spec.SandboxID), false); err != nil {
 			return Reservation{}, oldConn, err
 		}
 	}
-	if otherSID != "" && otherSID != spec.SandboxID {
+	if otherSID != "" && otherSID != clientKey(spec.ClientID, spec.SandboxID) {
 		if _, err := s.detachLocked(otherSID, false); err != nil {
 			return Reservation{}, oldConn, err
 		}
@@ -1018,10 +1057,14 @@ func (s *State) admit(spec AdmitSpec) (Reservation, net.Conn, error) {
 }
 
 type SyncSpec struct {
+	ClientID string
+	Process  resource.ProcessIdentity
+
 	CacheCoordinated      bool
 	SandboxID             string
 	PeerPID               int
 	CgroupPath            string
+	CleanupScope          string
 	Capacity              Resources
 	ConfiguredAllocatable Resources
 	ReservationMemory     uint64
@@ -1037,17 +1080,14 @@ type SyncSpec struct {
 }
 
 func (s *State) Sync(spec SyncSpec) (Reservation, []net.Conn, error) {
-	root := s.retentionOwner()
-	root.retentionMu.Lock()
-	defer root.retentionMu.Unlock()
-	if err := root.checkRetainedOwnerLocked(spec.SandboxID, spec.PeerPID, "", spec.ReservationMemory); err != nil {
-		return Reservation{}, nil, err
-	}
+	root := s.accountsOwner()
+	root.accountsMu.Lock()
+	defer root.accountsMu.Unlock()
 	return s.syncReservation(spec)
 }
 
 func (s *State) syncReservation(spec SyncSpec) (Reservation, []net.Conn, error) {
-	if s.pools != nil && s.forSID(spec.SandboxID) == s {
+	if s.pools != nil && s.forClient(spec.ClientID, spec.SandboxID) == s {
 		if s.ResolvePool == nil {
 			return Reservation{}, nil, fmt.Errorf("resource pool identity unavailable")
 		}
@@ -1059,7 +1099,7 @@ func (s *State) syncReservation(spec SyncSpec) (Reservation, []net.Conn, error) 
 			return Reservation{}, nil, err
 		}
 	}
-	if p := s.forSID(spec.SandboxID); p != s {
+	if p := s.forClient(spec.ClientID, spec.SandboxID); p != s {
 		return p.syncReservation(spec)
 	}
 	if spec.SandboxID == "" || spec.Token == "" || spec.ReservationMemory == 0 || spec.ReservationMemory > spec.Capacity.MemoryBytes ||
@@ -1077,8 +1117,9 @@ func (s *State) syncReservation(spec SyncSpec) (Reservation, []net.Conn, error) 
 		initialBudget = 0
 	}
 	r := &Reservation{
+		ClientID: clientKey(spec.ClientID, spec.SandboxID), Role: resource.RoleRuntime, Phase: resource.PhaseActive, Revision: 1, Process: spec.Process,
 		Token: spec.Token, SandboxID: spec.SandboxID, PeerPID: spec.PeerPID,
-		CgroupPath: spec.CgroupPath, Capacity: spec.Capacity, ConfiguredAllocatable: spec.ConfiguredAllocatable,
+		CgroupPath: spec.CgroupPath, CleanupScope: spec.CleanupScope, Capacity: spec.Capacity, ConfiguredAllocatable: spec.ConfiguredAllocatable,
 		ReservationMemory: spec.ReservationMemory, CacheReservation: spec.CacheReservation, CacheMax: spec.CacheMax, CacheCoordinated: spec.CacheCoordinated, InitialBudget: initialBudget,
 		Stage: stage, StageEnteredAt: spec.Now, LastHeartbeatAt: spec.Now,
 		RecoverySource: RecoverySynced, LeasePath: spec.LeasePath,
@@ -1098,9 +1139,15 @@ func (s *State) syncReservation(spec SyncSpec) (Reservation, []net.Conn, error) 
 	if claim, ok := s.placements[spec.SandboxID]; ok && claim.Capacity != spec.Capacity {
 		return Reservation{}, nil, fmt.Errorf("state sync capacity differs from reserved placement")
 	}
-	existing := s.bySID[spec.SandboxID]
+	existing := s.byCID[clientKey(spec.ClientID, spec.SandboxID)]
 	if existing != nil {
-		r.RetentionPrepared = existing.RetentionPrepared
+		if existing.Role == resource.RoleHolder || existing.Phase != resource.PhaseActive {
+			return Reservation{}, nil, fmt.Errorf("passive instance cannot StateSync an active budget")
+		}
+		r.Revision = existing.Revision
+		if r.ReservationMemory != existing.ReservationMemory {
+			r.Revision++
+		}
 		if existing.PeerPID > 0 && spec.PeerPID > 0 && existing.PeerPID != spec.PeerPID {
 			return Reservation{}, nil, fmt.Errorf("sandbox %q owner mismatch", spec.SandboxID)
 		}
@@ -1108,16 +1155,16 @@ func (s *State) syncReservation(spec SyncSpec) (Reservation, []net.Conn, error) 
 			oldConns = append(oldConns, existing.Conn)
 		}
 	}
-	if sid := s.tokenToSID[spec.Token]; sid != "" && sid != spec.SandboxID {
+	if sid := s.tokenToCID[spec.Token]; sid != "" && sid != clientKey(spec.ClientID, spec.SandboxID) {
 		return Reservation{}, nil, fmt.Errorf("token already belongs to sandbox %q", sid)
 	}
-	otherSID := s.cgroupToSID[spec.CgroupPath]
+	otherSID := s.cgroupToCID[spec.CgroupPath]
 	// A repaired/now-readable live lease can replace the synthetic unknown
 	// entry only through the same authenticated lease pathname and lock owner.
 	// A PID match alone is not identity and cannot clear another barrier.
 	var unknownLease *Reservation
 	if spec.PeerPID > 0 && spec.LeasePath != "" {
-		for _, candidate := range s.bySID {
+		for _, candidate := range s.byCID {
 			if candidate.Provisional && candidate.RecoverySource == RecoveryUnknownLease &&
 				candidate.LeasePath == spec.LeasePath && candidate.PeerPID == spec.PeerPID {
 				unknownLease = candidate
@@ -1128,8 +1175,8 @@ func (s *State) syncReservation(spec SyncSpec) (Reservation, []net.Conn, error) 
 	if existing == nil && otherSID == "" && unknownLease == nil {
 		return Reservation{}, nil, fmt.Errorf("state sync has no recovered reservation")
 	}
-	if otherSID != "" && otherSID != spec.SandboxID {
-		other := s.bySID[otherSID]
+	if otherSID != "" && otherSID != clientKey(spec.ClientID, spec.SandboxID) {
+		other := s.byCID[otherSID]
 		if other == nil || !other.Provisional || other.RecoverySource != RecoveryCgroup {
 			return Reservation{}, nil, fmt.Errorf("cgroup %q already belongs to live sandbox %q", spec.CgroupPath, otherSID)
 		}
@@ -1141,8 +1188,8 @@ func (s *State) syncReservation(spec SyncSpec) (Reservation, []net.Conn, error) 
 	if existing != nil {
 		replacements = append(replacements, existing)
 	}
-	if otherSID != "" && otherSID != spec.SandboxID {
-		replacements = append(replacements, s.bySID[otherSID])
+	if otherSID != "" && otherSID != clientKey(spec.ClientID, spec.SandboxID) {
+		replacements = append(replacements, s.byCID[otherSID])
 	}
 	if unknownLease != nil {
 		replacements = append(replacements, unknownLease)
@@ -1206,7 +1253,7 @@ func (s *State) syncReservation(spec SyncSpec) (Reservation, []net.Conn, error) 
 		return Reservation{}, oldConns, err
 	}
 	for replaced := range seenReplacement {
-		if _, err := s.detachLocked(replaced.SandboxID, false); err != nil {
+		if _, err := s.detachLocked(replaced.ClientID, false); err != nil {
 			return Reservation{}, oldConns, err
 		}
 	}
@@ -1224,7 +1271,7 @@ func (s *State) syncReservation(spec SyncSpec) (Reservation, []net.Conn, error) 
 }
 
 func (s *State) byTokenLocked(token string) *Reservation {
-	return s.bySID[s.tokenToSID[token]]
+	return s.byCID[s.tokenToCID[token]]
 }
 
 func (s *State) SetSettled(token string, hostMemoryCurrent uint64, now time.Time) (Reservation, bool, error) {
@@ -1295,7 +1342,7 @@ func (s *State) ReconcileAndGrant(token string, current, requested uint64, urgen
 	if r == nil || r.Provisional {
 		return GrantResult{}, false, nil
 	}
-	if r.RetentionPrepared {
+	if r.Role == resource.RoleHolder || r.Phase != resource.PhaseActive {
 		return GrantResult{Reservation: cloneReservation(r)}, true, fmt.Errorf("checkpoint memory capture freezes the current Budget")
 	}
 	if current == 0 || current > r.Capacity.MemoryBytes {
@@ -1460,6 +1507,22 @@ func (s *State) RecordOOM(token string, count uint64) (Reservation, bool) {
 }
 
 func (s *State) Release(token string) (Reservation, bool, error) {
+	p := s.forToken(token)
+	p.mu.Lock()
+	r := p.byTokenLocked(token)
+	var before Reservation
+	if r != nil {
+		before = cloneReservation(r)
+	}
+	p.mu.Unlock()
+	if resource.ValidClientID(before.ClientID) {
+		a, err := s.EndClient(before.ClientID)
+		if err == nil && a.Phase != resource.PhaseReleased {
+			err = fmt.Errorf("source cleanup pending")
+		}
+		return before, true, err
+	}
+
 	if p := s.forToken(token); p != s {
 		r, found, err := p.Release(token)
 		if found && err == nil {
@@ -1469,12 +1532,12 @@ func (s *State) Release(token string) (Reservation, bool, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	r := s.byTokenLocked(token)
+	r = s.byTokenLocked(token)
 	if r == nil {
 		return Reservation{}, false, nil
 	}
 	out := cloneReservation(r)
-	if _, err := s.deleteLocked(r.SandboxID); err != nil {
+	if _, err := s.deleteLocked(r.ClientID); err != nil {
 		return Reservation{}, true, err
 	}
 	return out, true, nil
@@ -1504,7 +1567,7 @@ func (s *State) DropSandboxConnection(sid string, conn net.Conn) (Reservation, b
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	r := s.bySID[sid]
+	r := s.runtimeLocked(sid)
 	if r == nil || r.Conn != conn {
 		return Reservation{}, false
 	}
@@ -1522,20 +1585,20 @@ func (s *State) SweepSnapshot() []Reservation {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := make([]Reservation, 0, len(s.bySID))
-	for _, r := range s.bySID {
+	out := make([]Reservation, 0, len(s.byCID))
+	for _, r := range s.byCID {
 		out = append(out, cloneReservation(r))
 	}
 	return out
 }
 
 func (s *State) MarkStartupExpired(sid, identity string) bool {
-	if p := s.forSID(sid); p != s {
+	if p := s.forClient(sid, sid); p != s {
 		return p.MarkStartupExpired(sid, identity)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	r := s.bySID[sid]
+	r := s.byCID[sid]
 	if r == nil || r.identity() != identity {
 		return false
 	}
@@ -1544,7 +1607,16 @@ func (s *State) MarkStartupExpired(sid, identity string) bool {
 }
 
 func (s *State) RemoveIfIdentity(sid, identity string) (Reservation, bool, error) {
-	if p := s.forSID(sid); p != s {
+	if resource.ValidClientID(sid) {
+		r, ok := s.ClientSnapshot(sid)
+		if !ok || r.identity() != identity {
+			return Reservation{}, false, nil
+		}
+		a, err := s.EndClient(sid)
+		return r, a.Phase == resource.PhaseReleased, err
+	}
+
+	if p := s.forClient(sid, sid); p != s {
 		r, found, err := p.RemoveIfIdentity(sid, identity)
 		if found && err == nil {
 			s.pruneBinding(sid, p)
@@ -1553,7 +1625,7 @@ func (s *State) RemoveIfIdentity(sid, identity string) (Reservation, bool, error
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	r := s.bySID[sid]
+	r := s.byCID[sid]
 	if r == nil || r.identity() != identity {
 		return Reservation{}, false, nil
 	}
@@ -1578,7 +1650,7 @@ func (s *State) SnapshotSandboxResource(sandboxID string) (SandboxResourceSnapsh
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	r := s.bySID[sandboxID]
+	r := s.runtimeLocked(sandboxID)
 	if r == nil {
 		return SandboxResourceSnapshot{}, false
 	}
@@ -1599,8 +1671,8 @@ func (s *State) ReservationViews() []Reservation {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := make([]Reservation, 0, len(s.bySID))
-	for _, r := range s.bySID {
+	out := make([]Reservation, 0, len(s.byCID))
+	for _, r := range s.byCID {
 		out = append(out, cloneReservation(r))
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].SandboxID < out[j].SandboxID })

@@ -4,6 +4,9 @@ set -euo pipefail
 . "${E2E_LIB:?}/orchestrator/execute_env.sh"
 . "$SCRIPT_DIR/execute_checkpoint.sh"
 write_orchestrator_config unset controller
+# This lifecycle case builds one 6 GiB template. Admit that serial startup
+# on a 12 GiB developer host using the same fixture policy as checkpoint E2E.
+sed -i '/^resource_listen:$/a\  watermarks: { startup_factor: 0.8 }' "$WORK/config.yaml"
 start_orchestrator "$WORK/orch.log"
 wait_mmds_listener
 "$BIN/node-ctl" manifest-key add --socket "$WORK/node-ctl.socket" "$MK" >/dev/null
@@ -71,7 +74,7 @@ wait_paused_cleanup "$SID" || fail "W checkpoint cleanup did not finish"
 checkpoint_local_metadata "$SID" "$WORK/w-checkpoint.json"
 B_RUNTIME_ARTIFACT=$(PYTHONPATH="$SCRIPT_DIR" python3 - "$WORK/b-local.json" "$WORK/w-portable-local.json" "$B_LOCAL_PAIR" "$WORK/b-checkpoint.json" "$WORK/w-checkpoint.json" "$W_PORTABLE_ARTIFACT" <<'PY'
 import json, os, sys
-from disk_checkpoint import memory_descriptor, wait_memory_collected
+from disk_checkpoint import memory_details, wait_memory_collected
 
 with open(sys.argv[1], encoding="utf-8") as source:
     parent = json.load(source)
@@ -85,13 +88,13 @@ memory_refs = working.get("FromRefs") or []
 # still materialize one historical H before that unchanged external suffix.
 if memory_refs != parent_refs:
     raise SystemExit(f"working-set external suffix={memory_refs!r}, want {parent_refs!r}")
-descriptor = memory_descriptor(sys.argv[6])
+descriptor = memory_details(sys.argv[6])
 parent_ref = json.loads(sys.argv[3])[2]
 expected_parent = "file://" + os.path.join(os.path.dirname(sys.argv[6]), parent_ref.split("@runtime:", 1)[0].removeprefix("file://"))
 assert descriptor.get("parents") == [expected_parent], (descriptor, expected_parent)
 assert descriptor.get("working_set") is True, descriptor
 parent_path = expected_parent.removeprefix("file://").split("@", 1)[0]
-parent_descriptor = memory_descriptor(parent_path)
+parent_descriptor = memory_details(parent_path)
 assert descriptor["memory_id"] != parent_descriptor["memory_id"], (descriptor, parent_descriptor)
 
 with open(sys.argv[4], encoding="utf-8") as source:

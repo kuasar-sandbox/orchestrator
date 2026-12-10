@@ -2,133 +2,130 @@ package orch
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
-	"net"
+	"github.com/kuasar-sandbox/orchestrator/internal/config"
+	"github.com/kuasar-sandbox/orchestrator/internal/nodectl"
+	"github.com/kuasar-sandbox/orchestrator/internal/store"
+	"github.com/kuasar-sandbox/orchestrator/internal/types"
+	"github.com/kuasar-sandbox/sandboxer/pkg/holder"
+	"github.com/kuasar-sandbox/sandboxer/pkg/memorycheckpoint"
+	"github.com/kuasar-sandbox/sandboxer/pkg/resource"
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
-
-	"github.com/kuasar-sandbox/orchestrator/internal/api"
-	"github.com/kuasar-sandbox/orchestrator/internal/config"
-	"github.com/kuasar-sandbox/orchestrator/internal/nodectl"
-	"github.com/kuasar-sandbox/orchestrator/internal/types"
-	"github.com/kuasar-sandbox/sandboxer/pkg/memorycheckpoint"
-	"github.com/kuasar-sandbox/sandboxer/pkg/resource"
 )
 
-// Exercise the actual node ledger and retention protocol. In particular, no
-// fake ready response may hide a placement still owned by the frozen producer.
+type retirementAccounts struct {
+	state   *nodectl.State
+	server  *nodectl.Server
+	runtime nodectl.Reservation
+	child   resource.ClientAccount
+	objects *holder.Store
+	socket  string
+}
+
+func newRetirementAccounts(t *testing.T, f sandboxFinalizerFixture, m store.RunPoolOwnership) retirementAccounts {
+	t.Helper()
+	state := nodectl.NewState(8<<30, 8000, 0, 0, nodectl.Watermarks{LowFactor: .7, HighFactor: .85, EmergencyFactor: .05, StartupFactor: .5})
+	socket := filepath.Join(shortOrchestratorTestDir(t), "r.sock")
+	server := &nodectl.Server{Path: socket, State: state, Inventory: &nodectl.Inventory{ControllerSocket: socket, Pool: state.AllocatablePool}}
+	if err := server.Listen(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { server.Stop(); server.Owner.Close() })
+	f.o.cfg.ResourceListen = &config.ResourceListenConfig{Enabled: true}
+	f.o.memoryPressure.Store(&nodePressureController{state: state, admission: nodectl.NewAdmissionController(nodectl.AdmissionPolicy{})})
+	process, err := resource.IdentifyProcess(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rid, _ := resource.NewClientID()
+	hid, _ := resource.NewClientID()
+	if _, err := state.ReservePlacement(f.sb.ID, m.RunID, nodectl.Resources{MemoryBytes: 1 << 30, CPUMilli: 1000}, nodectl.OperationCreate, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	runtime, _, err := state.Admit(nodectl.AdmitSpec{ClientID: rid, Process: process, SandboxID: f.sb.ID, PeerPID: process.PID, Token: "source-token", Capacity: nodectl.Resources{MemoryBytes: 1 << 30, CPUMilli: 1000}, InitialBudget: 256 << 20, ConfiguredAllocatable: nodectl.Resources{MemoryBytes: 128 << 20, CPUMilli: 500}, LeasePath: resource.InstanceLeasePath(socket, rid), ClientFeatures: []string{resource.FeatureClientInstances}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	child := resource.ClientAccount{ClientID: hid, SandboxID: f.sb.ID, Role: resource.RoleHolder, Phase: resource.PhasePending, Pool: "default", Revision: 1, Process: process, LeasePath: resource.InstanceLeasePath(socket, hid), SourceClientID: rid}
+	if _, err = state.RegisterHolder(child, "holder-token", nil); err != nil {
+		t.Fatal(err)
+	}
+	objects, err := holder.NewStore(filepath.Join(f.sb.BaseDir, "checkpoint"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	frozen := memorycheckpoint.FrozenObject{Descriptor: memorycheckpoint.Descriptor{Version: 1, MemoryID: m.MemoryID, CheckpointID: m.RetirementCheckpointID, Size: 4096, MapRef: "file://capture.map@digest:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, Producer: process, Inode: 1, Captured: true, SnapshotRef: checkpointSnapshotRef, SandboxRef: checkpointSandboxRef, SourceClientID: rid, ControllerSocket: socket, Capture: memorycheckpoint.CaptureIdentity{Run: memorycheckpoint.RunIdentity{SandboxID: f.sb.ID, InstanceID: f.sb.InstanceID, RunID: m.RunID}, OperationID: m.RetirementOperationID}}
+	if err = frozen.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(frozen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = objects.Create(holder.Record{Version: holder.Version, ID: m.MemoryID, Owner: hid, Origin: holder.Origin{Kind: "memfd", Ref: m.MemoryID, Descriptor: encoded}, Metadata: &holder.Metadata{Role: "memory", Entry: "memory", Size: 4096, PayloadSize: 4096}}); err != nil {
+		t.Fatal(err)
+	}
+	return retirementAccounts{state, server, runtime, child, objects, socket}
+}
+
+func (a retirementAccounts) split(t *testing.T, m store.RunPoolOwnership) {
+	t.Helper()
+	if _, err := a.state.SplitMemory(a.runtime.Token, a.child.ClientID, a.runtime.Revision); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.objects.Update(m.MemoryID, a.child.ClientID, func(r *holder.Record) error { r.ExecutionRetired = true; return nil }); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestPendingHolderRetirementReleasesPlacementBeforeMemorySave(t *testing.T) {
 	f := pendingPauseFixture(t)
 	stopRetirementWorkers(t, f.o)
-	f.o.cfg.ResourceListen = &config.ResourceListenConfig{Enabled: true}
 	m := retiredTestOwnership(t, f)
-	state := nodectl.NewState(8<<30, 8000, 0, 0, nodectl.Watermarks{LowFactor: .7, HighFactor: .85, EmergencyFactor: .05, StartupFactor: .5})
-	f.o.memoryPressure.Store(&nodePressureController{state: state})
+	a := newRetirementAccounts(t, f, m)
 	capacity := nodectl.Resources{MemoryBytes: 1 << 30, CPUMilli: 1000}
-	if _, err := state.ReservePlacement(f.sb.ID, m.RunID, capacity, nodectl.OperationCreate, "", nil); err != nil {
-		t.Fatal(err)
-	}
-
-	// Keep the UDS independent of the longer sandbox fixture path.
-	dir := t.TempDir()
-	socket, cgroups := filepath.Join(dir, "r.sock"), filepath.Join(dir, "cgroups")
-	srv := &nodectl.Server{Path: socket, State: state,
-		Inventory: &nodectl.Inventory{ControllerSocket: socket, CgroupScanPaths: []string{cgroups}, Pool: state.AllocatablePool}}
-	if err := srv.Listen(); err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- srv.Serve(ctx) }()
-	t.Cleanup(func() {
-		cancel()
-		_ = srv.Stop()
-		if err := <-done; err != nil {
-			t.Error(err)
-		}
-	})
-	lease, err := resource.CreateLease(resource.Lease{Version: resource.LeaseVersion, SandboxID: f.sb.ID, PID: os.Getpid(),
-		ControllerSocket: socket, CgroupPath: filepath.Join(cgroups, "source"), CapacityMemory: capacity.MemoryBytes, CapacityCPUMilli: capacity.CPUMilli,
-		FloorMemory: 128 << 20, FloorCPUMilli: 500, StartupMemory: 256 << 20,
-		ClientFeatures: []string{resource.FeatureStateSyncV1, resource.FeatureRetainedMemoryV2}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = lease.Close() })
-	if _, _, err := state.Admit(nodectl.AdmitSpec{SandboxID: f.sb.ID, PeerPID: os.Getpid(), Token: "source-token", CgroupPath: filepath.Join(cgroups, "source"),
-		Capacity: capacity, InitialBudget: 256 << 20, ConfiguredAllocatable: nodectl.Resources{MemoryBytes: 128 << 20, CPUMilli: 500},
-		ClientFeatures: []string{resource.FeatureStateSyncV1, resource.FeatureRetainedMemoryV2}, LeasePath: lease.Path()}); err != nil {
-		t.Fatal(err)
-	}
-	start, err := memorycheckpoint.ProcessStartTime(os.Getpid())
-	if err != nil {
-		t.Fatal(err)
-	}
-	w := testCaptureRecord(t, f, m, func(r *memorycheckpoint.CaptureRecord) {
-		r.Committed, r.RuntimeRetired = false, false
-		r.Holder.StartTime = start
-	})
-	capture := resource.CaptureRetention{CapturePath: w.Path(), MemoryID: m.MemoryID, Epoch: m.MemoryEpoch, OperationID: m.RetirementOperationID}
-	conn, err := net.DialTimeout("unix", socket, time.Second)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = conn.Close() })
-	rpc := func(kind string) {
-		t.Helper()
-		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-		if err := resource.WriteMessage(conn, &resource.Message{Type: kind, SandboxID: f.sb.ID, Token: "source-token", Retention: &capture}); err != nil {
-			t.Fatal(err)
-		}
-		response, err := resource.ReadMessage(conn)
-		if err != nil || response.Type != resource.TypeAck {
-			t.Fatalf("%s = %+v %v", kind, response, err)
-		}
-	}
-	rpc(resource.TypePrepareRetained)
-	if err := w.Update(func(r *memorycheckpoint.CaptureRecord) { r.Committed, r.RuntimeRetired = true, true }); err != nil {
-		t.Fatal(err)
-	}
 	event := runRetirementEvent(m)
-	if _, err := f.o.RunRetirementRole(context.Background(), runKindSandbox, m.RunID, &event); !errors.Is(err, errRetirementPending) {
-		t.Fatalf("prepared B must block placement retirement: %v", err)
+	if _, err := f.o.RunRetirementRole(context.Background(), runKindSandbox, m.RunID, &event); !errors.Is(err, errCaptureOutcomePending) && !errors.Is(err, errRetirementPending) {
+		t.Fatalf("unretired execution accepted: %v", err)
 	}
-	if got := state.ResourceSnapshot(); got.ReservationCount != 1 || got.Reserved.MemoryBytes != 256<<20 {
-		t.Fatalf("parent ACK released protected B: %+v", got)
+	a.split(t, m)
+	if err := f.o.reconcileRetiredRun(context.Background(), m); !errors.Is(err, errRetirementPending) {
+		t.Fatalf("physical cleanup should remain pending: %v", err)
 	}
-	if _, err := state.ReservePlacement(f.sb.ID, "successor", capacity, nodectl.OperationRecovery, "", nil); err == nil {
-		t.Fatal("prepared B allowed a successor before resource commit")
+	if record, _ := a.objects.Read(m.MemoryID); record.Complete {
+		t.Fatal("test waited for localization")
 	}
-	rpc(resource.TypeCommitRetained)
-	// A lost parent reply can recover through the existing run-end worker.
-	if err := f.o.reconcileRetiredRun(context.Background(), m); !errors.Is(err, api.ErrPreviousMemorySavePending) {
-		t.Fatalf("pending holder reconciliation = %v", err)
+	if got := a.state.ResourceSnapshot(); got.Reserved.MemoryBytes != 256<<20 || got.Reserved.CPUMilli != 0 {
+		t.Fatalf("split charge: %+v", got)
 	}
-	if got := w.Read(); got.FileReady || got.RAMReleased {
-		t.Fatal("test accidentally waited for memory saving")
-	}
-	if r, ok := state.RetainedMemory(f.sb.ID); !ok || r.Bytes != 256<<20 || r.MemoryID != m.MemoryID {
-		t.Fatalf("retirement lost frozen memory: %+v %v", r, ok)
-	}
-	if got := state.ResourceSnapshot(); got.ReservationCount != 0 || got.Reserved.MemoryBytes != 256<<20 {
-		t.Fatalf("holding charge must be B=0, R=256MiB: %+v", got)
-	}
-	if _, err := state.ReservePlacement(f.sb.ID, "successor", capacity, nodectl.OperationRecovery, "", nil); err != nil {
-		t.Fatalf("resume cannot reserve while predecessor RAM is pending: %v", err)
+	if _, err := a.state.ReservePlacement(f.sb.ID, "successor", capacity, nodectl.OperationRecovery, "", nil); err != nil {
+		t.Fatal(err)
 	}
 	if _, err := f.o.RunRetirementRole(context.Background(), runKindSandbox, m.RunID, &event); err != nil {
-		t.Fatalf("old parent ACK replay: %v", err)
+		t.Fatal(err)
 	}
-	if _, err := state.ReservePlacement(f.sb.ID, "unexpected-third-run", capacity, nodectl.OperationRecovery, "", nil); err == nil {
-		t.Fatal("old parent replay removed successor placement")
+	if _, err := a.state.ReservePlacement(f.sb.ID, "unexpected-third-run", capacity, nodectl.OperationRecovery, "", nil); err == nil {
+		t.Fatal("old ACK removed successor placement")
 	}
-	if _, found, err := f.o.st.RunPoolOwnership(context.Background(), m.RunID); err != nil || !found || f.o.runs.unit(m.RunID) != m.Unit {
-		t.Fatalf("pending holder lost durable unit identity: %v %v", found, err)
+	if _, err := a.state.EndClient(a.runtime.ClientID); err != nil {
+		t.Fatal(err)
 	}
-	if _, stops := f.lc.stopSnapshot(); stops != 0 {
-		t.Fatal("placement retirement stopped the frozen holder")
+	record, err := f.o.readRunCapture(context.Background(), m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = f.o.releaseRetiredRun(context.Background(), m, record); err != nil {
+		t.Fatal(err)
+	}
+	h, found := a.state.ClientSnapshot(a.child.ClientID)
+	if !found || h.ReservationMemory != 256<<20 {
+		t.Fatal("R cleanup settled independent holder")
+	}
+	if _, found, err := f.o.st.RunPoolOwnership(context.Background(), m.RunID); err != nil || found {
+		t.Fatalf("R ownership remains: %v %v", found, err)
 	}
 }
 

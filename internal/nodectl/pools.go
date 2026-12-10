@@ -2,6 +2,7 @@ package nodectl
 
 import (
 	"fmt"
+	"github.com/kuasar-sandbox/sandboxer/pkg/resource"
 	"math"
 	"math/rand/v2"
 	"sort"
@@ -64,7 +65,7 @@ func NewPoolState(resolved *Resolved) *State {
 	}
 	root.AllocatablePool = Resources{}
 	for _, p := range root.pools {
-		p.retentionRoot = root
+		p.accountsRoot = root
 		root.AllocatablePool = addResourcesSaturating(root.AllocatablePool, p.AllocatablePool)
 	}
 	root.NodeBudget, root.HostReserved, root.OperationalMargin = root.AllocatablePool, Resources{}, Resources{}
@@ -106,7 +107,7 @@ func (s *State) BindResourcePool(sid, name string) error {
 	if old := s.bindings[sid]; old != "" && old != name {
 		p := s.pools[old]
 		p.mu.Lock()
-		busy := p.bySID[sid] != nil
+		busy := p.runtimeLocked(sid) != nil
 		_, placed := p.placements[sid]
 		p.mu.Unlock()
 		if busy || placed {
@@ -129,7 +130,7 @@ func (s *State) forSID(sid string) *State {
 	}
 	for _, p := range s.pools {
 		p.mu.Lock()
-		found := p.bySID[sid] != nil
+		found := p.runtimeLocked(sid) != nil
 		p.mu.Unlock()
 		if found {
 			return p
@@ -141,7 +142,7 @@ func (s *State) forSID(sid string) *State {
 func (s *State) forToken(token string) *State {
 	for _, p := range s.pools {
 		p.mu.Lock()
-		found := p.tokenToSID[token] != ""
+		found := p.tokenToCID[token] != ""
 		p.mu.Unlock()
 		if found {
 			return p
@@ -186,7 +187,11 @@ func addResourcesSaturating(a, b Resources) Resources {
 
 func (s *State) scheduledLocked() Resources {
 	var used Resources
-	for sid, r := range s.bySID {
+	for _, r := range s.byCID {
+		if r.Role == resource.RoleHolder || r.Phase == resource.PhaseRetiring || r.Phase == resource.PhaseEnded {
+			continue
+		}
+		sid := r.SandboxID
 		if _, claimed := s.placements[sid]; !claimed {
 			used = addResourcesSaturating(used, r.Capacity)
 		}
@@ -252,7 +257,7 @@ func (s *State) ReservePlacement(sid, identity string, capacity Resources, op Op
 			}
 			return Placement{}, fmt.Errorf("sandbox %s already owns placement %s", sid, old.Identity)
 		}
-		if p.bySID[sid] != nil {
+		if p.runtimeLocked(sid) != nil {
 			p.mu.Unlock()
 			return Placement{}, fmt.Errorf("sandbox %s still owns running resources", sid)
 		}
@@ -274,7 +279,7 @@ func (s *State) ReservePlacement(sid, identity string, capacity Resources, op Op
 			}
 			return Placement{}, fmt.Errorf("sandbox %s already owns placement", sid)
 		}
-		if c.p.bySID[sid] != nil {
+		if c.p.runtimeLocked(sid) != nil {
 			c.p.mu.Unlock()
 			return Placement{}, fmt.Errorf("sandbox %s still owns running resources", sid)
 		}
@@ -334,7 +339,7 @@ func (s *State) BeginPhase(pool, previousSID, sid, runID string, capacity Resour
 		}
 		return fmt.Errorf("phase already has another placement")
 	}
-	if p.bySID[previousSID] != nil || p.bySID[sid] != nil {
+	if p.runtimeLocked(previousSID) != nil || p.runtimeLocked(sid) != nil {
 		return fmt.Errorf("previous phase resources have not been released")
 	}
 	used := p.scheduledLocked()
@@ -379,8 +384,8 @@ func (s *State) RetireExecution(sid, runID string) error {
 				p.mu.Unlock()
 				continue
 			}
-			if p.bySID[sid] != nil {
-				if _, err := p.deleteLocked(sid); err != nil {
+			if r := p.runtimeLocked(sid); r != nil && !resource.ValidClientID(r.ClientID) {
+				if _, err := p.deleteLocked(r.ClientID); err != nil {
 					p.mu.Unlock()
 					return err
 				}
@@ -406,8 +411,8 @@ func (s *State) RetireExecution(sid, runID string) error {
 	if !ok || c.Identity != runID {
 		return nil
 	}
-	if p.bySID[sid] != nil {
-		if _, err := p.deleteLocked(sid); err != nil {
+	if r := p.runtimeLocked(sid); r != nil && !resource.ValidClientID(r.ClientID) {
+		if _, err := p.deleteLocked(r.ClientID); err != nil {
 			return err
 		}
 	}
@@ -482,7 +487,7 @@ func (s *State) ReleasePlacement(sid, identity string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	claim, ok := p.placements[sid]
-	if !ok || claim.Identity != identity || p.bySID[sid] != nil {
+	if !ok || claim.Identity != identity || p.runtimeLocked(sid) != nil {
 		return false
 	}
 	delete(p.placements, sid)
@@ -501,7 +506,7 @@ func (s *State) pruneBinding(sid string, p *State) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	_, placed := p.placements[sid]
-	if p.bySID[sid] == nil && !placed {
+	if p.runtimeLocked(sid) == nil && !placed {
 		delete(s.bindings, sid)
 	}
 }

@@ -308,7 +308,22 @@ func TestPressureSelectionUsesContinuousAgeAndSoftProtection(t *testing.T) {
 
 func pressureCaptureFixture(t *testing.T) (*Orchestrator, *types.Sandbox, *nodectl.State, *countingLauncher, *checkpointVS, string) {
 	t.Helper()
-	o, sb, _, lc, vs, args := newCheckpointPauseFixture(t, checkpointOrchestratorConfig(t, config.CheckpointLocal), "")
+	cfg := checkpointOrchestratorConfig(t, config.CheckpointLocal)
+	// The positive pressure fixture needs real disk storage even when Go uses
+	// a tmpfs TMPDIR. Keep the database and other temporary state independent.
+	if root := os.Getenv("KUASAR_TEST_DISK_ROOT"); root != "" {
+		dir, err := os.MkdirTemp(root, "pressure-checkpoint-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := os.RemoveAll(dir); err != nil {
+				t.Error(err)
+			}
+		})
+		cfg.Paths.BaseRoot = dir
+	}
+	o, sb, _, lc, vs, args := newCheckpointPauseFixture(t, cfg, "")
 	if err := os.MkdirAll(sb.BaseDir, 0700); err != nil {
 		t.Fatal(err)
 	}

@@ -92,7 +92,7 @@ func TestCacheInventoryUnknownBlocksGrantsWithoutQuotaDemand(t *testing.T) {
 	}
 }
 
-func TestCacheInventoryManagedYAMLRecoversLegacyUpperBound(t *testing.T) {
+func TestCacheInventoryKeepsUnknownManagedBoundAndRejectsLegacyLease(t *testing.T) {
 	for _, lease := range []bool{false, true} {
 		t.Run(fmt.Sprintf("lease=%v", lease), func(t *testing.T) {
 			dir := t.TempDir()
@@ -111,11 +111,19 @@ func TestCacheInventoryManagedYAMLRecoversLegacyUpperBound(t *testing.T) {
 			env := []string{"NODECTL_TEST_HELPER=lease", "NODECTL_SOCKET=" + socket, "NODECTL_SID=" + sid, "NODECTL_CGROUP=" + cg, "NODECTL_PIDFILE=" + filepath.Join(managed, sid+".pid")}
 			if !lease {
 				env = append(env, "NODECTL_NO_LEASE=1")
+			} else {
+				env = append(env, "NODECTL_LEGACY=1")
 			}
 			helper := startHelper(t, env...)
 			s := makeState(4<<30, 0)
 			s.CachePoolCapacity = 32 << 20 // Recovery must retain an over-cap maximum.
 			inventory := &Inventory{ControllerSocket: socket, CgroupScanPaths: []string{root}, ManagedRunRoot: runRoot, Pool: s.AllocatablePool, processVMMCgroup: func(int) string { return cg }, Logf: t.Logf}
+			if lease {
+				if err := inventory.Recover(s); err == nil {
+					t.Fatal("legacy cache owner accepted during upgrade")
+				}
+				return
+			}
 			if err := inventory.Recover(s); err != nil {
 				t.Fatal(err)
 			}
@@ -164,7 +172,7 @@ func TestCacheUnknownSyncEstablishesAuthenticatedUpperBound(t *testing.T) {
 			if _, _, err := s.Sync(sync); err != nil {
 				t.Fatal(err)
 			}
-			if s.cacheRecoveryUnknownCount != 0 || s.reservedCache != 64<<20 || s.reservedMemory != 128<<20 || len(s.bySID) != 1 {
+			if s.cacheRecoveryUnknownCount != 0 || s.reservedCache != 64<<20 || s.reservedMemory != 128<<20 || len(s.byCID) != 1 {
 				t.Fatalf("authenticated sync did not replace barrier independently: %+v", s.ResourceSnapshot())
 			}
 			if result := mustCacheGrant(t, s, "synced", 64<<20, 4<<20, 128<<20, nil); result.GrantedDelta != 0 || result.RecoveryBlocked {

@@ -57,7 +57,7 @@ func TestMultiPoolUnitInstallationAndEnumeration(t *testing.T) {
 		}
 	}
 	entries, err := os.ReadDir(cfg.Units.Dir)
-	if err != nil || len(entries) != 6 || lc.reloads != 1 {
+	if err != nil || len(entries) != 7 || lc.reloads != 1 {
 		t.Fatalf("installation files=%d reloads=%d err=%v", len(entries), lc.reloads, err)
 	}
 	if len(o.runnerPool.pools) != 4 || len(o.builderRunPool.pools) != 3 {

@@ -13,6 +13,7 @@ case "$CHECKPOINT_HOLDER_FORMAT" in local|bundle) ;; *) exit 2 ;; esac
 . "${E2E_LIB:?}/orchestrator/execute_env.sh"
 . "$SCRIPT_DIR/execute_checkpoint.sh"
 . "$SCRIPT_DIR/execute_template.sh"
+export PYTHONPATH="$E2E_LIB/sandboxer${PYTHONPATH:+:$PYTHONPATH}"
 mkdir -p "$CASE_OUT"
 write_orchestrator_config unset controller "$CHECKPOINT_HOLDER_FORMAT"
 sed -i '/^resource_listen:$/a\  watermarks: { startup_factor: 0.8 }' "$WORK/config.yaml"
@@ -129,18 +130,19 @@ PY
 hold_payload_failure() {
     python3 - "$CHECKPOINT_ROOT/$SID/checkpoint" "$CASE_OUT" "$1" <<'PY'
 import json,os,pathlib,resource,sys,time
+from holder_records import captures,read_capture
 root,out,label=pathlib.Path(sys.argv[1]),pathlib.Path(sys.argv[2]),sys.argv[3]
 known={json.loads(p.read_text())['capture_path'] for p in out.glob('*-file-limit.json')}
-paths=[p for p in root.glob('memory/*/*.json') if str(p) not in known]
+paths=[pathlib.Path(r['capture_path']) for r in captures(root) if r['capture_path'] not in known]
 assert len(paths)==1,paths
-path=paths[0];r=json.loads(path.read_text());holder=r['holder']
+path=paths[0];r=read_capture(path);holder=r['holder']
 def identity():
     parts=pathlib.Path(f"/proc/{holder['pid']}/stat").read_text().rsplit(')',1)[1].split()
     assert parts[0]!='Z' and int(parts[19])==holder['start_time'],'retired holder identity changed'
 deadline=time.monotonic()+30
 while True:
-    r=json.loads(path.read_text())
-    assert r['committed'] and r['runtime_retired'] and not r['file_ready'] and not r['ram_released'],'capture did not retain the new RAM obligation'
+    r=read_capture(path)
+    assert r['committed'] and r['runtime_retired'] and not r['file_ready'],'capture did not retain the new RAM obligation'
     identity()
     if 'no space left on device' in r.get('save_error',''):break
     assert time.monotonic()<deadline,'holder did not encounter the injected ENOSPC'
@@ -186,27 +188,28 @@ import json,pathlib,subprocess,sys,time
 node,socket,control,sid,pending,active,out=sys.argv[1:];deadline=time.monotonic()+20
 pending,active=int(pending),int(active)
 while True:
-    accounts=[json.loads(p.read_text()) for p in pathlib.Path(socket+'.retained').glob('*.json')]
+    accounts=[json.loads(p.read_text()) for p in pathlib.Path(socket+'.accounts').glob('*.json')]
     own=[r for r in accounts if r['sandbox_id']==sid]
-    assert len(own)==1 and own[0]['version']==2,own
-    entries=own[0]['captures'];held=[r for r in entries if r['stage']=='held']
+    assert len(own)==1 and own[0]['version']==1,own
+    entries=list(own[0]['clients'].values())
+    held=[r for r in entries if r['role']=='holder' and r['phase']!='released' and r['memory_quota']>0]
     rows=json.loads(subprocess.check_output([node,'resource','list','--socket',socket],text=True)) or []
     pressure=json.loads(subprocess.check_output([node,'resource','pressure','--socket',control],text=True))
-    current=[r for r in rows if r['sandbox_id']==sid]
-    all_r=sum(r['memory']['bytes'] for a in accounts for r in a['captures'] if r['stage']=='held')
-    all_b=sum(r['allocatable_memory'] for r in rows)
-    unique={(r['memory']['memory_id'],r['memory']['epoch']) for r in entries}
-    assert len(unique)==len(entries),'duplicate frozen charge identity'
+    current=[r for r in rows if r['sandbox_id']==sid and r['role']=='runtime' and r['phase']=='active']
+    assert len({r['client_id'] for r in rows})==len(rows),'duplicate client charge'
     for r in entries:
-        record=json.loads(pathlib.Path(r['capture']['capture_path']).read_text())
-        assert record['producer']==r['producer'] and record['memory_id']==r['memory']['memory_id']
-        if r['stage']=='settled':assert record['ram_released'],'settled before exact RAM release'
-    if len(held)==pending and len(current)==active and pressure['reserved_memory']==all_r+all_b:break
-    assert time.monotonic()<deadline,{'expected_held':pending,'actual_held':len(held),'expected_active':active,'actual_active':len(current),'reserved_bytes':pressure['reserved_memory'],'calculated_bytes':all_r+all_b,'capture_stages':[r['stage'] for r in entries]}
+        if r['role']=='holder':
+            assert r['pool'] and r['split_source'],r
+            source=own[0]['clients'][r['split_source']]
+            assert source['role']=='runtime' and source['memory_quota']==0,source
+            if r['phase']=='released':assert source['phase']=='released' and r['memory_quota']==0,r
+    total=sum(r['allocatable_memory'] for r in rows)
+    if len(held)==pending and len(current)==active and pressure['reserved_memory']==total:break
+    assert time.monotonic()<deadline,{'expected_held':pending,'held':held,'current':current,'reserved':pressure['reserved_memory'],'sum':total}
     time.sleep(.1)
-report={'sid':sid,'stage':own[0]['stage'],'account_id':own[0]['id'],'revision':own[0]['revision'],
- 'active_bytes':sum(r['allocatable_memory'] for r in current),'retained_bytes':sum(r['memory']['bytes'] for r in held),
- 'node_reserved_bytes':pressure['reserved_memory'],'captures':[{'id':r['checkpoint_id'],'memory':r['memory'],'stage':r['stage'],'producer':r['producer']} for r in entries]}
+report={'sid':sid,'active_bytes':sum(r['allocatable_memory'] for r in current),
+ 'retained_bytes':sum(r['memory_quota'] for r in held),'node_reserved_bytes':pressure['reserved_memory'],
+ 'captures':[{'client_id':r['client_id'],'memory':{'bytes':r['memory_quota']},'phase':r['phase'],'source':r['split_source']} for r in held]}
 json.dump(report,open(out,'w'),indent=2)
 PY
 }
@@ -292,8 +295,9 @@ import json,pathlib,sqlite3,sys
 with sqlite3.connect(sys.argv[1]) as db:
  assert db.execute('select max_checkpoints from sandboxes where id=?',(sys.argv[2],)).fetchone()==(2,)
  assert db.execute('select checkpoint_id from sandbox_checkpoints where sandbox_id=?',(sys.argv[2],)).fetchall()==[(sys.argv[4],)]
-records=[json.loads(p.read_text()) for p in pathlib.Path(sys.argv[5]).glob('memory/*/*.json')]
-assert len(records)==3 and all(not r.get('ram_released') for r in records)
+from holder_records import captures
+records=captures(sys.argv[5])
+assert len(records)==3 and all(not r['file_ready'] for r in records)
 assert not next(r for r in records if r['checkpoint_id']==sys.argv[3]).get('deleted'),'descendant lost its parent'
 PY
 resume_checkpoint_guest 0
@@ -317,9 +321,10 @@ release_payload_failures
 for _ in $(seq 1 300); do
     if python3 - "$CHECKPOINT_ROOT/$SID/checkpoint" <<'PY'
 import json,pathlib,sys
-records=[json.loads(p.read_text()) for p in pathlib.Path(sys.argv[1]).glob('memory/*/*.json')]
+from holder_records import captures
+records=captures(sys.argv[1])
 assert len(records)==4
-raise SystemExit(0 if all(r.get('file_ready') and r.get('ram_released') and not r.get('discarded') for r in records) else 1)
+raise SystemExit(0 if all(r['file_ready'] and not r['deleted'] for r in records) else 1)
 PY
     then break; fi
     sleep 1
@@ -356,11 +361,10 @@ wait_sandbox_state "$SID" missing 120 || {
 import json,pathlib,re,subprocess,sys
 root,sid,prefix=pathlib.Path(sys.argv[1]),sys.argv[2],sys.argv[3]
 assert re.fullmatch(r'sandbox-runner-[A-Za-z0-9_-]+@',prefix)
-fields=('checkpoint_id','memory_id','epoch','committed','deleted','runtime_retired','file_ready','ram_released','discarded')
+from holder_records import captures
+fields=('checkpoint_id','memory_id','holder_cid','runtime_cid','deleted','runtime_retired','file_ready')
 units=set()
-for path in sorted(root.glob('memory/*/*.json')):
-    try:r=json.loads(path.read_text())
-    except (FileNotFoundError,json.JSONDecodeError):continue
+for r in captures(root):
     if r['producer']['sandbox_id']!=sid:continue
     run=r['producer']['run_id']
     print('terminal-capture',json.dumps(dict(run_id=run,**{k:r.get(k,False) for k in fields})),flush=True)
@@ -375,8 +379,9 @@ PY
         -e 'sandbox delete worker retirement failed' "$WORK/orch-four-holders.log" || true
     fail 'terminal cleanup did not converge after holder cancellation'
 }
-python3 - "$WORK/sandbox-resource.sock.retained" "$SID" <<'PY'
+python3 - "$WORK/sandbox-resource.sock.accounts" "$SID" <<'PY'
 import json,pathlib,sys
-assert not [p for p in pathlib.Path(sys.argv[1]).glob('*.json') if json.loads(p.read_text())['sandbox_id']==sys.argv[2]],'terminal empty account remains'
+accounts=[json.loads(p.read_text()) for p in pathlib.Path(sys.argv[1]).glob('*.json') if json.loads(p.read_text())['sandbox_id']==sys.argv[2]]
+assert len(accounts)==1 and all(r['phase']=='released' and r['memory_quota']==0 for r in accounts[0]['clients'].values()),accounts
 PY
 echo "PASS multiple holders, complete ledger, recovery/admission, quota and terminal cleanup ($CHECKPOINT_HOLDER_FORMAT)"

@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"slices"
+	"sort"
 	"sync"
 	"time"
 
@@ -45,7 +46,7 @@ func (s *Server) Listen() error {
 	if s.State == nil {
 		return errors.New("server: resource state is required")
 	}
-	s.State.retentionOwner().inventoryReady.Store(false)
+	s.State.accountsOwner().inventoryReady.Store(false)
 	if s.Logf == nil {
 		s.Logf = func(string, ...any) {}
 	}
@@ -60,6 +61,9 @@ func (s *Server) Listen() error {
 		return fmt.Errorf("server: controller socket identity changed: configured %s, current %s", s.Identity, identity)
 	}
 	s.Identity = identity
+	if err := s.State.SetAccountDirectory(identity + ".accounts"); err != nil {
+		return err
+	}
 	ownerPath := s.Identity + ".owner"
 	if s.Owner == nil {
 		s.Owner = &OwnerLock{Path: ownerPath}
@@ -109,7 +113,7 @@ func (s *Server) Listen() error {
 	// Host lifecycle workers can already see State while Listen is restoring
 	// inventory. Publish absence/settlement authority only after every recovery
 	// scan and listener initialization has succeeded under the owner lock.
-	s.State.retentionOwner().inventoryReady.Store(true)
+	s.State.accountsOwner().inventoryReady.Store(true)
 	s.Logf("controller listening on %s", s.Path)
 	return nil
 }
@@ -120,7 +124,7 @@ func (s *Server) Serve(ctx context.Context) error {
 		return errors.New("server: not listening")
 	}
 	defer func() {
-		s.State.retentionOwner().inventoryReady.Store(false)
+		s.State.accountsOwner().inventoryReady.Store(false)
 		_ = s.Owner.Close()
 	}()
 	go func() {
@@ -162,7 +166,7 @@ func (s *Server) Serve(ctx context.Context) error {
 // return).
 func (s *Server) Stop() error {
 	if s.State != nil {
-		s.State.retentionOwner().inventoryReady.Store(false)
+		s.State.accountsOwner().inventoryReady.Store(false)
 	}
 	s.mu.Lock()
 	s.stopped = true
@@ -215,8 +219,13 @@ func (s *Server) serveConn(ctx context.Context, conn net.Conn, peerPID int) {
 		if token == "" && req.Token != "" {
 			token = req.Token
 		}
-		resp := s.dispatch(conn, peerPID, req, &token)
-		if (req.Type == TypeAdmit || req.Type == resource.TypeAdoptRetained) && resp == nil {
+		var resp *Message
+		if err := s.authenticateInstanceRequest(peerPID, req, token); err != nil {
+			resp = &Message{Type: TypeError, Reason: "session_required", Msg: err.Error()}
+		} else {
+			resp = s.dispatch(conn, peerPID, req, &token)
+		}
+		if req.Type == TypeAdmit && resp == nil {
 			queuedSID = req.SandboxID
 		}
 		if resp != nil {
@@ -240,12 +249,10 @@ func (s *Server) serveConn(ctx context.Context, conn net.Conn, peerPID int) {
 // the response (or nil if the message has no reply).
 func (s *Server) dispatch(conn net.Conn, peerPID int, req *Message, token *string) *Message {
 	switch req.Type {
-	case resource.TypeGetRetainedAccount:
-		return s.handleRetainedAccount(req)
-	case resource.TypePrepareRetained, resource.TypeCommitRetained, resource.TypeAbortRetained, resource.TypeReleaseRetained:
-		return s.handleRetained(peerPID, req, *token)
-	case resource.TypeAdoptRetained:
-		return s.handleAdmit(conn, peerPID, req, token)
+	case resource.TypeRegister:
+		return s.handleRegisterInstance(conn, peerPID, req, token)
+	case resource.TypeSplitMemory:
+		return s.handleSplitInstance(req, *token, peerPID)
 	case TypeAdmit:
 		return s.handleAdmit(conn, peerPID, req, token)
 	case TypeStateSync:
@@ -263,7 +270,7 @@ func (s *Server) dispatch(conn net.Conn, peerPID int, req *Message, token *strin
 	case TypeHeartbeat:
 		return s.handleHeartbeat(req, *token)
 	case TypeRelease:
-		resp := s.handleRelease(req, *token)
+		resp := s.handleInstanceRelease(req, *token, peerPID)
 		if resp.Type == TypeAck {
 			// Signal the connection loop to drop association only after the
 			// checked aggregate removal committed.
@@ -290,25 +297,6 @@ func (s *Server) dispatch(conn net.Conn, peerPID int, req *Message, token *strin
 // reply. The conn-EOF monitor cancels the queue entry if the client
 // disconnects while queued.
 func (s *Server) handleAdmit(conn net.Conn, peerPID int, req *Message, token *string) *Message {
-	if req.Type == resource.TypeAdoptRetained && s.Inventory != nil {
-		// Reclaim an ended prior attempt before evaluating headroom, including
-		// when its provisional B would otherwise keep the retry in the FIFO.
-		if err := s.Inventory.reconcileRetained(s.State, req.SandboxID); err != nil {
-			return &Message{Type: TypeAdmitResponse, Status: StatusRejected, Msg: err.Error()}
-		}
-	}
-	if req.Type == resource.TypeAdoptRetained && s.State.retainedSnapshot(req.SandboxID) == nil {
-		if req.Retention == nil {
-			return &Message{Type: TypeAdmitResponse, Status: StatusRejected, Msg: "missing retained capture identity"}
-		}
-		proof, err := readRetentionCapture(req.SandboxID, *req.Retention)
-		if err == nil && proof.RAMReleased && resource.HasFeature(req.ClientFeatures, resource.FeatureRetainedMemoryV2) && releasedRetentionInventory(req.SandboxID, *req.Retention, proof) == nil {
-			return &Message{Type: TypeAdmitResponse, Status: StatusRejected, Reason: resource.ReasonRetentionSettledMissing,
-				ClientFeatures: featureResponse(req.ClientFeatures), Msg: "capture RAM released; use ordinary lease admission"}
-		}
-		return &Message{Type: TypeAdmitResponse, Status: StatusRejected, Reason: "checkpoint_memory_unaccounted",
-			Msg: "pending checkpoint memory has no transferable node receipt"}
-	}
 	// A recovered provisional or ACK-lost Admit is already charged. Let the
 	// matching lease owner atomically replace that charge before applying gates
 	// intended only for a new consumer.
@@ -404,16 +392,28 @@ func (s *Server) BuildAdmitOKFromQueue(p *PendingAdmit) (*Message, error) {
 // buildAdmitOK builds the Reservation, inserts it into State, returns
 // the AdmitResponse message. Caller has already token-consumed.
 func (s *Server) buildAdmitOK(conn net.Conn, peerPID int, req *Message, token *string) (*Message, error) {
-	if req.Type == resource.TypeAdoptRetained {
-		return s.buildRetainedAdmitOK(conn, peerPID, req, token)
-	}
-	if err := s.validateOrdinaryRetainedOwner(peerPID, req); err != nil {
-		return nil, err
-	}
 	if req.CacheReclaim != nil && !resource.HasFeature(req.ClientFeatures, FeatureStateSyncV1) {
 		return nil, fmt.Errorf("cache coordination requires lifecycle StateSync recovery")
 	}
 	spec := admitSpecFromRequest(conn, peerPID, req)
+	if req.ClientID != "" {
+		if s.Inventory == nil {
+			return nil, fmt.Errorf("instance inventory required")
+		}
+		live, err := s.Inventory.LookupInstanceLease(req.ClientID, peerPID)
+		if err != nil {
+			return nil, err
+		}
+		if live.Lease.Role != resource.RoleRuntime || live.Lease.SandboxID != req.SandboxID {
+			return nil, fmt.Errorf("runtime lease mismatch")
+		}
+		if err := s.Inventory.ValidateManaged(live, peerPID); err != nil {
+			return nil, err
+		}
+		spec.Process = live.Lease.Process
+		spec.LeasePath = live.Path
+		spec.CleanupScope = live.Lease.CleanupScope
+	}
 	launch, err := s.Admission.resolveLaunch(req.SandboxID, peerPID)
 	if err != nil {
 		return nil, err
@@ -422,7 +422,7 @@ func (s *Server) buildAdmitOK(conn net.Conn, peerPID int, req *Message, token *s
 		return nil, fmt.Errorf("saved-source launch requires BudgetAtSnapshot")
 	}
 	spec.Admission = &launch
-	leasePath := ""
+	leasePath := spec.LeasePath
 	if slices.Contains(req.ClientFeatures, FeatureStateSyncV1) {
 		if s.Inventory == nil {
 			return nil, fmt.Errorf("state-sync client requires lease inventory")
@@ -439,6 +439,9 @@ func (s *Server) buildAdmitOK(conn net.Conn, peerPID int, req *Message, token *s
 			return nil, fmt.Errorf("admit cgroup is outside configured recovery roots")
 		}
 		leasePath = s.Inventory.LeasePath(req.SandboxID)
+		if req.ClientID != "" {
+			leasePath = resource.InstanceLeasePath(s.Identity, req.ClientID)
+		}
 	}
 
 	t := NewToken()
@@ -477,6 +480,7 @@ func (s *Server) buildAdmitOK(conn net.Conn, peerPID int, req *Message, token *s
 func admitSpecFromRequest(conn net.Conn, peerPID int, req *Message) AdmitSpec {
 	initialBudget := initialReservationBudget(req)
 	return AdmitSpec{
+		ClientID:  req.ClientID,
 		SandboxID: req.SandboxID, PeerPID: peerPID, CgroupPath: req.CgroupPath,
 		Capacity:              Resources{MemoryBytes: req.CapacityMemoryBytes, CPUMilli: cpuMilliCeil(float64(req.CapacityCPU))},
 		ConfiguredAllocatable: Resources{MemoryBytes: req.FloorMemoryBytes, CPUMilli: cpuMilliCeil(req.FloorCPU)},
@@ -488,13 +492,21 @@ func admitSpecFromRequest(conn net.Conn, peerPID int, req *Message) AdmitSpec {
 }
 
 func (s *Server) handleStateSync(conn net.Conn, peerPID int, req *Message, token *string) *Message {
-	if err := s.validateOrdinaryRetainedOwner(peerPID, req); err != nil {
-		return &Message{Type: TypeError, Msg: err.Error()}
-	}
 	if s.Inventory == nil {
 		return &Message{Type: TypeError, Msg: "state sync inventory unavailable"}
 	}
-	live, err := s.Inventory.LookupLiveLease(req.SandboxID)
+	var live LiveLease
+	var err error
+	if req.ClientID != "" {
+		live, err = s.Inventory.LookupInstanceLease(req.ClientID, peerPID)
+		if err == nil {
+			if r, ok := s.State.ClientSnapshot(req.ClientID); ok && (r.Role == resource.RoleHolder || r.Phase != resource.PhaseActive) {
+				return s.handleRegisterInstance(conn, peerPID, req, token)
+			}
+		}
+	} else {
+		live, err = s.Inventory.LookupLiveLease(req.SandboxID)
+	}
 	if err != nil {
 		return &Message{Type: TypeError, Msg: "state sync lease: " + err.Error()}
 	}
@@ -520,6 +532,7 @@ func (s *Server) handleStateSync(conn net.Conn, peerPID int, req *Message, token
 	}
 	newToken := NewToken()
 	res, oldConns, reclaim, err := s.cacheCoordinator().Sync(SyncSpec{
+		ClientID: l.ClientID, Process: l.Process, CleanupScope: l.CleanupScope,
 		Token: newToken, SandboxID: l.SandboxID, PeerPID: live.OwnerPID,
 		CgroupPath:            l.CgroupPath,
 		Capacity:              Resources{MemoryBytes: l.CapacityMemory, CPUMilli: l.CapacityCPUMilli},
@@ -622,29 +635,12 @@ func (s *Server) handleHeartbeat(req *Message, token string) *Message {
 	// and StateSync may change this reservation; the response is never a
 	// balloon/cgroup command.
 	reclaim := s.cacheCoordinator().Poll(token)
-	return &Message{Type: TypeAck, NewAllocatable: res.ReservationMemory, CacheReservation: reclaim.Reservation, CacheReclaimTarget: res.CacheReclaimTarget, CacheReclaimSeq: cachePendingReclaimSeq(res), CacheReclaimTask: reclaim.Task, CacheReclaimAck: reclaim.Ack}
-}
-
-func (s *Server) handleRelease(req *Message, token string) *Message {
-	res, found, err := s.State.Release(token)
-	if !found {
-		return &Message{Type: TypeAck}
+	var account *resource.ClientAccount
+	if resource.ValidClientID(res.ClientID) {
+		a := res.account()
+		account = &a
 	}
-	if err != nil {
-		return &Message{Type: TypeError, Msg: err.Error()}
-	}
-	// Both main-pool and startup-pool accounting are derived from
-	// reservations + their Stage; removing the reservation here implicitly
-	// releases both. Wake admission so any short-term-blocked queued
-	// admit can re-evaluate against the freshly returned headroom.
-	wasPreSettled := IsPreSettled(res.Stage)
-	s.Allocator.CleanupHistory(token)
-
-	s.Admission.PushWake()
-
-	s.Logf("release %s sid=%s reason=%s pre_settled=%v",
-		token[:8], res.SandboxID, req.Reason, wasPreSettled)
-	return &Message{Type: TypeAck}
+	return &Message{Type: TypeAck, Account: account, ClientFeatures: featureResponse(res.ClientFeatures), NewAllocatable: res.ReservationMemory, CacheReservation: reclaim.Reservation, CacheReclaimTarget: res.CacheReclaimTarget, CacheReclaimSeq: cachePendingReclaimSeq(res), CacheReclaimTask: reclaim.Task, CacheReclaimAck: reclaim.Ack}
 }
 
 // handleAdminDrain toggles drain mode based on req.Drain. While drained,
@@ -693,7 +689,7 @@ func (s *Server) handleAdminList(req *Message) *Message {
 			lastReport = r.LastReportAt.Unix()
 		}
 		views = append(views, ReservationView{
-			SandboxID: r.SandboxID, PeerPID: r.PeerPID, CgroupPath: r.CgroupPath,
+			SandboxID: r.SandboxID, ClientID: r.ClientID, Role: r.Role, Phase: r.Phase, Pool: r.account().Pool, PeerPID: r.PeerPID, CgroupPath: r.CgroupPath,
 			Capacity: resourceView(r.Capacity), Floor: resourceView(r.ConfiguredAllocatable),
 			AllocatableMemory:     r.ReservationMemory,
 			EffectiveStartupBytes: r.InitialBudget, Stage: r.Stage,
@@ -703,6 +699,7 @@ func (s *Server) handleAdminList(req *Message) *Message {
 		})
 	}
 
+	sort.Slice(views, func(i, j int) bool { return views[i].Key() < views[j].Key() })
 	if req.ListLimit < 0 {
 		return &Message{Type: TypeError, Msg: "admin_list list_limit must not be negative"}
 	}
@@ -718,7 +715,7 @@ func (s *Server) handleAdminList(req *Message) *Message {
 	}
 
 	start := 0
-	for start < len(views) && views[start].SandboxID <= req.ListAfter {
+	for start < len(views) && views[start].Key() <= req.ListAfter {
 		start++
 	}
 	limit := req.ListLimit
@@ -734,7 +731,7 @@ func (s *Server) handleAdminList(req *Message) *Message {
 		candidate := append(page, views[start+len(page)])
 		next := ""
 		if start+len(candidate) < len(views) {
-			next = candidate[len(candidate)-1].SandboxID
+			next = candidate[len(candidate)-1].Key()
 		}
 		probe := &Message{Type: TypeAck, Reservations: candidate, ListNext: next}
 		if err := WriteMessage(io.Discard, probe); err != nil {
@@ -747,7 +744,7 @@ func (s *Server) handleAdminList(req *Message) *Message {
 	}
 	next := ""
 	if start+len(page) < len(views) {
-		next = page[len(page)-1].SandboxID
+		next = page[len(page)-1].Key()
 	}
 	return &Message{Type: TypeAck, Reservations: page, ListNext: next}
 }
@@ -817,13 +814,6 @@ func (i *IdleSweeper) Run(ctx context.Context) {
 }
 
 func (i *IdleSweeper) sweep() {
-	if i.Inventory != nil {
-		if err := i.Inventory.ReconcileRetained(i.State); err != nil {
-			i.Logf("sweep: retained checkpoint memory: %v", err)
-		} else if i.Admission != nil {
-			i.Admission.PushWake()
-		}
-	}
 	now := time.Now()
 	swept := false
 	for _, res := range i.State.SweepSnapshot() {
@@ -834,13 +824,13 @@ func (i *IdleSweeper) sweep() {
 		// Creating-stage TTL.
 		if IsPreSettled(res.Stage) &&
 			now.Sub(res.StageEnteredAt) > i.StartupTTL {
-			i.State.MarkStartupExpired(res.SandboxID, res.identity())
+			i.State.MarkStartupExpired(res.ClientID, res.identity())
 			if live {
 				i.Logf("sweep: sid=%s exceeded startup TTL but consumer is live; retaining charge", res.SandboxID)
 				continue
 			}
 			i.Logf("sweep: sid=%s exceeded startup TTL and consumer is gone, releasing", res.SandboxID)
-			if removed, ok, err := i.State.RemoveIfIdentity(res.SandboxID, res.identity()); err != nil {
+			if removed, ok, err := i.State.RemoveIfIdentity(res.ClientID, res.identity()); err != nil {
 				i.Logf("sweep: sid=%s checked release failed: %v", res.SandboxID, err)
 				continue
 			} else if ok {
@@ -858,7 +848,7 @@ func (i *IdleSweeper) sweep() {
 				continue
 			}
 			i.Logf("sweep: sid=%s heartbeat stale and consumer is gone, releasing", res.SandboxID)
-			if removed, ok, err := i.State.RemoveIfIdentity(res.SandboxID, res.identity()); err != nil {
+			if removed, ok, err := i.State.RemoveIfIdentity(res.ClientID, res.identity()); err != nil {
 				i.Logf("sweep: sid=%s checked release failed: %v", res.SandboxID, err)
 				continue
 			} else if ok {
@@ -908,14 +898,11 @@ func cacheGrantReason(result CacheGrantResult) string {
 // The node advertises a feature only when the client requested it.
 func featureResponse(features []string, coordinated ...bool) []string {
 	var out []string
-	if resource.HasFeature(features, resource.FeatureRetainedMemoryV2) {
-		out = append(out, resource.FeatureRetainedMemoryV2)
-		if resource.HasFeature(features, resource.FeatureDeferredVMMExit) {
-			out = append(out, resource.FeatureDeferredVMMExit)
-		}
+	if resource.HasFeature(features, resource.FeatureClientInstances) {
+		out = append(out, resource.FeatureClientInstances)
 	}
-	if resource.HasFeature(features, resource.FeatureRetainedMemoryV1) {
-		out = append(out, resource.FeatureRetainedMemoryV1)
+	if resource.HasFeature(features, resource.FeatureClientInstances) && resource.HasFeature(features, resource.FeatureDeferredVMMExit) {
+		out = append(out, resource.FeatureDeferredVMMExit)
 	}
 	if resource.HasFeature(features, FeatureCacheBudgetV1) {
 		out = append(out, FeatureCacheBudgetV1)

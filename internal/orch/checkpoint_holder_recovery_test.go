@@ -7,37 +7,33 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
+	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
+	"github.com/kuasar-sandbox/orchestrator/internal/store"
+	"github.com/kuasar-sandbox/orchestrator/internal/types"
+	"github.com/kuasar-sandbox/sandboxer/pkg/holder"
+	"github.com/kuasar-sandbox/sandboxer/pkg/memorycheckpoint"
+	"github.com/kuasar-sandbox/sandboxer/pkg/resource"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
+	"sync"
 	"testing"
 	"time"
-
-	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
-	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
-	"github.com/kuasar-sandbox/orchestrator/internal/api"
-	"github.com/kuasar-sandbox/orchestrator/internal/sandboxcfg"
-	"github.com/kuasar-sandbox/orchestrator/internal/store"
-	"github.com/kuasar-sandbox/orchestrator/internal/types"
-	"github.com/kuasar-sandbox/sandboxer/pkg/ctl"
-	"github.com/kuasar-sandbox/sandboxer/pkg/memory"
-	"github.com/kuasar-sandbox/sandboxer/pkg/memorycheckpoint"
-	"golang.org/x/sys/unix"
 )
 
-type holderProcessSpec struct {
-	Directory   string
-	RunDir      string
-	Record      memorycheckpoint.CaptureRecord
-	Retired     bool
-	Uncommitted bool
+type holderProcessSpec struct{ Directory, ID, Owner string }
+type holderTestStream struct{ sparse.Source }
+
+func (*holderTestStream) Close() error { return nil }
+func holderFixtureStream(data []byte) (fetch.Stream, error) {
+	source, err := sparse.NewSource(bytes.NewReader(data), uint64(len(data)), nil)
+	return &holderTestStream{source}, err
 }
 
-// Use the actual SDK holder in another kernel process, including its record
-// writer, directory lock, immutable memfd and RAM lifetime pin. This is a host
-// integration fixture, not a VMM or a replacement holder implementation.
+// A real process and real unified RPC service, with a deterministic source and
+// save gate. Resource transactions are driven explicitly by the lifecycle test.
 func TestCheckpointHolderProcessHelper(t *testing.T) {
 	raw := os.Getenv("ORCH_CHECKPOINT_HOLDER_SPEC")
 	if raw == "" {
@@ -47,74 +43,96 @@ func TestCheckpointHolderProcessHelper(t *testing.T) {
 	if err := json.Unmarshal([]byte(raw), &spec); err != nil {
 		t.Fatal(err)
 	}
-	m, err := memory.Create("orch-holder-recovery", 4096)
+	objects, err := holder.NewStore(spec.Directory)
 	if err != nil {
 		t.Fatal(err)
 	}
-	copy(m.Bytes(), bytes.Repeat([]byte{0x6d}, 4096))
-	fd, err := memorycheckpoint.ReadOnlyMemfd(m.FD())
+	record, err := objects.Read(spec.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := m.Close(); err != nil {
-		t.Fatal(err)
+	data := bytes.Repeat([]byte{0x6d}, 4096)
+	gate := make(chan struct{})
+	var release sync.Once
+	local := func(_ context.Context, r holder.Record) (fetch.Stream, error) {
+		b, err := os.ReadFile(filepath.Join(spec.Directory, r.LocalRef))
+		if err != nil {
+			return nil, err
+		}
+		return holderFixtureStream(b)
 	}
-	h, err := memorycheckpoint.PrepareHolder(spec.Directory, spec.RunDir, spec.Record, fd, 4096, nil)
+	task := holder.Task{Record: record, Local: local, Cleanup: objects.CleanupOwned,
+		Prepare: func(context.Context) (fetch.Stream, holder.Metadata, error) {
+			s, err := holderFixtureStream(data)
+			return s, *record.Metadata, err
+		},
+		Save: func(ctx context.Context, _ sparse.Source, r holder.Record) (holder.Completion, fetch.Stream, error) {
+			select {
+			case <-gate:
+			case <-ctx.Done():
+				return holder.Completion{}, nil, ctx.Err()
+			}
+			workspace, err := objects.Workspace(r.ID, r.Owner)
+			if err != nil {
+				return holder.Completion{}, nil, err
+			}
+			path := filepath.Join(workspace, "payload")
+			if err := os.WriteFile(path, data, 0600); err != nil {
+				return holder.Completion{}, nil, err
+			}
+			ref, err := filepath.Rel(spec.Directory, path)
+			if err != nil {
+				return holder.Completion{}, nil, err
+			}
+			s, err := holderFixtureStream(data)
+			return holder.Completion{Ref: ref}, s, err
+		}}
+	runtime, err := holder.NewRuntime(objects, spec.Owner, []holder.Task{task}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !spec.Uncommitted {
-		if err := h.Record().Update(func(r *memorycheckpoint.CaptureRecord) {
-			r.Committed, r.RuntimeRetired = true, spec.Retired
-			r.SnapshotRef, r.SandboxRef = checkpointSnapshotRef, checkpointSandboxRef
-		}); err != nil {
-			t.Fatal(err)
-		}
+	if err := runtime.PrepareListener(); err != nil {
+		t.Fatal(err)
 	}
-	_, _ = fmt.Fprintln(os.Stdout, "ready")
-	scan := bufio.NewScanner(os.Stdin)
-	for scan.Scan() {
-		if scan.Text() != "file-ready" {
-			t.Fatalf("unexpected holder command %q", scan.Text())
+	if err := runtime.PublishProvider(); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		input := bufio.NewScanner(os.Stdin)
+		for input.Scan() {
+			if input.Text() == "save" {
+				release.Do(func() { close(gate) })
+			}
 		}
-		if err := os.WriteFile(filepath.Join(spec.Directory, "payload.memory"), bytes.Repeat([]byte{0x6d}, 4096), 0600); err != nil {
-			t.Fatal(err)
-		}
-		if err := h.Record().Update(func(r *memorycheckpoint.CaptureRecord) {
-			r.FileReady, r.PayloadRef = true, "payload.memory"
-		}); err != nil {
-			t.Fatal(err)
-		}
-		_, _ = fmt.Fprintln(os.Stdout, "file-ready")
+	}()
+	fmt.Fprintln(os.Stdout, "ready")
+	if err := runtime.Run(); err != nil {
+		t.Fatal(err)
 	}
 }
 
 type checkpointHolderProcess struct {
-	cmd   *exec.Cmd
-	in    io.WriteCloser
-	lines chan string
-	path  string
-	spec  holderProcessSpec
+	cmd      *exec.Cmd
+	in       io.WriteCloser
+	lines    chan string
+	spec     holderProcessSpec
+	accounts retirementAccounts
+	waitOnce sync.Once
+	waitErr  error
 }
 
-func startCheckpointHolder(t *testing.T, f sandboxFinalizerFixture, owner store.RunPoolOwnership, retired bool, uncommitted ...bool) *checkpointHolderProcess {
+func startCheckpointHolder(t *testing.T, f sandboxFinalizerFixture, m store.RunPoolOwnership, retired bool) *checkpointHolderProcess {
 	t.Helper()
-	spec := holderProcessSpec{Directory: filepath.Join(owner.RetirementBaseDir, "checkpoint"), RunDir: f.sb.RunDir, Retired: retired,
-		Record: memorycheckpoint.CaptureRecord{Version: memorycheckpoint.Version,
-			Producer:     memorycheckpoint.RunIdentity{SandboxID: owner.TaskID, InstanceID: owner.RetirementInstanceID, RunID: owner.RunID},
-			CheckpointID: owner.RetirementCheckpointID, HostOperationID: owner.RetirementOperationID,
-			MemoryID: owner.MemoryID, Epoch: owner.MemoryEpoch, SaveError: "injected interrupted save"}}
-	if len(uncommitted) != 0 {
-		spec.Uncommitted = uncommitted[0]
+	a := newRetirementAccounts(t, f, m)
+	if retired {
+		a.split(t, m)
 	}
-	if err := os.MkdirAll(spec.Directory, 0700); err != nil {
-		t.Fatal(err)
-	}
+	spec := holderProcessSpec{Directory: filepath.Join(m.RetirementBaseDir, "checkpoint"), ID: m.MemoryID, Owner: a.child.ClientID}
 	raw, err := json.Marshal(spec)
 	if err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command(os.Args[0], "-test.run=^TestCheckpointHolderProcessHelper$", "-test.timeout=60s")
+	cmd := exec.Command(os.Args[0], "-test.run=^TestCheckpointHolderProcessHelper$", "-test.timeout=90s")
 	cmd.Env = append(os.Environ(), "ORCH_CHECKPOINT_HOLDER_SPEC="+string(raw), "GORACE=atexit_sleep_ms=0")
 	in, err := cmd.StdinPipe()
 	if err != nil {
@@ -128,11 +146,7 @@ func startCheckpointHolder(t *testing.T, f sandboxFinalizerFixture, owner store.
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	path, err := memorycheckpoint.RecordPath(spec.Directory, spec.Record.CheckpointID, spec.Record.MemoryID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	p := &checkpointHolderProcess{cmd: cmd, in: in, lines: make(chan string, 4), path: path, spec: spec}
+	p := &checkpointHolderProcess{cmd: cmd, in: in, lines: make(chan string, 8), spec: spec, accounts: a}
 	go func() {
 		scanner := bufio.NewScanner(out)
 		for scanner.Scan() {
@@ -141,77 +155,70 @@ func startCheckpointHolder(t *testing.T, f sandboxFinalizerFixture, owner store.
 		close(p.lines)
 	}()
 	t.Cleanup(func() {
-		_ = in.Close()
+		in.Close()
 		if cmd.ProcessState == nil {
-			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
+			cmd.Process.Kill()
 		}
+		p.wait()
 	})
 	p.expect(t, "ready")
 	return p
 }
-
+func (p *checkpointHolderProcess) wait() error {
+	p.waitOnce.Do(func() { p.waitErr = p.cmd.Wait() })
+	return p.waitErr
+}
 func (p *checkpointHolderProcess) expect(t *testing.T, want string) {
 	t.Helper()
 	select {
 	case line := <-p.lines:
 		if line != want {
-			t.Fatalf("holder response %q, want %q", line, want)
+			t.Fatalf("holder: %q, want %q", line, want)
 		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("holder response timed out")
+	case <-time.After(5 * time.Second):
+		t.Fatal("holder startup timed out")
 	}
 }
-
 func (p *checkpointHolderProcess) kill(t *testing.T) {
 	t.Helper()
 	if err := p.cmd.Process.Kill(); err != nil {
 		t.Fatal(err)
 	}
-	if err := p.cmd.Wait(); err == nil {
-		t.Fatal("holder did not exit from SIGKILL")
-	}
+	p.wait()
 }
-
 func (p *checkpointHolderProcess) record(t *testing.T) memorycheckpoint.CaptureRecord {
 	t.Helper()
-	r, err := memorycheckpoint.ReadCaptureRecord(p.path)
+	r, err := p.accounts.objects.Read(p.spec.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return *r
+	c, err := memorycheckpoint.ProjectObject(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return *c
 }
-
-type holderTestStream struct{ sparse.Source }
-
-func (*holderTestStream) Close() error { return nil }
-
-func (p *checkpointHolderProcess) open(t *testing.T) *memorycheckpoint.TopBacking {
+func (p *checkpointHolderProcess) open(t *testing.T) *holder.Source {
 	t.Helper()
-	encoded, err := memorycheckpoint.EncodeMap(&memory.CaptureView{Size: 4096, Materialized: []byte{1}, Dirty: []byte{1}, Released: []byte{0}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	mapRef := "file://map.image@digest:" + strings.Repeat("1", 64)
-	options := memorycheckpoint.OpenOptions{Directory: p.spec.Directory, OpenFile: func(_ context.Context, ref string) (fetch.Stream, error) {
-		data := encoded
-		if ref != mapRef {
-			var err error
-			data, err = os.ReadFile(filepath.Join(p.spec.Directory, ref))
-			if err != nil {
-				return nil, err
-			}
+	s, err := holder.Open(context.Background(), p.accounts.objects, p.spec.ID, func(_ context.Context, r holder.Record) (fetch.Stream, error) {
+		b, err := os.ReadFile(filepath.Join(p.spec.Directory, r.LocalRef))
+		if err != nil {
+			return nil, err
 		}
-		source, err := sparse.NewSource(bytes.NewReader(data), uint64(len(data)), nil)
-		return &holderTestStream{Source: source}, err
-	}}
-	top, err := memorycheckpoint.OpenTop(context.Background(), memorycheckpoint.Descriptor{Version: memorycheckpoint.Version,
-		MemoryID: p.spec.Record.MemoryID, CheckpointID: p.spec.Record.CheckpointID, Size: 4096, MapRef: mapRef}, options)
+		return holderFixtureStream(b)
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = top.Close() })
-	return top
+	t.Cleanup(func() { s.Close() })
+	return s
+}
+func assertHolderBytes(t *testing.T, s *holder.Source) {
+	t.Helper()
+	b := make([]byte, 4096)
+	if n, err := s.ReadAt(context.Background(), b, 0); err != nil || n != len(b) || !bytes.Equal(b, bytes.Repeat([]byte{0x6d}, 4096)) {
+		t.Fatalf("holder read %d %v", n, err)
+	}
 }
 
 func TestCheckpointHolderRemainsReadableAfterFullRunDirCleanup(t *testing.T) {
@@ -233,19 +240,14 @@ func TestCheckpointHolderRemainsReadableAfterFullRunDirCleanup(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := os.Lstat(f.sb.RunDir); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("RunDir inode survived ordinary cleanup: %v", err)
+		t.Fatalf("RunDir survives: %v", err)
 	}
 	r := p.record(t)
-	if filepath.Dir(r.Holder.Directory.Path) != filepath.Dir(f.sb.RunDir) || r.FileReady || r.RAMReleased {
-		t.Fatal("fixture did not preserve a pending independent sibling holder")
+	if !r.RuntimeRetired || r.FileReady || r.RAMReleased || r.Version != memorycheckpoint.ObjectCaptureVersion {
+		t.Fatalf("unexpected projection: %+v", r)
 	}
-	top := p.open(t)
-	buf := make([]byte, 4096)
-	if n, err := top.Reader.ReadAt(buf, 0); err != nil || n != len(buf) || !bytes.Equal(buf, bytes.Repeat([]byte{0x6d}, 4096)) {
-		t.Fatalf("RAM after RunDir removal: %d %v", n, err)
-	}
+	assertHolderBytes(t, p.open(t))
 }
-
 func TestFailedSuccessorCleanupLeavesIndependentHolderReadable(t *testing.T) {
 	f := pendingPauseFixture(t)
 	stopRetirementWorkers(t, f.o)
@@ -253,303 +255,70 @@ func TestFailedSuccessorCleanupLeavesIndependentHolderReadable(t *testing.T) {
 	p := startCheckpointHolder(t, f, m, true)
 	successor := cloneSandbox(f.sb)
 	successor.RunID = "failed-successor"
-	// Resume owns no new BaseDir. Its existing launch cleanup must remove only
-	// this attempt's ordinary runtime paths, while the old producer stays live.
 	progress := &launchCleanupProgress{runID: successor.RunID, runDir: successor.RunDir}
 	if err := progress.step(context.Background(), f.o, successor, true); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Lstat(successor.RunDir); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("failed successor retained RunDir: %v", err)
+		t.Fatalf("failed successor RunDir survives: %v", err)
 	}
-	top := p.open(t)
-	buf := make([]byte, 4096)
-	if n, err := top.Reader.ReadAt(buf, 0); err != nil || n != len(buf) || !bytes.Equal(buf, bytes.Repeat([]byte{0x6d}, 4096)) {
-		t.Fatalf("failed successor damaged predecessor RAM: %d %v", n, err)
-	}
-	if r := p.record(t); r.FileReady || r.RAMReleased {
-		t.Fatal("launch cleanup consumed the predecessor save")
+	assertHolderBytes(t, p.open(t))
+	if p.record(t).FileReady {
+		t.Fatal("cleanup waited for save")
 	}
 	if _, found, err := f.o.st.RunPoolOwnership(context.Background(), m.RunID); err != nil || !found {
-		t.Fatalf("failed successor forgot predecessor holder owner: %v %v", found, err)
+		t.Fatalf("old R responsibility lost: %v", err)
 	}
 }
-
-func TestLostHolderRecoveryChangesOnlyExactPausingRun(t *testing.T) {
-	for _, state := range []string{"pausing", "pausing-restart", "paused", "successor"} {
-		t.Run(state, func(t *testing.T) {
-			f := pendingPauseFixture(t)
-			stopRetirementWorkers(t, f.o)
-			m := retiredTestOwnership(t, f)
-			p := startCheckpointHolder(t, f, m, true)
-			before := types.ResumeSource{Kind: types.ResumeSourceSandbox, Ref: checkpointSandboxRef}
-			f.sb.ResumeSource = before
-			switch state {
-			case "pausing", "pausing-restart":
-				f.sb.State = types.StatePausing
-				m.Role, m.MemoryID, m.MemoryEpoch = "", "", 0
-				if err := f.o.saveRunOwnership(context.Background(), m); err != nil {
-					t.Fatal(err)
-				}
-			case "paused":
-				f.sb.State, f.sb.RunID = types.StatePaused, ""
-				checkpointCleanupTool(t, f.o, "exit 0\n")
-			case "successor":
-				f.sb.RunID = "successor-run"
-			}
-			if err := f.o.st.Put(context.Background(), f.sb); err != nil {
-				t.Fatal(err)
-			}
-			info, err := os.Stat(f.sb.RunDir)
-			if err != nil {
-				t.Fatal(err)
-			}
-			p.kill(t)
-			if state == "pausing-restart" {
-				restarted := testOrchCfgAt(t, f.o.cfg, f.dbPath)
-				restarted.lc, restarted.vs = f.lc, f.vs
-				ctx, cancel := context.WithCancel(context.Background())
-				restarted.SetLifecycleContext(ctx)
-				t.Cleanup(func() { cancel(); drainRunEnds(t, restarted) })
-				if err := restarted.ReconcileSandboxes(ctx); err != nil {
-					t.Fatal(err)
-				}
-				drainRunEnds(t, restarted)
-			} else if err := f.o.reconcileRetiredRun(context.Background(), m); err != nil {
-				t.Fatal(err)
-			}
-			r := p.record(t)
-			if !r.Lost() || !r.RAMReleased || r.FileReady || r.Discarded {
-				t.Fatalf("unexpected loss facts: %+v", r)
-			}
-			current, err := f.o.st.Get(context.Background(), f.sb.ID)
-			if err != nil || current.ResumeSource != before {
-				t.Fatalf("recovery changed historical source: %+v %v", current, err)
-			}
-			want := f.sb.State
-			if state == "pausing" || state == "pausing-restart" {
-				want = types.StateDead
-			}
-			if current.State != want || state == "successor" && current.RunID != f.sb.RunID {
-				t.Fatalf("old loss changed wrong business state: %+v", current)
-			}
-			if _, err := os.Stat(f.sb.BaseDir); err != nil {
-				t.Fatalf("loss removed historical checkpoint directory: %v", err)
-			}
-			if state == "successor" {
-				latest, err := os.Stat(f.sb.RunDir)
-				if err != nil || !os.SameFile(info, latest) {
-					t.Fatalf("old cleanup replaced successor RunDir: %v", err)
-				}
-			}
-			if _, found, err := f.o.st.RunPoolOwnership(context.Background(), m.RunID); err != nil || found {
-				t.Fatalf("released generation owner remained: %v %v", found, err)
-			}
-		})
-	}
-}
-
-func TestDeadHolderDoesNotGateSuccessorPauseAndStillNeedsReleaseProof(t *testing.T) {
+func TestIndependentRuntimeReleaseDoesNotWaitForHolder(t *testing.T) {
 	f := pendingPauseFixture(t)
 	stopRetirementWorkers(t, f.o)
 	m := retiredTestOwnership(t, f)
 	p := startCheckpointHolder(t, f, m, true)
-	top := p.open(t)
-	defer top.Close()
-	f.sb.RunID = "restored-from-older-checkpoint"
-	if err := f.o.st.Put(context.Background(), f.sb); err != nil {
+	source := p.open(t)
+	if _, err := p.accounts.state.EndClient(p.accounts.runtime.ClientID); err != nil {
 		t.Fatal(err)
 	}
-	p.kill(t)
-	f.o.captureStateReader = func(_ context.Context, _ string, query ctl.CaptureStateQuery) (ctl.CaptureState, error) {
-		if !query.ForCapture {
-			t.Fatal("admission queried historical save")
-		}
-		return captureStateFor(query, false), nil
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	_, unlock, admitted, err := f.o.lockPauseAdmission(ctx, f.sb.ID, sandboxcfg.CaptureRequest{Kind: types.CaptureSnapshot}, nil)
-	if err != nil {
-		t.Fatalf("old holder blocked successor capture: %v", err)
-	}
-	unlock()
-	if admitted.RunID != f.sb.RunID || admitted.State != types.StateRunning {
-		t.Fatal("wrong running generation")
-	}
-	if err := f.o.reconcileRetiredRun(ctx, m); err == nil {
-		t.Fatal("live reader released old producer ownership")
-	}
-	if p.record(t).RAMReleased {
-		t.Fatal("admission settled still-readable RAM")
-	}
-	if err := top.Close(); err != nil {
+	r := p.record(t)
+	if err := f.o.releaseRetiredRun(context.Background(), m, &r); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.o.reconcileRetiredRun(ctx, m); err != nil {
-		t.Fatal(err)
+	if _, found, err := f.o.st.RunPoolOwnership(context.Background(), m.RunID); err != nil || found {
+		t.Fatalf("finished R retained: %v", err)
 	}
-	if r := p.record(t); !r.Lost() || !r.RAMReleased || r.SaveError == "" {
-		t.Fatalf("lost capture proof: %+v", r)
+	h, ok := p.accounts.state.ClientSnapshot(p.accounts.child.ClientID)
+	if !ok || h.ReservationMemory != 256<<20 || h.SourceClientID != "" {
+		t.Fatalf("H quota changed: %+v", h)
 	}
-	current, err := f.o.st.Get(ctx, f.sb.ID)
-	if err != nil || current.RunID != f.sb.RunID || current.State != types.StateRunning {
-		t.Fatalf("old settlement changed successor: %v", err)
+	assertHolderBytes(t, source)
+	if p.record(t).FileReady {
+		t.Fatal("R waited for H localization")
 	}
 }
-
-func TestUnknownHolderProofCannotReleaseHostOwnership(t *testing.T) {
-	for _, fault := range []string{"missing-pin", "replacement-pin", "corrupt-record", "not-retired"} {
-		t.Run(fault, func(t *testing.T) {
-			f := pendingPauseFixture(t)
-			stopRetirementWorkers(t, f.o)
-			m := retiredTestOwnership(t, f)
-			p := startCheckpointHolder(t, f, m, fault != "not-retired")
-			p.kill(t)
-			switch fault {
-			case "missing-pin", "replacement-pin":
-				if err := os.Rename(p.path+".ram.lock", p.path+".old-pin"); err != nil {
-					t.Fatal(err)
-				}
-				if fault == "replacement-pin" {
-					if err := os.WriteFile(p.path+".ram.lock", nil, 0600); err != nil {
-						t.Fatal(err)
-					}
-				}
-			case "corrupt-record":
-				if err := os.WriteFile(p.path, []byte("{"), 0600); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if err := f.o.reconcileRetiredRun(context.Background(), m); err == nil {
-				t.Fatal("unknown proof authorized cleanup")
-			}
-			if fault != "corrupt-record" && p.record(t).RAMReleased {
-				t.Fatal("unknown proof synthesized physical release")
-			}
-			if _, found, err := f.o.st.RunPoolOwnership(context.Background(), m.RunID); err != nil || !found {
-				t.Fatalf("unknown proof discarded durable owner: %v %v", found, err)
-			}
-			if _, stops := f.lc.stopSnapshot(); stops != 0 {
-				t.Fatal("unknown proof authorized unit fencing")
-			}
-		})
-	}
-}
-
-func TestReleasedHolderDoesNotRemoveLockedEmptySuccessorDirectory(t *testing.T) {
+func TestKilledHolderHasNoConsumerFDAndRetainsQuotaUntilSourceEnds(t *testing.T) {
 	f := pendingPauseFixture(t)
 	stopRetirementWorkers(t, f.o)
 	m := retiredTestOwnership(t, f)
 	p := startCheckpointHolder(t, f, m, true)
+	source := p.open(t)
+	assertHolderBytes(t, source)
 	p.kill(t)
-	if err := os.RemoveAll(f.sb.RunDir); err != nil {
+	b := make([]byte, 1)
+	if _, err := source.ReadAt(context.Background(), b, 0); err == nil {
+		t.Fatal("consumer retained source RAM after holder death")
+	}
+	if !p.record(t).Lost() {
+		t.Fatal("lost source not reported")
+	}
+	a, err := p.accounts.state.EndClient(p.accounts.child.ClientID)
+	if err != nil || a.Phase != resource.PhaseEnded || a.Memory != 256<<20 {
+		t.Fatalf("premature H settlement: %+v %v", a, err)
+	}
+	if _, err := p.accounts.state.EndClient(p.accounts.runtime.ClientID); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(f.sb.RunDir, 0700); err != nil {
-		t.Fatal(err)
-	}
-	dir, err := os.Open(f.sb.RunDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer dir.Close()
-	if err := unix.Flock(int(dir.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		t.Fatal(err)
-	}
-	before, err := dir.Stat()
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.sb.RunID = "successor-before-pid"
-	if err := f.o.st.Put(context.Background(), f.sb); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.o.reconcileRetiredRun(context.Background(), m); err != nil {
-		t.Fatal(err)
-	}
-	other, err := os.Open(f.sb.RunDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer other.Close()
-	after, err := other.Stat()
-	if err != nil || !os.SameFile(before, after) {
-		t.Fatalf("delayed holder cleanup changed successor directory inode: %v", err)
-	}
-	if err := unix.Flock(int(other.Fd()), unix.LOCK_EX|unix.LOCK_NB); !errors.Is(err, unix.EWOULDBLOCK) {
-		t.Fatalf("second owner entered locked successor RunDir: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(f.sb.RunDir, "sandbox.pid"), []byte("successor"), 0600); err != nil {
-		t.Fatalf("successor could not publish PID after old holder cleanup: %v", err)
-	}
-}
-
-func TestExitedSuccessorCleansRunDirBeforeHistoricalHolderFinishes(t *testing.T) {
-	for _, tail := range []bool{false, true} {
-		name := "borrowed-ram"
-		if tail {
-			name = "directory-only-retry"
-		}
-		t.Run(name, func(t *testing.T) {
-			f := pendingPauseFixture(t)
-			stopRetirementWorkers(t, f.o)
-			m := retiredTestOwnership(t, f)
-			p := startCheckpointHolder(t, f, m, true)
-			var reader *memorycheckpoint.TopBacking
-			unknown := filepath.Join(p.record(t).Holder.Directory.Path, "unowned-content")
-			if tail {
-				if err := os.WriteFile(unknown, []byte("must be preserved"), 0600); err != nil {
-					t.Fatal(err)
-				}
-			} else {
-				reader = p.open(t)
-			}
-			p.kill(t)
-			f.sb.RunID = "exited-successor"
-			if err := f.o.st.Put(context.Background(), f.sb); err != nil {
-				t.Fatal(err)
-			}
-			finish := func() error {
-				unlock := f.o.lifecycle.Lock(f.sb.ID)
-				defer unlock()
-				current, err := f.o.st.Get(context.Background(), f.sb.ID)
-				if err != nil {
-					return err
-				}
-				return f.o.finalizeRunningSandboxDeadLocked(context.Background(), current)
-			}
-			err := finish()
-			if tail && !errors.Is(err, errRetirementPending) || !tail && !errors.Is(err, api.ErrPreviousMemorySavePending) {
-				t.Fatalf("unexpected cleanup responsibility: %v", err)
-			}
-			if _, err := os.Lstat(f.sb.RunDir); !errors.Is(err, os.ErrNotExist) {
-				t.Fatalf("historical holder retained exited successor RunDir: %v", err)
-			}
-			if _, found, err := f.o.st.RunPoolOwnership(context.Background(), m.RunID); err != nil || !found {
-				t.Fatalf("pending historical responsibility lost owner: %v %v", found, err)
-			}
-			pending, err := f.o.retainedMemoryPending(context.Background(), f.sb.ID)
-			if err != nil || pending == tail {
-				t.Fatalf("directory-only retry recreated RAM obligation: pending=%v err=%v", pending, err)
-			}
-			if tail {
-				if b, err := os.ReadFile(unknown); err != nil || string(b) != "must be preserved" {
-					t.Fatalf("cleanup removed unknown holder content: %q %v", b, err)
-				}
-				if err := os.Remove(unknown); err != nil {
-					t.Fatal(err)
-				}
-			} else if err := reader.Close(); err != nil {
-				t.Fatal(err)
-			}
-			if err := finish(); err != nil {
-				t.Fatalf("terminal retry did not converge: %v", err)
-			}
-			current, err := f.o.st.Get(context.Background(), f.sb.ID)
-			if err != nil || current.State != types.StateDead || current.RunDir != "" || current.BaseDir != f.sb.BaseDir {
-				t.Fatalf("terminal retry lost retained source or current state: %+v %v", current, err)
-			}
-		})
+	a, ok, err := p.accounts.state.ClientAccount(f.sb.ID, p.accounts.child.ClientID)
+	if err != nil || !ok || a.Phase != resource.PhaseReleased || a.Memory != 0 {
+		t.Fatalf("settlement: %+v %v", a, err)
 	}
 }

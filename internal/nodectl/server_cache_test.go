@@ -107,13 +107,13 @@ func TestServerCacheReclaimDeliveredByHeartbeatAndGrantedAfterReturn(t *testing.
 	srv, a, cleanup := startTestServer(t, 8<<30)
 	defer cleanup()
 	srv.State.CachePoolCapacity = 64 << 20
-	b := &Client{SocketPath: srv.Path}
+	b := newInstanceTestClient(t, srv)
 	if err := b.Connect(); err != nil {
 		t.Fatal(err)
 	}
 	defer b.Close()
 
-	admit := func(c *Client, sid string) {
+	admit := func(c *instanceTestClient, sid string) {
 		t.Helper()
 		resp, err := c.Admit(AdmitParams{
 			SandboxID: sid, CapacityMemoryBytes: 1 << 30,
@@ -127,7 +127,7 @@ func TestServerCacheReclaimDeliveredByHeartbeatAndGrantedAfterReturn(t *testing.
 	}
 	admit(a, "donor")
 	admit(b, "waiter")
-	request := func(c *Client, current, amount uint64) resource.CacheBudgetResult {
+	request := func(c *instanceTestClient, current, amount uint64) resource.CacheBudgetResult {
 		t.Helper()
 		res, err := c.RequestCacheBudgetContext(context.Background(), current, amount, 512<<20)
 		if err != nil {

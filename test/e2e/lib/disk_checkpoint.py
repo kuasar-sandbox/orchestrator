@@ -12,6 +12,24 @@ import tarfile
 import time
 import uuid
 import zipfile
+import importlib.util
+
+# The prepared runner namespaces owner libraries; source checks use the same
+# selected six-repository workspace. Load only this shared observation helper;
+# adding its directory to sys.path would shadow the other owner's test modules.
+_holder_libraries = (Path(__file__).parent.parent / 'sandboxer',
+                     Path(__file__).resolve().parents[4] / 'sandboxer/test/e2e/lib')
+for _library in _holder_libraries:
+    if (_library / 'holder_records.py').is_file():
+        _spec = importlib.util.spec_from_file_location(
+            'sandboxer_holder_records', _library / 'holder_records.py')
+        _holder_records = importlib.util.module_from_spec(_spec)
+        _spec.loader.exec_module(_holder_records)
+        break
+else:
+    raise ImportError('sandboxer holder_records.py is missing from the paired workspace')
+object_capture = _holder_records.capture
+object_captures = _holder_records.captures
 
 
 def checkpoint_id(raw):
@@ -124,8 +142,21 @@ def memory_descriptor(path):
             assert len(names) == 4 and set(names) == {
                 "config.json", "state.json", "snapshot.cfg", "memory.checkpoint.json"}, names
             descriptor = json.loads(logical.read("memory.checkpoint.json"))
-    assert descriptor["version"] == 1, descriptor
+    assert descriptor["version"] in (1, 2), descriptor
+    if descriptor["version"] == 2:
+        assert isinstance(descriptor.get("memory_id"), str) and descriptor["memory_id"], descriptor
     return descriptor
+
+
+def memory_details(path):
+    """Resolve capture semantics from the exact descriptor identity."""
+    descriptor = memory_descriptor(path)
+    if descriptor["version"] == 1:
+        return descriptor
+    record = object_capture(Path(path).parent, memory_id=descriptor["memory_id"])
+    details = record["origin"]["descriptor"]["descriptor"]
+    assert details["version"] == 1 and details["memory_id"] == descriptor["memory_id"], details
+    return details
 
 
 def local_artifact(database, sid):
@@ -171,12 +202,16 @@ def wait_artifact_collected(database, sid, expected, obsolete, timeout=60):
         time.sleep(.1)
 
 
-def memory_record(directory, locator=None):
+def memory_record(directory, locator=None, checkpoint_id=None):
     """Read only the attempt named by the current (or captured) locator."""
     directory = Path(directory)
+    if (directory/'.holder').is_dir() and object_captures(directory):
+        return object_capture(directory, memory_id=(locator or {}).get('memory_id'),
+                              checkpoint_id=checkpoint_id or (locator or {}).get('checkpoint_id'))
     if locator is None:
         locator = json.loads((directory / "current-memory.json").read_text())
     checkpoint = locator["checkpoint_id"]
+    if checkpoint_id is not None: assert checkpoint == checkpoint_id, locator
     memory = locator["memory_id"]
     epoch = locator["epoch"]
     assert isinstance(checkpoint, str) and checkpoint, locator
@@ -204,19 +239,23 @@ def wait_memory_collected(directory, memory_id, obsolete, timeout=60):
     """
     directory = Path(directory)
     locator_path = directory / "current-memory.json"
-    locator = json.loads(locator_path.read_text())
+    unified = (directory/'.holder').is_dir() and bool(object_captures(directory))
+    locator = ({key:object_capture(directory,memory_id=memory_id)[key] for key in ('checkpoint_id','memory_id','epoch')}
+               if unified else json.loads(locator_path.read_text()))
     assert locator["memory_id"] == memory_id, (locator, memory_id)
     started = time.monotonic()
     initial = None
     while True:
-        assert json.loads(locator_path.read_text()) == locator, "current capture changed while waiting for GC"
+        if not unified: assert json.loads(locator_path.read_text()) == locator, "current capture changed while waiting for GC"
         record = memory_record(directory, locator)
         assert record.get("committed") and record.get("runtime_retired") and not record.get("aborted") and not record.get("discarded"), record
-        state = {key: record.get(key, False) for key in ("file_ready", "ram_released")}
+        state = {"file_ready": record.get("file_ready", False)}
+        if not unified:
+            state["ram_released"] = record.get("ram_released", False)
         state["remaining"] = [str(path) for path in obsolete if os.path.lexists(path)]
         if initial is None:
             initial = state
-        if state["ram_released"]:
+        if state["file_ready"] if unified else state["ram_released"]:
             assert state["file_ready"], "successful capture lost its payload before GC"
             if not state["remaining"]:
                 return {**locator, "initial": initial, "final": state,
@@ -226,88 +265,58 @@ def wait_memory_collected(directory, memory_id, obsolete, timeout=60):
 
 
 def managed_memory(database, sid, node_ctl, control_socket, resource_socket, log, phase):
-    """Prove the managed path, including a save that finished before observation."""
+    """Check content completion and exact CID settlement as separate facts."""
     with sqlite3.connect(database, timeout=5) as db:
         row = db.execute("select state, base_dir, instance_id, run_id, resume_source_kind, resume_source_ref from sandboxes where id=?", (sid,)).fetchone()
         owners = {run: json.loads(raw) for run, raw in db.execute("select run_id, ownership from run_pool_ownership")}
-    assert row and row[0] == phase and row[4] == "snapshot", row
-    directory = Path(row[1]) / "checkpoint"
-    locator = json.loads((directory / "current-memory.json").read_text())
-    record = memory_record(directory, locator)
-    producer = record["producer"]
-    assert record["committed"] and record["runtime_retired"] and not record.get("aborted") and not record.get("discarded"), record
-    assert producer["sandbox_id"] == sid and producer["instance_id"] == row[2] and producer["run_id"], producer
-    assert record["host_operation_id"] == record["checkpoint_id"] == locator["checkpoint_id"], record
-    assert (record["memory_id"], record["epoch"]) == (locator["memory_id"], locator["epoch"]), record
-    assert record["snapshot_ref"] == row[5], (record["snapshot_ref"], row[5])
-    name = row[5].removeprefix("file://").split("@", 1)[0]
-    assert row[5].startswith("file://") and name == Path(name).name, row[5]
+    assert row and row[0] == phase and row[4] == 'snapshot', row
+    directory = Path(row[1]) / 'checkpoint'
+    record = object_capture(directory, snapshot_ref=row[5])
+    producer = record['producer']
+    assert record['committed'] and record['runtime_retired'] and not record['deleted'], record
+    assert producer['sandbox_id'] == sid and producer['instance_id'] == row[2] and producer['run_id'], producer
+    assert record['host_operation_id'] == record['checkpoint_id'], record
+    name = row[5].removeprefix('file://').split('@', 1)[0]
+    assert row[5].startswith('file://') and name == Path(name).name, row[5]
     descriptor = memory_descriptor(directory / name)
-    assert descriptor["version"] == 1 and descriptor["memory_id"] == record["memory_id"] and descriptor["checkpoint_id"] == record["checkpoint_id"], descriptor
+    assert descriptor['version'] == 2 and descriptor['memory_id'] == record['memory_id'], descriptor
     parent_ack = False
     for line in Path(log).read_text().splitlines():
-        if "checkpoint parent retirement acknowledged" not in line:
-            continue
-        fields = dict(word.split("=", 1) for word in shlex.split(line) if "=" in word)
+        if 'checkpoint parent retirement acknowledged' not in line: continue
+        fields = dict(word.split('=', 1) for word in shlex.split(line) if '=' in word)
         parent_ack |= all(fields.get(key) == str(value) for key, value in {
-            "sid": sid, "run_id": producer["run_id"], "memory_id": record["memory_id"], "epoch": record["epoch"],
-        }.items())
-    assert parent_ack, "no exact parent sampling-retirement ACK (a missing unit alone is not an ACK)"
-    old_owner = owners.get(producer["run_id"])
+            'sid': sid, 'run_id': producer['run_id'], 'memory_id': record['memory_id'], 'epoch': 1}.items())
+    assert parent_ack, 'exact logical retirement ACK missing'
+    old_owner = owners.get(producer['run_id'])
     if old_owner:
-        assert old_owner.get("role") == "memory-holder" and old_owner.get("parent_retired"), old_owner
-        assert old_owner["memory_id"] == record["memory_id"] and old_owner["memory_epoch"] == record["epoch"], old_owner
-    else:
-        assert record["ram_released"], "holder ownership disappeared while RAM was retained"
-
-    # These are read-only public admin views. Retry the observation if a normal
-    # balloon/account transition crosses the two queries; never invent R from
-    # a PID, socket disappearance, or FileReady alone.
+        assert old_owner.get('role') == 'memory-holder' and old_owner.get('parent_retired'), old_owner
+        assert old_owner['memory_id'] == record['memory_id'], old_owner
     deadline = time.monotonic() + 10
     while True:
-        rows = json.loads(subprocess.check_output([node_ctl, "resource", "list", "--socket", resource_socket], text=True, timeout=5)) or []
-        pressure = json.loads(subprocess.check_output([node_ctl, "resource", "pressure", "--socket", control_socket], text=True, timeout=5))
-        receipts = [json.loads(path.read_text()) for path in Path(resource_socket + ".retained").glob("*.json")]
-        exact = [item for item in receipts if item["sandbox_id"] == sid]
-        assert len(exact) == 1, "managed capture did not retain a resource receipt"
-        account = exact[0]
-        entries = account.get("captures", [account])
-        matches = [item for item in entries if item["producer"] == producer and item["memory"]["memory_id"] == record["memory_id"]]
-        assert len(matches) == 1, "resource collection lost exact capture"
-        receipt = matches[0]
-        assert receipt["producer"] == producer and receipt["checkpoint_id"] == record["checkpoint_id"], "resource producer changed"
-        memory = receipt["memory"]
-        assert memory["memory_id"] == record["memory_id"] and memory["epoch"] == record["epoch"], "resource memory generation changed"
-        assert memory["bytes"] == receipt["source"]["reservation_memory"] > 0 and memory["source_pool"], memory
-        current = [item for item in rows if item["sandbox_id"] == sid]
-        if phase == "paused":
-            assert not current, "paused holder still owns an active B reservation"
-        else:
-            assert row[3] and row[3] != producer["run_id"] and len(current) == 1, "resume did not obtain one new run and B"
-            assert current[0]["peer_pid"] != record["holder"]["pid"] and current[0]["allocatable_memory"] > 0, current
-        latest = memory_record(directory, locator)
-        if receipt.get("settled") or receipt["stage"] == "settled":
-            assert latest["ram_released"], "R was released before the physical RAM fact"
-        captures = [entry for item in receipts for entry in item.get("captures", [item])]
-        projected = sum(item["memory"]["bytes"] for item in captures if not item.get("settled") and item["stage"] not in ("prepared", "settled"))
-        active = sum(item["allocatable_memory"] for item in rows)
-        cache = sum(item.get("cache_allocated", 0) for item in pressure.get("pools", []))
-        # Guest Budget and retained RAM share this pool. Host cache has its own
-        # existing pool and must not be charged into reserved_memory again.
-        if pressure["reserved_memory"] == active + projected and (receipt["stage"] != "prepared" or receipt.get("settled")):
-            break
-        assert time.monotonic() < deadline, (pressure["reserved_memory"], active, projected, cache, receipt["stage"])
+        rows = json.loads(subprocess.check_output([node_ctl,'resource','list','--socket',resource_socket], text=True, timeout=5)) or []
+        pressure = json.loads(subprocess.check_output([node_ctl,'resource','pressure','--socket',control_socket], text=True, timeout=5))
+        sets=[json.loads(p.read_text()) for p in Path(resource_socket+'.accounts').glob('*.json')]
+        own=[a for a in sets if a['sandbox_id']==sid]; assert len(own)==1,own
+        clients=own[0]['clients']; h=clients[record['holder_cid']]; r=clients[record['runtime_cid']]
+        assert h['role']=='holder' and h['split_source']==r['client_id'] and h['pool']==r['pool'],h
+        assert r['role']=='runtime' and r['phase'] in ('retiring','released') and r['memory_quota']==0,r
+        if not old_owner: assert r['phase']=='released','R ownership disappeared before its exact release'
+        current=[a for a in rows if a['sandbox_id']==sid and a['role']=='runtime' and a['phase']=='active']
+        assert len(current)==(0 if phase=='paused' else 1),current
+        if phase=='running': assert row[3] and row[3]!=producer['run_id'] and current[0]['client_id']!=r['client_id'],current
+        latest=object_capture(directory,memory_id=record['memory_id'])
+        if h['phase']=='released':assert latest['file_ready'] and r['phase']=='released' and h['memory_quota']==0,h
+        total=sum(a['allocatable_memory'] for a in rows)
+        if pressure['reserved_memory']==total:break
+        assert time.monotonic()<deadline,(pressure,total)
         time.sleep(.05)
-    return {"sid": sid, "phase": phase, "producer": producer, "current_run_id": row[3],
-            "memory_id": record["memory_id"], "checkpoint_id": record["checkpoint_id"],
-            "runtime_retired": True, "parent_ack": True, "file_ready": latest["file_ready"],
-            "ram_released": latest["ram_released"], "resource_stage": receipt["stage"],
-            "retained_bytes": 0 if receipt.get("settled") or receipt["stage"] == "settled" else memory["bytes"],
-            "account_stage": account["stage"], "account_capture_count": len(entries),
-            "account_retained_bytes": sum(item["memory"]["bytes"] for item in entries if not item.get("settled") and item["stage"] not in ("prepared", "settled")),
-            "active_bytes": sum(item["allocatable_memory"] for item in current),
-            "node_reserved_bytes": pressure["reserved_memory"], "cache_allocated_bytes": cache,
-            "source_pool": memory["source_pool"]}
+    return {'sid':sid,'phase':phase,'producer':producer,'current_run_id':row[3],
+            'memory_id':record['memory_id'],'checkpoint_id':record['checkpoint_id'],
+            'runtime_cid':r['client_id'],'holder_cid':h['client_id'],
+            'runtime_retired':True,'parent_ack':True,'file_ready':latest['file_ready'],
+            'runtime_resource_phase':r['phase'],'holder_resource_phase':h['phase'],
+            'retained_bytes':h['memory_quota'],'active_bytes':sum(a['allocatable_memory'] for a in current),
+            'node_reserved_bytes':pressure['reserved_memory'],'source_pool':h['pool']}
 
 
 def disk_state(directory):

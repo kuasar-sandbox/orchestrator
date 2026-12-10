@@ -57,7 +57,7 @@ func runRecoveryControllerHelper(t *testing.T) {
 		}
 	}
 	if phase := os.Getenv("NODECTL_CRASH_PHASE"); phase != "" || os.Getenv("NODECTL_DROP_ADOPT_ACK") != "" {
-		var holdOnce, dropOnce sync.Once
+		var holdOnce sync.Once
 		srv.phaseHook = func(got string) {
 			if got == phase {
 				holdOnce.Do(func() {
@@ -79,14 +79,7 @@ func runRecoveryControllerHelper(t *testing.T) {
 					}
 				})
 			}
-			if got == "retention_published" && os.Getenv("NODECTL_DROP_ADOPT_ACK") != "" {
-				dropOnce.Do(func() {
-					if r, ok := state.retentionReservation("retained-sid"); ok && r.Conn != nil {
-						_ = r.Conn.Close()
-					}
-					_, _ = fmt.Fprintln(os.Stdout, "dropped:adopt-ack")
-				})
-			}
+
 		}
 	}
 	if err := srv.Listen(); err != nil {

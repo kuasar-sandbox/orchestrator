@@ -40,13 +40,22 @@ func TestNodeCtlProcessHelper(t *testing.T) {
 		_ = srv.Stop()
 	case "lease":
 		socket, sid, cgroup := os.Getenv("NODECTL_SOCKET"), os.Getenv("NODECTL_SID"), os.Getenv("NODECTL_CGROUP")
+		cid := os.Getenv("NODECTL_CID")
+		identity, err := resource.IdentifyProcess(os.Getpid())
+		if err != nil {
+			t.Fatal(err)
+		}
+		version, role := resource.InstanceLeaseVersion, resource.RoleRuntime
+		if os.Getenv("NODECTL_LEGACY") == "1" {
+			version, role, cid, identity = resource.LeaseVersion, "", "", resource.ProcessIdentity{}
+		}
 		var leaseHandle *resource.LeaseHandle
 		var rawLease *os.File
 		if os.Getenv("NODECTL_CORRUPT") == "1" || os.Getenv("NODECTL_INVALID_BOUNDS") == "1" {
 			if err := os.MkdirAll(resource.LeaseDir(socket), 0o755); err != nil {
 				t.Fatal(err)
 			}
-			leasePath := resource.LeasePath(socket, sid)
+			leasePath := resource.InstanceLeasePath(socket, cid)
 			if override := os.Getenv("NODECTL_LEASE_PATH"); override != "" {
 				leasePath = override
 			}
@@ -61,7 +70,7 @@ func TestNodeCtlProcessHelper(t *testing.T) {
 			}
 			if os.Getenv("NODECTL_INVALID_BOUNDS") == "1" {
 				payload, err := json.Marshal(resource.Lease{
-					Version: resource.LeaseVersion, SandboxID: sid, PID: os.Getpid(),
+					Version: version, ClientID: cid, Role: role, Process: identity, SandboxID: sid, PID: os.Getpid(),
 					ControllerSocket: socket, CgroupPath: cgroup,
 					CapacityMemory: testLeaseCapacity, CapacityCPUMilli: 1000,
 					FloorMemory: testLeaseFloor, FloorCPUMilli: 2000, StartupMemory: testLeaseStartup,
@@ -76,11 +85,11 @@ func TestNodeCtlProcessHelper(t *testing.T) {
 		} else if os.Getenv("NODECTL_NO_LEASE") != "1" {
 			var err error
 			leaseHandle, err = resource.CreateLease(resource.Lease{
-				Version: resource.LeaseVersion, SandboxID: sid, PID: os.Getpid(),
+				Version: version, ClientID: cid, Role: role, Process: identity, SandboxID: sid, PID: os.Getpid(),
 				ControllerSocket: socket, CgroupPath: cgroup,
 				CapacityMemory: testLeaseCapacity, CapacityCPUMilli: 1000,
 				FloorMemory: testLeaseFloor, FloorCPUMilli: 500,
-				StartupMemory: testLeaseStartup, ClientFeatures: []string{resource.FeatureStateSyncV1},
+				StartupMemory: testLeaseStartup, ClientFeatures: []string{resource.FeatureStateSyncV1, resource.FeatureClientInstances},
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -106,7 +115,10 @@ func TestNodeCtlProcessHelper(t *testing.T) {
 		for scanner.Scan() {
 			switch scanner.Text() {
 			case "sync", "syncbad":
-				client = &resource.Client{SocketPath: socket}
+				if client != nil {
+					client.Close()
+				}
+				client = &resource.Client{SocketPath: socket, ClientID: cid, SandboxID: sid}
 				if err := client.Connect(); err != nil {
 					_, _ = fmt.Fprintln(os.Stdout, "sync-error:"+err.Error())
 					continue
@@ -145,6 +157,7 @@ func TestNodeCtlProcessHelper(t *testing.T) {
 
 type helperProcess struct {
 	cmd    *exec.Cmd
+	cid    string
 	stdin  *bufio.Writer
 	stdout *bufio.Scanner
 }
@@ -152,7 +165,11 @@ type helperProcess struct {
 func startHelper(t *testing.T, env ...string) *helperProcess {
 	t.Helper()
 	cmd := exec.Command(os.Args[0], "-test.run=^TestNodeCtlProcessHelper$")
-	cmd.Env = append(os.Environ(), env...)
+	cid, err := resource.NewClientID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd.Env = append(append(os.Environ(), "NODECTL_CID="+cid), env...)
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -164,7 +181,7 @@ func startHelper(t *testing.T, env ...string) *helperProcess {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	h := &helperProcess{cmd: cmd, stdin: bufio.NewWriter(in), stdout: bufio.NewScanner(out)}
+	h := &helperProcess{cmd: cmd, cid: cid, stdin: bufio.NewWriter(in), stdout: bufio.NewScanner(out)}
 	if !h.stdout.Scan() || h.stdout.Text() != "ready" {
 		t.Fatalf("helper ready failed: %q", h.stdout.Text())
 	}
@@ -308,7 +325,7 @@ func TestInventoryAcceptsLiveLeaseWithEquivalentLegacySocket(t *testing.T) {
 		snapshot.Reserved.MemoryBytes != testLeaseCapacity {
 		t.Fatalf("legacy alias recovery = %+v", snapshot)
 	}
-	live, err := inventory.LookupLiveLease(sid)
+	live, err := inventory.LookupInstanceLease(h.cid, h.cmd.Process.Pid)
 	if err != nil {
 		t.Fatalf("lookup equivalent legacy lease: %v", err)
 	}
@@ -617,7 +634,7 @@ func TestStateSyncReplacesProvisionalAndValidatesManagedIdentity(t *testing.T) {
 	if before.Reserved.MemoryBytes != testLeaseCapacity || before.ProvisionalCount != 1 {
 		t.Fatalf("before sync = %+v", before)
 	}
-	live, err := inventory.LookupLiveLease(sid)
+	live, err := inventory.LookupInstanceLease(client.cid, client.cmd.Process.Pid)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -629,10 +646,10 @@ func TestStateSyncReplacesProvisionalAndValidatesManagedIdentity(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { _ = srv.Serve(ctx); close(done) }()
-	defer func() { cancel(); <-done }()
+	defer func() { client.send("stop"); cancel(); <-done }()
 
 	// A different process cannot use the child's live lease.
-	attacker := &resource.Client{SocketPath: socket}
+	attacker := &resource.Client{SocketPath: socket, ClientID: client.cid, SandboxID: sid}
 	if err := attacker.Connect(); err != nil {
 		t.Fatal(err)
 	}
@@ -760,10 +777,33 @@ func TestConsumerLivenessRetainsUnknownOrChangedLeaseOwner(t *testing.T) {
 	helper := startHelper(t, "NODECTL_TEST_HELPER=lease", "NODECTL_SOCKET="+socket,
 		"NODECTL_SID=owner-changed", "NODECTL_CGROUP="+filepath.Join(dir, "cgroup"))
 	if !inventory.ConsumerLive(Reservation{
-		LeasePath: resource.LeasePath(socket, "owner-changed"), PeerPID: helper.cmd.Process.Pid + 1,
+		LeasePath: resource.InstanceLeasePath(socket, helper.cid), PeerPID: helper.cmd.Process.Pid + 1,
 		CgroupPath: filepath.Join(dir, "missing-cgroup"),
 	}) {
 		t.Fatal("live lock with changed owner released a consumer")
 	}
 	helper.send("stop")
+}
+
+func TestMatchedUpgradeRejectsLiveLegacyRuntimeUntilDrain(t *testing.T) {
+	dir := shortTestDir(t)
+	socket := filepath.Join(dir, "controller.sock")
+	root := filepath.Join(dir, "cgroups")
+	writeFakeCgroupRoot(t, root)
+	h := startHelper(t, "NODECTL_TEST_HELPER=lease", "NODECTL_LEGACY=1", "NODECTL_SOCKET="+socket, "NODECTL_SID=legacy", "NODECTL_CGROUP="+filepath.Join(root, "legacy"))
+	inventory := &Inventory{ControllerSocket: socket, CgroupScanPaths: []string{root}}
+	state := makeState(4<<30, 0)
+	if err := inventory.Recover(state); err == nil || !strings.Contains(err.Error(), "must drain") {
+		t.Fatalf("active legacy upgrade: %v", err)
+	}
+	if state.ResourceSnapshot().ReservationCount != 0 {
+		t.Fatal("legacy responsibility imported into matched accounts")
+	}
+	h.send("stop")
+	if err := h.cmd.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if err := inventory.Recover(state); err != nil {
+		t.Fatalf("drained upgrade: %v", err)
+	}
 }

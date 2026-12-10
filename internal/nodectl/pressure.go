@@ -347,7 +347,7 @@ func (s *State) ObserveResourceObligation(sid string, version uint64, phase stri
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.observeObligationLocked(sid, version, phase, owner || (accountCharge && (s.bySID[sid] != nil || s.retainedBytes[sid] != 0)), owner, accountCharge)
+	s.observeObligationLocked(sid, version, phase, owner || (accountCharge && s.hasSandboxClientsLocked(sid)), owner, accountCharge)
 }
 
 func (s *State) observeObligationLocked(sid string, version uint64, phase string, cleanup, owner, accountCharge bool) {
@@ -792,7 +792,7 @@ func (s *State) CanPressurePause(sid string) bool {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	r := s.bySID[sid]
+	r := s.runtimeLocked(sid)
 	return r != nil && !r.Provisional && r.Stage == StageSettled
 }
 
@@ -810,7 +810,7 @@ func (s *State) beginPressurePause(sid string, version uint64, balance bool) boo
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	r := s.bySID[sid]
+	r := s.runtimeLocked(sid)
 	if r == nil || r.Provisional || r.Stage != StageSettled {
 		return false
 	}

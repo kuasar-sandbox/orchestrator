@@ -246,7 +246,7 @@ func (o *Orchestrator) cleanupSandboxTerminalOwnership(ctx context.Context, sb *
 			return err
 		}
 	}
-	if sb.RunID != "" {
+	if sb.RunID != "" && sb.State != types.StateDeleting {
 		if err := o.fenceSandboxRunner(ctx, sb.RunID); err != nil {
 			return err
 		}
@@ -291,10 +291,11 @@ func (o *Orchestrator) cleanupSandboxTerminalOwnership(ctx context.Context, sb *
 			return err
 		}
 		if state != nil {
-			if err := state.ReconcileRetainedMemory(sb.ID); err != nil {
+			pending, err := state.UnsettledClients(sb.ID)
+			if err != nil {
 				return err
 			}
-			if _, pending := state.RetainedMemory(sb.ID); pending {
+			if pending {
 				return api.ErrPreviousMemorySavePending
 			}
 		}
@@ -612,18 +613,6 @@ func (o *Orchestrator) finalizeSandboxDeleteOnce(ctx context.Context, sid string
 	defer cancel()
 	if err := o.cleanupSandboxTerminalOwnership(cleanupCtx, sb); err != nil {
 		return err
-	}
-
-	// The terminal SID owner, rather than the last holder, retires the node
-	// account after all execution discovery paths and frozen RAM are gone.
-	state, err := o.retirementResourceState()
-	if err != nil {
-		return err
-	}
-	if state != nil {
-		if err := state.RetireRetainedMemory(sb.ID); err != nil {
-			return err
-		}
 	}
 
 	deleted, err := o.st.DeleteFinalizedSandbox(cleanupCtx, sb)
