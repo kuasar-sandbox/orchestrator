@@ -297,20 +297,61 @@ class RunnerLifecycleIdentity(unittest.TestCase):
             child.terminate()
             child.wait(timeout=5)
 
+    def lease_fixture(self, work):
+        observed = self.observed()
+        observed["processes"]["runtime"]["pid"] = 102
+        leases = work / "sandbox-resource.sock.leases"
+        leases.mkdir()
+        cid = "a" * 32
+        path = leases / ("client-" + cid + ".json")
+        lease = {"version": 2, "client_id": cid, "role": "runtime",
+                 "sandbox_id": observed["sid"], "pid": 102,
+                 "controller_socket": str(work / "sandbox-resource.sock"),
+                 "cgroup_path": observed["cgroup"] + "/vmm", "cleanup_scope": observed["cgroup"],
+                 "process": {"pid": 102, "start_time": 1,
+                             "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip()},
+                 "client_features": ["state_sync_v1", "client_instances_v1"]}
+        path.write_text(json.dumps(lease))
+        return observed, path, lease
+
     def test_lease_requires_runtime_pid_not_parent(self):
         with tempfile.TemporaryDirectory() as directory:
-            work=Path(directory)
-            observed=self.observed()
-            observed["processes"]["runtime"]["pid"]=102
-            leases=work/"sandbox-resource.sock.leases"
-            leases.mkdir()
-            path=leases/(runner_lifecycle.hashlib.sha256(observed["sid"].encode()).hexdigest()+".json")
-            lease={"sandbox_id":observed["sid"],"pid":101,"client_features":["state_sync_v1"]}
+            work = Path(directory)
+            observed, path, lease = self.lease_fixture(work)
+            runner_lifecycle.verify_lease(work, observed)
+            lease["pid"] = observed["processes"]["parent"]["pid"]
             path.write_text(json.dumps(lease))
-            with self.assertRaises(ValueError):runner_lifecycle.verify_lease(work,observed)
-            lease["pid"]=102
-            path.write_text(json.dumps(lease))
-            runner_lifecycle.verify_lease(work,observed)
+            with self.assertRaises(ValueError):
+                runner_lifecycle.verify_lease(work, observed)
+
+    def test_lease_rejects_changed_instance_scope_or_generation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            observed, path, lease = self.lease_fixture(work)
+            changes = [{"version": 1}, {"client_id": "b" * 32}, {"role": "holder"},
+                       {"controller_socket": str(work / "other.sock")},
+                       {"cgroup_path": "/another/vmm"}, {"cleanup_scope": "/another"},
+                       {"client_features": ["state_sync_v1"]}]
+            for field, value in [("pid", 103), ("start_time", 2), ("boot_id", "old-boot")]:
+                process = dict(lease["process"], **{field: value})
+                changes.append({"process": process})
+            for change in changes:
+                with self.subTest(change=change):
+                    path.write_text(json.dumps(dict(lease, **change)))
+                    with self.assertRaises(ValueError):
+                        runner_lifecycle.verify_lease(work, observed)
+
+    def test_same_sid_holder_does_not_replace_or_duplicate_runtime_identity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            observed, path, lease = self.lease_fixture(work)
+            holder = dict(lease, client_id="b" * 32, role="holder", pid=103)
+            (path.parent / ("client-" + holder["client_id"] + ".json")).write_text(json.dumps(holder))
+            runner_lifecycle.verify_lease(work, observed)
+            other = dict(lease, client_id="c" * 32)
+            (path.parent / ("client-" + other["client_id"] + ".json")).write_text(json.dumps(other))
+            with self.assertRaises(ValueError):
+                runner_lifecycle.verify_lease(work, observed)
 
     def test_exit_matrix_is_wired_without_delete_or_manual_stop(self):
         run=function("run_runner_exit_case")

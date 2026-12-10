@@ -110,7 +110,7 @@ pressure_diagnostics() (
     timeout 5 "$BIN/node-ctl" resource list --socket "$WORK/sandbox-resource.sock" |
         python3 -c '
 import json, pathlib, sys
-fields = ("sandbox_id", "peer_pid", "cgroup_path", "capacity", "floor", "allocatable_memory", "effective_startup_bytes", "stage", "last_report_unix", "current_rss", "connected", "provisional", "startup_expired")
+fields = ("client_id", "role", "phase", "sandbox_id", "peer_pid", "cgroup_path", "capacity", "floor", "allocatable_memory", "effective_startup_bytes", "stage", "last_report_unix", "current_rss", "connected", "provisional", "startup_expired")
 for row in json.load(sys.stdin) or []:
     out = {key: row[key] for key in fields if key in row}
     pid = row.get("peer_pid", 0)
@@ -196,9 +196,10 @@ trap pressure_cleanup EXIT
 pressure_memory_observation() {
     # Observe real consumers and file cache without faulting Snapshot pages in,
     # reclaiming host caches, or assuming when the other guest will grow.
-    python3 - "$BIN/node-ctl" "$WORK" "$FIRST" "$SECOND" "$1" <<'PY_RELEASE'
+    PYTHONPATH="$SCRIPT_DIR" python3 - "$BIN/node-ctl" "$WORK" "$FIRST" "$SECOND" "$1" <<'PY_RELEASE'
 import ctypes, json, os, subprocess, sys, time
 from pathlib import Path
+from resource_instances import assert_runtime_retired, validate_clients
 binary, directory, first, second, phase = sys.argv[1:]
 work = Path(directory)
 rows = json.loads(subprocess.check_output([binary, "resource", "list", "--socket", str(work / "sandbox-resource.sock")], timeout=5)) or []
@@ -207,12 +208,20 @@ def start_ticks(pid):
     except FileNotFoundError: return None
 def values(path):
     return {key: int(value) for key, value in (line.split() for line in path.read_text().splitlines())}
-record = {"phase": phase, "at": time.time(), "guests": []}
+validate_clients(rows, (first, second))
+if phase != "before":
+    before = json.loads((work / "pressure-memory-before.json").read_text())
+    old = next(row for row in before["guests"] if row["sid"] == first)
+    assert_runtime_retired(old, rows)
+record = {"phase": phase, "at": time.time(), "guests": [], "holders": []}
 record["host_memory_kib"] = {key.rstrip(":"): int(value) for key, value, *_ in
     (line.split() for line in Path("/proc/meminfo").read_text().splitlines())
     if key.rstrip(":") in ("MemAvailable", "MemFree", "Cached", "Dirty", "Writeback")}
 for row in rows:
-    assert row["sandbox_id"] in (first, second), "unexpected resource consumer"
+    if row["role"] == "holder":
+        record["holders"].append({key: row[key] for key in
+            ("client_id", "sandbox_id", "role", "phase", "allocatable_memory", "cgroup_path")})
+        continue
     cg = Path(row["cgroup_path"])
     vmm = []
     for pid in (cg / "cgroup.procs").read_text().split():
@@ -220,21 +229,20 @@ for row in rows:
             if Path(f"/proc/{pid}/exe").resolve().name == "cloud-hypervisor":
                 vmm.append({"pid": int(pid), "start_ticks": start_ticks(pid)})
         except FileNotFoundError: pass
-    record["guests"].append({"sid": row["sandbox_id"], "reservation": row["allocatable_memory"],
+    record["guests"].append({"sid": row["sandbox_id"], "client_id": row["client_id"], "role": row["role"],
+        "reservation": row["allocatable_memory"],
         "stage": row["stage"], "cgroup": str(cg), "vmm": vmm,
         "memory_current": int((cg / "memory.current").read_text()), "memory_stat": values(cg / "memory.stat")})
 if phase == "before":
     old = next(row for row in record["guests"] if row["sid"] == first)
     assert old["stage"] == "settled" and old["vmm"] and old["memory_current"] > 0 and old["reservation"] > 0, old
 else:
-    before = json.loads((work / "pressure-memory-before.json").read_text())
-    old = next(row for row in before["guests"] if row["sid"] == first)
-    assert all(row["sid"] != first for row in record["guests"]), "old reservation still charged"
     for proc in old["vmm"]:
         assert start_ticks(proc["pid"]) != proc["start_ticks"], "old VMM still alive"
     cg = Path(old["cgroup"])
     assert not cg.exists() or values(cg / "cgroup.events")["populated"] == 0, "old consumer cgroup still populated"
-    record["released_vmm_memory_current"] = old["memory_current"]
+    record["retired_vmm_memory_current"] = old["memory_current"]
+    # This is the former VMM observation, not proof that Holder RAM is released.
     # mincore only inspects residency; PROT_NONE mappings do not read/fault data.
     libc = ctypes.CDLL(None, use_errno=True)
     libc.mmap.restype = ctypes.c_void_p
