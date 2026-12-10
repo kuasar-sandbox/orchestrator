@@ -76,33 +76,70 @@ func (s *State) RegisterHolder(a resource.ClientAccount, token string, conn net.
 	if err := a.Validate(); err != nil {
 		return Reservation{}, err
 	}
-	if old := p.byCID[a.ClientID]; old != nil {
-		if old.Process != a.Process || old.LeasePath != a.LeasePath || old.Role != resource.RoleHolder || old.SandboxID != a.SandboxID {
-			return Reservation{}, errors.New("resource: holder identity conflict")
-		}
-		delete(p.tokenToCID, old.Token)
-		old.Token, old.Conn = token, conn
-		p.tokenToCID[token] = old.ClientID
-		return cloneReservation(old), nil
+	if a.Role != resource.RoleHolder || a.Phase != resource.PhasePending || a.Memory != 0 || a.Cache != 0 || a.Pool != r.account().Pool {
+		return Reservation{}, errors.New("resource: registration requires the source pool's zero-balance pending holder")
+	}
+	h := p.byCID[a.ClientID]
+	if h != nil && (h.Process != a.Process || h.LeasePath != a.LeasePath || h.Role != resource.RoleHolder || h.SandboxID != a.SandboxID ||
+		h.CgroupPath != a.CgroupPath || h.CleanupScope != a.CleanupScope || h.SourceClientID != a.SourceClientID) {
+		return Reservation{}, errors.New("resource: holder identity conflict")
 	}
 	store := clientAccountStore{root.accountDirectory}
-	set, err := store.update(a.SandboxID, func(set *clientAccounts) error {
+	set, persistErr := store.update(a.SandboxID, func(set *clientAccounts) error {
 		if err := set.register(r.account()); err != nil {
 			return err
 		}
+		if old, ok := set.Clients[a.ClientID]; ok && (old.CgroupPath != a.CgroupPath || old.CleanupScope != a.CleanupScope ||
+			old.Phase == resource.PhasePending && old.SourceClientID != a.SourceClientID ||
+			old.SplitSource != "" && old.SplitSource != a.SourceClientID) {
+			return errors.New("resource: durable holder identity conflict")
+		}
 		return set.register(a)
 	})
-	if err != nil {
-		return Reservation{}, err
+	if set == nil {
+		return Reservation{}, persistErr
 	}
-	h := &Reservation{ClientID: a.ClientID, SandboxID: a.SandboxID, Role: resource.RoleHolder, Phase: resource.PhasePending,
-		Revision: a.Revision, Process: a.Process, PeerPID: a.Process.PID, LeasePath: a.LeasePath, CgroupPath: a.CgroupPath, CleanupScope: a.CleanupScope, SourceClientID: a.SourceClientID,
-		ClientFeatures: []string{resource.FeatureClientInstances},
-		Token:          token, Conn: conn, Capacity: Resources{MemoryBytes: r.Capacity.MemoryBytes}, Stage: resource.PhasePending}
-	h.applyAccount(set.Clients[a.ClientID])
-	if err := p.insertLocked(h); err != nil {
-		return Reservation{}, err
+	durable := set.Clients[a.ClientID]
+	if persistErr != nil && durable.Phase != resource.PhasePending {
+		return Reservation{}, persistErr
 	}
+	if h == nil {
+		h = &Reservation{ClientID: a.ClientID, SandboxID: a.SandboxID, Role: resource.RoleHolder, Phase: resource.PhasePending,
+			Revision: a.Revision, Process: a.Process, PeerPID: a.Process.PID, LeasePath: a.LeasePath, CgroupPath: a.CgroupPath, CleanupScope: a.CleanupScope, SourceClientID: a.SourceClientID,
+			ClientFeatures: []string{resource.FeatureClientInstances}, Capacity: Resources{MemoryBytes: r.Capacity.MemoryBytes}, Stage: resource.PhasePending}
+		if durable.Phase != resource.PhaseReleased {
+			if err := p.insertLocked(h); err != nil {
+				return Reservation{}, errors.Join(persistErr, err)
+			}
+		}
+	}
+	// A visible pending account must remain discoverable if the child dies before
+	// another Register. Its zero balance leaves the source's charge unchanged.
+	// Even with this inventory entry, no Register ACK precedes durable replay.
+	if persistErr != nil {
+		return Reservation{}, persistErr
+	}
+	if durable.SplitSource != "" {
+		// A concurrent Split may have renamed its transaction before losing its ACK.
+		// Apply both accounts, rather than adding H's balance on top of the old R.
+		if err := p.reconcileSplitLocked(set, a.SourceClientID, a.ClientID); err != nil {
+			return Reservation{}, err
+		}
+	} else if durable.Phase == resource.PhaseReleased {
+		if _, err := p.detachLocked(a.ClientID, true); err != nil {
+			return Reservation{}, err
+		}
+	} else {
+		h.applyAccount(durable)
+	}
+	if current := p.byCID[a.ClientID]; current != nil {
+		delete(p.tokenToCID, current.Token)
+		current.Token, current.Conn = token, conn
+		p.tokenToCID[token] = current.ClientID
+		return cloneReservation(current), nil
+	}
+	h.applyAccount(durable)
+	h.Token, h.Conn = "", nil
 	return cloneReservation(h), nil
 }
 

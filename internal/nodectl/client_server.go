@@ -87,6 +87,17 @@ func (s *Server) handleRegisterInstance(conn net.Conn, peerPID int, req *Message
 		if r.Process != l.Process || r.LeasePath != live.Path {
 			return bad(errors.New("registered identity mismatch"))
 		}
+		if r.Role == resource.RoleHolder && r.Phase == resource.PhasePending {
+			if l.Role != r.Role || l.SourceClientID != r.SourceClientID || req.SourceClientID != l.SourceClientID || l.CgroupPath != r.CgroupPath || l.CleanupScope != r.CleanupScope {
+				return bad(errors.New("pending holder lease identity mismatch"))
+			}
+			registered, err := s.State.RegisterHolder(r.account(), NewToken(), conn)
+			if err != nil {
+				return bad(err)
+			}
+			*token = registered.Token
+			return accountReply(registered.account(), *token)
+		}
 		p := s.State.forClient(req.ClientID, req.SandboxID)
 		p.mu.Lock()
 		current := p.byCID[req.ClientID]
@@ -112,7 +123,12 @@ func (s *Server) handleRegisterInstance(conn net.Conn, peerPID int, req *Message
 			if a.Phase == resource.PhaseReleased {
 				return accountReply(a, "")
 			}
-			return bad(errors.New("instance inventory has not recovered this account"))
+			if a.Role != resource.RoleHolder || a.Phase != resource.PhasePending || l.Role != a.Role ||
+				a.SourceClientID != l.SourceClientID || a.CgroupPath != l.CgroupPath || a.CleanupScope != l.CleanupScope {
+				return bad(errors.New("instance inventory has not recovered this account"))
+			}
+			// Retry the exact pending registration below. The durable account
+			// may be visible even though its first directory sync failed.
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return bad(err)
@@ -131,8 +147,8 @@ func (s *Server) handleRegisterInstance(conn net.Conn, peerPID int, req *Message
 	if err != nil {
 		return bad(err)
 	}
-	*token = t
-	return accountReply(registered.account(), t)
+	*token = registered.Token
+	return accountReply(registered.account(), *token)
 }
 
 func (s *Server) handleSplitInstance(req *Message, token string, peerPID int) *Message {

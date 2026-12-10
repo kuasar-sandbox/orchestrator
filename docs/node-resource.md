@@ -1088,6 +1088,14 @@ return `resource_retry`; only `split_not_committed` confirms that transfer did
 not occur. An unknown error never authorizes terminating the inherited Holder.
 Released identities remain as zero-charge tombstones for replay and inventory.
 
+Pending Holder registration follows the same persistence-before-ACK boundary.
+If rename succeeds but directory sync fails, its zero-balance inventory entry
+remains available to the ordinary death sweeper while R0 keeps its charge.
+An authenticated retry completes persistence and restores the exact pending
+account without restarting the controller. A concurrently committed Split is
+reconciled for both R0 and H0; registration never adds H0 on top of R0 or restores
+a successor Runtime from an older account snapshot.
+
 Before Split the child remains covered by R0's actual cleanup scope. After Split
 the ledger owns H0's charge; the child must actually detach before publishing
 ready. Content completion does not release the account. R0 cleanup proceeds

@@ -141,6 +141,8 @@ func (a *clientAccounts) end(cid string) (resource.ClientAccount, error) {
 // clientAccountStore uses the same write/fsync/rename/directory-sync contract as
 // the existing node receipt store. A failed acknowledgement is ambiguous:
 // callers re-read/replay the CID transaction instead of restoring old balances.
+// After rename, update returns the visible set even on a directory-sync error.
+// This permits conservative inventory tracking, never a success acknowledgment.
 type clientAccountStore struct{ directory string }
 
 func (s clientAccountStore) path(sid string) string {
@@ -197,10 +199,10 @@ func (s clientAccountStore) update(sid string, change func(*clientAccounts) erro
 	}
 	d, err := os.Open(s.directory)
 	if err != nil {
-		return nil, err
+		return a, err
 	}
 	if err = errors.Join(d.Sync(), d.Close()); err != nil {
-		return nil, err
+		return a, err
 	}
 	return a, nil
 }
