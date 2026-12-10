@@ -155,11 +155,12 @@ def verify_lease(work, observed):
         raise ValueError("expected exactly one lease for the observed Runtime process")
     path, lease = matches[0]
     cid = lease.get("client_id", "")
+    scope = str(Path("/sys/fs/cgroup") / observed["cgroup"].lstrip("/"))
     if (lease.get("version") != 2 or not re.fullmatch(r"[0-9a-f]{32}", cid)
             or path.name != "client-" + cid + ".json"
             or lease.get("controller_socket") != str(socket)
-            or lease.get("cgroup_path") != observed["cgroup"] + "/vmm"
-            or lease.get("cleanup_scope") != observed["cgroup"]):
+            or lease.get("cgroup_path") != scope + "/vmm"
+            or lease.get("cleanup_scope") != scope):
         raise ValueError("Runtime lease does not match the exact client/controller/scope")
     identity = lease.get("process", {})
     if (identity.get("pid") != runtime["pid"]

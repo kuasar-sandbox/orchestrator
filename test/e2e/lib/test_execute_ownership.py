@@ -307,7 +307,8 @@ class RunnerLifecycleIdentity(unittest.TestCase):
         lease = {"version": 2, "client_id": cid, "role": "runtime",
                  "sandbox_id": observed["sid"], "pid": 102,
                  "controller_socket": str(work / "sandbox-resource.sock"),
-                 "cgroup_path": observed["cgroup"] + "/vmm", "cleanup_scope": observed["cgroup"],
+                 "cgroup_path": "/sys/fs/cgroup" + observed["cgroup"] + "/vmm",
+                 "cleanup_scope": "/sys/fs/cgroup" + observed["cgroup"],
                  "process": {"pid": 102, "start_time": 1,
                              "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip()},
                  "client_features": ["state_sync_v1", "client_instances_v1"]}
@@ -331,6 +332,8 @@ class RunnerLifecycleIdentity(unittest.TestCase):
             changes = [{"version": 1}, {"client_id": "b" * 32}, {"role": "holder"},
                        {"controller_socket": str(work / "other.sock")},
                        {"cgroup_path": "/another/vmm"}, {"cleanup_scope": "/another"},
+                       {"cgroup_path": observed["cgroup"] + "/vmm"},
+                       {"cleanup_scope": observed["cgroup"]},
                        {"client_features": ["state_sync_v1"]}]
             for field, value in [("pid", 103), ("start_time", 2), ("boot_id", "old-boot")]:
                 process = dict(lease["process"], **{field: value})
