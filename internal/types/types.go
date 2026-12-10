@@ -401,6 +401,7 @@ type Sandbox struct {
 	ResetError          string
 	AutoResetError      string
 
+	PauseCheckpointID     string `json:"-"` // In-flight capture identity, including non-retained pauses.
 	PauseReason           string
 	ResourceObligation    bool
 	PressureVersion       uint64

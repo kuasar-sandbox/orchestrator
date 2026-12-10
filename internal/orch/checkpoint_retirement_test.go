@@ -105,6 +105,8 @@ func TestAbortedCaptureSupportsSynchronousFallbackAndDefiniteRollback(t *testing
 				r.Committed, r.RuntimeRetired, r.Aborted = false, false, true
 			})
 			source := types.ResumeSource{Kind: types.ResumeSourceSnapshot, Ref: checkpointSnapshotRef, SandboxRef: checkpointSandboxRef}
+			f.sb.PauseCheckpointID = m.RetirementCheckpointID
+			f.o.pauseOutcomeReader = func(context.Context, *types.Sandbox) (string, error) { return "recovered", nil }
 			got, err := f.o.recoverCaptureOutcome(context.Background(), f.sb, &ctl.HostRetirementPermit{OperationID: m.RetirementOperationID}, source, captureErr)
 			if !errors.Is(err, captureErr) || got != source {
 				t.Fatalf("aborted outcome = %+v %v", got, err)
