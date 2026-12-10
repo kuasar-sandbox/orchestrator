@@ -625,15 +625,15 @@ func (s *State) deleteLocked(sid string) (*Reservation, error) {
 }
 
 // Replacement removes an index entry without claiming physical release.
-func (s *State) detachLocked(sid string, released bool) (*Reservation, error) {
-	r := s.byCID[sid]
+func (s *State) detachLocked(cid string, released bool) (*Reservation, error) {
+	r := s.byCID[cid]
 	if r == nil {
 		return nil, nil
 	}
 	if err := s.removeAggregatesLocked(r); err != nil {
 		return nil, err
 	}
-	delete(s.byCID, sid)
+	delete(s.byCID, cid)
 	activeRuntime := s.runtimeBySID[r.SandboxID] == r.ClientID
 	if activeRuntime {
 		delete(s.runtimeBySID, r.SandboxID)
@@ -648,7 +648,12 @@ func (s *State) detachLocked(sid string, released bool) (*Reservation, error) {
 		}
 		s.pressure.cleanup--
 	}
-	s.clearDemandLocked("grow:" + sid)
+	// Grow demands are keyed by SandboxID, but belong to one Runtime token.
+	// A late retiring generation must not erase its successor's demand.
+	key := "grow:" + r.SandboxID
+	if d := s.pressure.demands[key]; r.Role == resource.RoleRuntime && d != nil && d.identity == r.Token {
+		s.clearDemandLocked(key)
+	}
 	if r.Token != "" {
 		delete(s.cacheDemandSince, r.Token)
 	}
@@ -656,13 +661,13 @@ func (s *State) detachLocked(sid string, released bool) (*Reservation, error) {
 		s.pressure.exclusive = ""
 	}
 	s.signalPressureLocked()
-	if r.Token != "" && s.tokenToCID[r.Token] == sid {
+	if r.Token != "" && s.tokenToCID[r.Token] == cid {
 		delete(s.tokenToCID, r.Token)
 		if s.poolAllocator != nil {
 			s.poolAllocator.CleanupHistory(r.Token)
 		}
 	}
-	if r.CgroupPath != "" && s.cgroupToCID[r.CgroupPath] == sid {
+	if r.CgroupPath != "" && s.cgroupToCID[r.CgroupPath] == cid {
 		delete(s.cgroupToCID, r.CgroupPath)
 	}
 	return r, nil
