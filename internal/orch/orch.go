@@ -3330,7 +3330,7 @@ func (o *Orchestrator) snapshotLocalWithCheckpointID(ctx context.Context, sb *ty
 			return types.ResumeSource{}, errors.Join(errCaptureNotStarted, fmt.Errorf("orch: start checkpoint create for %s: %w", sb.ID, err))
 		}
 		if err := cmd.Wait(); err != nil {
-			return types.ResumeSource{}, fmt.Errorf("orch: checkpoint create for %s (%s): %w: %s", sb.ID, kind, err, errb.String())
+			return types.ResumeSource{}, classifyLayerLimitExit(fmt.Errorf("orch: checkpoint create for %s (%s): %w: %s", sb.ID, kind, err, errb.String()))
 		}
 		return decodeCaptureSource(out.Bytes(), kind, checkpointID)
 	}
@@ -3408,7 +3408,7 @@ func (o *Orchestrator) promote(ctx context.Context, sb *types.Sandbox, source ty
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	if err := cmd.Run(); err != nil {
-		publishErr := fmt.Errorf("orch: promote %s: %w: %s", sb.ID, err, errb.String())
+		publishErr := classifyLayerLimitExit(fmt.Errorf("orch: promote %s: %w: %s", sb.ID, err, errb.String()))
 		if ctx.Err() != nil {
 			// Preemption returns the public 409 instead of publishErr. Preserve
 			// the child diagnostic, including any cleanup failure, in the log.
