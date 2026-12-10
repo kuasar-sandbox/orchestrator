@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -443,16 +442,28 @@ func captureSource(record *artifact.CaptureRecord) (types.ResumeSource, error) {
 	return source, nil
 }
 
-// recoverCaptureOutcome handles the producer/CLI acknowledgement gap. Only an
-// explicit rejection, an aborted record, or a completed synchronous capture may
-// erase the prepared host intent. EOF cannot revive an irreversibly retired VM.
+// A committed capture overrides a lost CLI response. An aborted or absent
+// capture, including CLI exit 79, says nothing about the health of the guest.
 func (o *Orchestrator) recoverCaptureOutcome(ctx context.Context, sb *types.Sandbox, permit *ctl.HostRetirementPermit, source types.ResumeSource, captureErr error) (types.ResumeSource, error) {
+	safe := func() bool {
+		if captureErr == nil || errors.Is(captureErr, errCaptureNotStarted) {
+			return true
+		}
+		outcome, err := o.pauseRuntime(ctx, sb)
+		return err == nil && safePauseOutcome(outcome)
+	}
 	if permit == nil {
+		if sb.PauseCheckpointID != "" && !safe() {
+			return types.ResumeSource{}, errors.Join(errCaptureOutcomePending, captureErr)
+		}
 		return source, captureErr
 	}
 	m, found, err := o.st.RunPoolOwnership(ctx, sb.RunID)
 	if err != nil || !found {
 		return types.ResumeSource{}, errors.Join(errCaptureOutcomePending, captureErr, err)
+	}
+	if sb.PauseCheckpointID != "" && (m.TaskID != sb.ID || m.RetirementInstanceID != sb.InstanceID || m.RetirementOperationID != permit.OperationID || m.RetirementCheckpointID != sb.PauseCheckpointID) {
+		return types.ResumeSource{}, errors.Join(errCaptureOutcomePending, captureErr)
 	}
 	record, err := o.recoverRunCapture(ctx, m)
 	if err != nil {
@@ -478,9 +489,7 @@ func (o *Orchestrator) recoverCaptureOutcome(ctx context.Context, sb *types.Sand
 		}
 		return fixed, nil
 	}
-	var exitErr *exec.ExitError
-	rejected := errors.Is(captureErr, errCaptureNotStarted) || errors.As(captureErr, &exitErr) && exitErr.ExitCode() == 79
-	if captureErr == nil && record == nil || record != nil && record.Aborted || rejected {
+	if (record == nil || record.Aborted) && safe() {
 		if err := o.abortCheckpointRetirement(ctx, sb, *permit); err != nil {
 			return types.ResumeSource{}, errors.Join(errCaptureOutcomePending, captureErr, err)
 		}
@@ -537,7 +546,7 @@ func (o *Orchestrator) commitPausedCapture(ctx context.Context, sb *types.Sandbo
 	if err != nil {
 		return false, err
 	}
-	changed, err := o.st.CommitPausedWithRetirement(ctx, sb.ID, sb.RunID, source, checkpointID, holder)
+	changed, err := o.st.CommitPauseAttempt(ctx, sb.ID, sb.RunID, sb.PauseCheckpointID, source, checkpointID, holder)
 	if err != nil || !changed || holder == nil {
 		return changed, err
 	}
@@ -705,6 +714,8 @@ func (o *Orchestrator) cleanupRetiredRunner(ctx context.Context, sb *types.Sandb
 // Uses the existing bounded run-end worker/retry queue. Holder disconnection is
 // never interpreted as ordinary runtime failure or physical memory release.
 func (o *Orchestrator) reconcileRetiredRun(ctx context.Context, observed store.RunPoolOwnership) error {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
 	current, found, err := o.st.RunPoolOwnership(ctx, observed.RunID)
 	if err != nil || !found {
 		return err
@@ -732,18 +743,20 @@ func (o *Orchestrator) reconcileRetiredRun(ctx context.Context, observed store.R
 		if err := memorycheckpoint.RemoveHolderDirectory(*record); err != nil {
 			return errors.Join(errRetirementPending, err)
 		}
-		producer := &types.Sandbox{ID: current.TaskID, RunID: current.RunID}
-		if err := o.abortCheckpointRetirement(ctx, producer, ctl.HostRetirementPermit{OperationID: current.RetirementOperationID}); err != nil {
-			return err
-		}
 		sb, err := o.st.Get(ctx, current.TaskID)
 		if err != nil {
 			return err
 		}
+		permit := ctl.HostRetirementPermit{OperationID: current.RetirementOperationID, CheckpointID: current.RetirementCheckpointID}
 		if sb != nil && sb.InstanceID == current.RetirementInstanceID && sb.RunID == current.RunID && sb.State == types.StatePausing {
-			running := cloneSandbox(sb)
-			running.State = types.StateRunning
-			o.rollbackPause(ctx, running)
+			if sb.PauseCheckpointID != "" && sb.PauseCheckpointID != current.RetirementCheckpointID {
+				return errCaptureOutcomePending
+			}
+			return o.reconcilePauseLocked(ctx, sb, &permit)
+		}
+		producer := &types.Sandbox{ID: current.TaskID, RunID: current.RunID, InstanceID: current.RetirementInstanceID}
+		if err := o.abortCheckpointRetirement(ctx, producer, permit); err != nil {
+			return err
 		}
 		// Recheck the ordinary runner after dropping its retirement intent. It
 		// may have exited while its parent waited for the unknown capture role.
@@ -756,7 +769,7 @@ func (o *Orchestrator) reconcileRetiredRun(ctx context.Context, observed store.R
 		if err != nil {
 			return err
 		}
-		if sb == nil || sb.InstanceID != current.RetirementInstanceID || sb.RunID != current.RunID || sb.State != types.StatePausing {
+		if sb == nil || sb.InstanceID != current.RetirementInstanceID || sb.RunID != current.RunID || sb.State != types.StatePausing || (sb.PauseCheckpointID != "" && sb.PauseCheckpointID != current.RetirementCheckpointID) {
 			return errCaptureOutcomePending
 		}
 		if record.Lost() {
@@ -855,7 +868,7 @@ func (o *Orchestrator) reconcileUnstartedCapture(ctx context.Context, observed s
 		return err
 	}
 	if sb == nil || sb.State != types.StatePausing || sb.RunID != current.RunID ||
-		sb.InstanceID != current.RetirementInstanceID || sb.BaseDir != current.RetirementBaseDir {
+		sb.InstanceID != current.RetirementInstanceID || sb.BaseDir != current.RetirementBaseDir || (sb.PauseCheckpointID != "" && sb.PauseCheckpointID != current.RetirementCheckpointID) {
 		return errCaptureOutcomePending
 	}
 	ctx, release, err := o.trySourceOperation(ctx, sb)
@@ -890,6 +903,30 @@ func (o *Orchestrator) reconcileUnstartedCapture(ctx context.Context, observed s
 	if err := checkAbsent(); err != nil {
 		return err
 	}
+	safe, terminal, err := o.pauseRecoveryDecision(ctx, sb)
+	if err != nil {
+		return err
+	}
+	// A parent may be waiting for its retirement role before reporting exit.
+	// With definitive termination, detach the uncommitted intent first.
+	if !safe {
+		if err := o.markPauseTerminal(ctx, sb); err != nil {
+			return err
+		}
+	}
+	if safe || terminal {
+		if err := checkAbsent(); err != nil {
+			return err
+		}
+		permit := ctl.HostRetirementPermit{OperationID: current.RetirementOperationID, CheckpointID: current.RetirementCheckpointID}
+		if err := o.abortCheckpointRetirement(ctx, sb, permit); err != nil {
+			return err
+		}
+		if safe {
+			return o.rollbackPause(ctx, sb)
+		}
+		return o.finalizeRunningSandboxDeadLocked(ctx, sb)
+	}
 	// The preparation lock excludes a delayed holder transition. This is the
 	// only non-delete path allowed to fence an intent without a capture fact.
 	if err := o.fenceSandboxRunnerUnit(ctx, current.RunID); err != nil {
@@ -905,7 +942,7 @@ func (o *Orchestrator) reconcileUnstartedCapture(ctx context.Context, observed s
 	if err := checkAbsent(); err != nil {
 		return err
 	}
-	if err := o.abortCheckpointRetirement(ctx, sb, ctl.HostRetirementPermit{OperationID: current.RetirementOperationID}); err != nil {
+	if err := o.abortCheckpointRetirement(ctx, sb, ctl.HostRetirementPermit{OperationID: current.RetirementOperationID, CheckpointID: current.RetirementCheckpointID}); err != nil {
 		return err
 	}
 	return o.finalizeRunningSandboxDeadLocked(ctx, sb)

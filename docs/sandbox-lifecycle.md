@@ -584,8 +584,22 @@ remains pausing for existing recovery; it must not be advertised as running.
 Restart reconciles a managed retirement against its exact durable capture record.
 A committed, retired and available capture finishes the paused/source transaction;
 a physically released capture without a published file instead finishes the exact
-pausing run as dead. An unknown outcome retains its owner for retry. Without a retirement intent, an interrupted
-pausing row keeps the existing exact-run fencing and terminal cleanup behavior.
+pausing run as dead.
+
+Each transition to `pausing` records the capture CheckpointID, including requests without
+a retained checkpoint. A command that never started permits rollback. On error after
+dispatch, the conductor checks committed sources first. For an uncommitted attempt,
+the active runner must confirm an unchanged or recovered runtime for the same
+SandboxID, InstanceID, RunID and CheckpointID. An exit result or a terminal decision
+prevents rollback. A successful rollback preserves network and compute ownership and
+the prior resume source. It also clears any resource recovery obligation and placement
+created by that attempt in the same database transaction.
+
+Recovery in progress keeps requests parked. After 30 continuous seconds of inconclusive
+observations, the cleanup worker checks source, retirement and retained resources,
+fences the exact run and applies the existing dead and automatic reset policy.
+A terminal run cannot reopen. For a rolling upgrade, update Sandboxer and drain older
+runners first. Older runners cannot confirm an individual attempt.
 
 `checkpoint=true` atomically retains the immutable E or S/E pair with paused/source and returns
 HTTP 200 `{"checkpointID":"<UUID-v7>"}`. Ordinary Pause still returns 204. Create option
@@ -658,8 +672,8 @@ Remaining RunID/port/RunDir means runtime cleanup is pending. Exact CASes clear
 only successfully released ownership; failures block new Resume/Wake/Exec
 ownership and retry at admission or startup. BaseDir/checkpoint remains. A managed
 capture's committed record drives recovery forward even if the command response
-is lost. Only definite precommit rejection/abort permits rollback; an unknown
-outcome preserves the retirement intent. Uncommitted capture failure follows exact-run rollback/result handling. No failed capture publishes a partial
+is lost. An aborted or missing capture record still requires a separate runtime check.
+No failed capture publishes a partial
 S/E pair or silently changes a memory snapshot into a disk-only source.
 
 <a id="local-disk-checkpoints"></a>
