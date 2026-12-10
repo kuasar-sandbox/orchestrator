@@ -334,7 +334,10 @@ func (o *Orchestrator) readRunCapture(ctx context.Context, m store.RunPoolOwners
 // already have been drained by the previous implementation.
 func (o *Orchestrator) recoverRunCapture(ctx context.Context, m store.RunPoolOwnership) (*artifact.CaptureRecord, error) {
 	record, err := o.readRunCapture(ctx, m)
-	if err != nil || record == nil || record.Version == memorycheckpoint.ObjectCaptureVersion || record.Committed && !record.RuntimeRetired || record.RAMReleased || record.Aborted || record.Discarded {
+	if err == nil && record != nil && record.Version == memorycheckpoint.ObjectCaptureVersion {
+		return o.recoverInstanceExecution(ctx, m, record)
+	}
+	if err != nil || record == nil || record.Committed && !record.RuntimeRetired || record.RAMReleased || record.Aborted || record.Discarded {
 		return record, err
 	}
 	path, err := memorycheckpoint.RecordPath(filepath.Join(m.RetirementBaseDir, "checkpoint"), m.RetirementCheckpointID, record.MemoryID)
@@ -1005,4 +1008,37 @@ func (o *Orchestrator) releaseInstanceRunWhenReady(ctx context.Context, m store.
 		}
 	}
 	return o.runs.forget(m.RunID)
+}
+
+// A producer can die after H becomes independent but before publishing its
+// execution fence. Confirm exact process death and fence that RunID before
+// advancing logical retirement. Content availability and CID settlement remain
+// separate: loss preserves the previous source through normal dead-run recovery.
+func (o *Orchestrator) recoverInstanceExecution(ctx context.Context, m store.RunPoolOwnership, record *artifact.CaptureRecord) (*artifact.CaptureRecord, error) {
+	if record.RuntimeRetired || record.Deleted {
+		return record, nil
+	}
+	directory := filepath.Join(m.RetirementBaseDir, "checkpoint")
+	frozen, object, err := memorycheckpoint.ReadObject(directory, record.MemoryID)
+	if err != nil {
+		return nil, err
+	}
+	alive, err := frozen.Producer.Alive()
+	if err != nil || alive {
+		return record, err
+	}
+	if err = o.fenceSandboxRunnerUnit(ctx, m.RunID); err != nil {
+		return record, errors.Join(errRetirementPending, err)
+	}
+	objects, err := holder.NewStore(directory)
+	if err != nil {
+		return nil, err
+	}
+	if err = objects.Update(object.ID, object.Owner, func(r *holder.Record) error {
+		r.ExecutionRetired = true
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	return o.readRunCapture(ctx, m)
 }

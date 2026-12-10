@@ -1082,6 +1082,10 @@ The coordinator stores one atomic account document per SID under its
 that document through the existing write/fsync/rename/directory-sync contract.
 It lives outside checkpoint/BaseDir, and commits before acknowledgment.
 An uncertain acknowledgment is resolved by replay, not compensating refunds.
+Replay completes persistence and reconciles R/H, the runtime index and pool
+aggregates before ACK; it cannot reactivate an ended Holder. Unreadable results
+return `resource_retry`; only `split_not_committed` confirms that transfer did
+not occur. An unknown error never authorizes terminating the inherited Holder.
 Released identities remain as zero-charge tombstones for replay and inventory.
 
 Before Split the child remains covered by R0's actual cleanup scope. After Split
@@ -1092,7 +1096,17 @@ clears the dependency and releases an already-ended H0 exactly once.
 
 After restart, fixed H0 and retiring R0 balances are restored exactly. Active
 Runtime discovery provisionally charges Capacity, not an older smaller durable
-budget, until the exact Runtime's StateSync converges. Unknown/stale tokens and
+budget, until the exact Runtime's StateSync converges. This provisional balance
+cannot authorize a first Split, even if its synthetic revision matches the
+frozen request. Retiring R0 retains its cache charge until physical cleanup;
+cache is never transferred to H0. Every unsettled account retains its original
+pool, including in a single-pool configuration; a removed pool rejects recovery
+with the pool and CID in the diagnostic.
+
+If R0 dies before publishing its execution-retired marker, recovery proves
+exact producer death and fences that RunID before advancing logical retirement.
+A surviving source can complete pause; a lost source ends that run while keeping
+the previous usable version. Physical account settlement remains independent. Unknown/stale tokens and
 unknown CIDs do not receive successful Release. A reconnect registers the same
 CID/role/process/lease, obtains a fresh session token and replays the original
 Release; it must not Admit a retiring R0 or load its old active StateSync.

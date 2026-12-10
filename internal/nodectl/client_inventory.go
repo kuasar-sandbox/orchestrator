@@ -39,16 +39,13 @@ func (i *Inventory) recoverClientAccounts(state *State, controlPIDs map[int]bool
 			}
 			continue
 		}
-		p := root
-		if root.pools != nil {
-			p = root.pools[a.Pool]
-			if p == nil {
-				return fmt.Errorf("resource: unsettled CID %s belongs to removed pool %s", a.ClientID, a.Pool)
-			}
+		p, err := root.accountPool(a)
+		if err != nil {
+			return err
 		}
 		r := &Reservation{ClientID: a.ClientID, SandboxID: a.SandboxID, Role: a.Role, Phase: a.Phase, Revision: a.Revision,
 			Process: a.Process, PeerPID: a.Process.PID, LeasePath: a.LeasePath, CgroupPath: a.CgroupPath, CleanupScope: a.CleanupScope,
-			ReservationMemory: a.Memory, Capacity: Resources{MemoryBytes: a.Memory}, SourceClientID: a.SourceClientID,
+			ReservationMemory: a.Memory, CacheReservation: a.Cache, CacheMax: a.Cache, Capacity: Resources{MemoryBytes: a.Memory}, SourceClientID: a.SourceClientID,
 			SplitSource: a.SplitSource, SplitRevision: a.SplitRevision, Stage: a.Phase, RecoverySource: RecoveryLease,
 			RecoveryKey: "client:" + a.ClientID, ClientFeatures: []string{resource.FeatureClientInstances}}
 		p.mu.Lock()
@@ -125,10 +122,10 @@ func (i *Inventory) recoverInstanceLease(state *State, path string, l resource.L
 					}
 					return true, nil
 				}
-				if account.Role == resource.RoleRuntime && account.Phase == resource.PhaseActive && root.pools != nil {
-					target = root.pools[account.Pool]
-					if target == nil {
-						return false, fmt.Errorf("resource: active CID belongs to removed pool %s", account.Pool)
+				if account.Role == resource.RoleRuntime && account.Phase == resource.PhaseActive {
+					target, err = root.accountPool(account)
+					if err != nil {
+						return false, err
 					}
 				} else if account.Role == resource.RoleRuntime && account.Phase != resource.PhaseActive {
 					return false, errors.New("resource: fixed account was not recovered before leases")
@@ -178,4 +175,21 @@ func (i *Inventory) instanceLeaseCovered(state *State, l resource.Lease) (bool, 
 		return false, fmt.Errorf("resource: lease process identity changed: %v", err)
 	}
 	return false, nil
+}
+
+func (s *State) accountPool(a resource.ClientAccount) (*State, error) {
+	if s.pools != nil {
+		if p := s.pools[a.Pool]; p != nil {
+			return p, nil
+		}
+	} else {
+		name := s.PoolName
+		if name == "" {
+			name = "default"
+		}
+		if name == a.Pool {
+			return s, nil
+		}
+	}
+	return nil, fmt.Errorf("resource: unsettled CID %s belongs to removed pool %s", a.ClientID, a.Pool)
 }

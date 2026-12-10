@@ -132,7 +132,7 @@ func (a *clientAccounts) end(cid string) (resource.ClientAccount, error) {
 		}
 	}
 	if c.Role == resource.RoleRuntime || c.SourceClientID == "" || c.SplitSource == "" {
-		c.Memory, c.Phase, c.SourceClientID = 0, resource.PhaseReleased, ""
+		c.Memory, c.Cache, c.Phase, c.SourceClientID = 0, 0, resource.PhaseReleased, ""
 	}
 	a.Clients[cid] = c
 	return c, nil

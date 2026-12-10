@@ -989,14 +989,24 @@ Runtime/Holder 对端要求 `client_instances_v1`。内存 Holder 的资源参�
 协调器在 `<resource-socket>.accounts` 目录中为每个 SID 保存一份原子账户文档。
 Split 和依赖结束结算沿用 write/fsync/rename/directory-sync 合同替换该文档。
 账户目录位于 checkpoint/BaseDir 之外，提交先于 ACK。ACK 不确定时通过重放收敛，
-不执行补偿退款。已释放身份保留为零额度墓碑，用于重放和 inventory。
+不执行补偿退款。重放须完成持久化确认，并在 ACK 前核对 R/H、运行实例索引和资源池
+汇总；不能重新激活已结束的 Holder。结果不可读时返回 `resource_retry`，只有
+`split_not_committed` 明确确认转移未发生。未知错误不授权终止继承来源的 Holder。
+已释放身份保留为零额度墓碑，用于重放和 inventory。
 
 Split 前子进程仍在 R0 实际清理范围内。Split 后账本持有 H0 额度，子进程须实际
 分离后才发布 ready。内容完成不释放账户。H0 存活时 R0 清理仍独立推进；H0 先死亡
 则保留固定 Q，R0 结束时解除依赖，并对已结束 H0 恰好释放一次。
 
 重启后精确恢复 H0 固定余额和 retiring R0 余额。活动 Runtime 则先按 Capacity
-保守计费，不恢复旧的较小持久预算，等待准确 Runtime 自身 StateSync 收敛。
+保守计费，不恢复旧的较小持久预算，等待准确 Runtime 自身 StateSync 收敛。即使临时
+revision 与冻结请求相同，这笔临时余额也不能授权首次 Split。retiring R0 的缓存额度
+保留到实际清理完成，不转给 H0。所有未结清账户保留原资源池，包括单池配置；原池被
+删除时拒绝恢复，并在诊断中指出池名和 CID。
+
+R0 在发布执行退役标记前死亡时，恢复先证明准确生产者已退出，再隔离该 RunID 的执行
+范围后推进逻辑退役。来源仍有效则完成暂停；来源丢失则结束本次运行并保留上一个可用
+版本。资源账户的物理结清仍独立验证。
 未知/旧 token 或未知 CID 不能获得成功 Release。重连注册相同 CID/role/process/lease，
 取得新会话 token 后重放原 Release；不得重新 Admit retiring R0，或加载其旧活动
 StateSync。会话 token 授权连接，不写入内容记录。

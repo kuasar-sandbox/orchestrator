@@ -138,10 +138,10 @@ func (s *Server) handleRegisterInstance(conn net.Conn, peerPID int, req *Message
 func (s *Server) handleSplitInstance(req *Message, token string, peerPID int) *Message {
 	r, ok := s.State.ClientSnapshot(req.ClientID)
 	if !ok || r.Token != token || r.Process.PID != peerPID {
-		return &Message{Type: TypeError, Msg: "authenticated source instance required"}
+		return &Message{Type: TypeError, Reason: "session_required", Msg: "authenticated source instance required"}
 	}
 	if previous, found, err := s.State.SplitReplay(req.ClientID, req.TargetClientID, req.Revision); err != nil {
-		return &Message{Type: TypeError, Msg: err.Error()}
+		return &Message{Type: TypeError, Reason: "resource_retry", Msg: err.Error()}
 	} else if found {
 		return accountReply(previous, token)
 	}
@@ -150,14 +150,13 @@ func (s *Server) handleSplitInstance(req *Message, token string, peerPID int) *M
 		return &Message{Type: TypeError, Reason: "holder_pending", Msg: "target holder unavailable"}
 	}
 	if _, err := s.Inventory.LookupInstanceLease(req.TargetClientID, target.Process.PID); err != nil {
-		return &Message{Type: TypeError, Msg: err.Error()}
+		return &Message{Type: TypeError, Reason: "split_not_committed", Msg: err.Error()}
 	}
 	h, err := s.State.SplitMemory(token, req.TargetClientID, req.Revision)
 	if err != nil {
-		reason := "split_conflict"
-		var pathError *os.PathError
-		if errors.As(err, &pathError) {
-			reason = "resource_retry"
+		reason := "resource_retry"
+		if errors.Is(err, errSplitNotCommitted) {
+			reason = "split_not_committed"
 		}
 		return &Message{Type: TypeError, Reason: reason, Msg: err.Error()}
 	}

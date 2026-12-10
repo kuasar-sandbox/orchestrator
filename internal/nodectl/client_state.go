@@ -47,12 +47,13 @@ func (r *Reservation) account() resource.ClientAccount {
 		pool = "default"
 	}
 	return resource.ClientAccount{ClientID: r.ClientID, SandboxID: r.SandboxID, Role: r.Role, Phase: r.Phase,
-		Pool: pool, Memory: r.ReservationMemory, Revision: r.Revision, Process: r.Process, LeasePath: r.LeasePath, CgroupPath: r.CgroupPath, CleanupScope: r.CleanupScope,
+		Pool: pool, Memory: r.ReservationMemory, Cache: r.CacheReservation, Revision: r.Revision, Process: r.Process, LeasePath: r.LeasePath, CgroupPath: r.CgroupPath, CleanupScope: r.CleanupScope,
 		SourceClientID: r.SourceClientID, SplitSource: r.SplitSource, SplitRevision: r.SplitRevision}
 }
 
 func (r *Reservation) applyAccount(a resource.ClientAccount) {
-	r.Phase, r.Revision, r.ReservationMemory = a.Phase, a.Revision, a.Memory
+	r.Phase, r.Revision, r.ReservationMemory, r.CacheReservation = a.Phase, a.Revision, a.Memory, a.Cache
+	r.CacheMax = max(r.CacheMax, a.Cache)
 	r.SourceClientID, r.SplitSource, r.SplitRevision = a.SourceClientID, a.SplitSource, a.SplitRevision
 }
 
@@ -105,6 +106,10 @@ func (s *State) RegisterHolder(a resource.ClientAccount, token string, conn net.
 	return cloneReservation(h), nil
 }
 
+// This error is returned only before any Split mutation. All storage and
+// post-commit reconciliation errors leave the result unknown to the launcher.
+var errSplitNotCommitted = errors.New("resource: Split not committed")
+
 func (s *State) SplitMemory(token, holderID string, revision uint64) (Reservation, error) {
 	root := s.accountsOwner()
 	root.accountsMu.Lock()
@@ -114,46 +119,92 @@ func (s *State) SplitMemory(token, holderID string, revision uint64) (Reservatio
 	defer p.mu.Unlock()
 	r := p.byTokenLocked(token)
 	if r == nil || r.Role != resource.RoleRuntime {
-		return Reservation{}, errors.New("resource: authenticated source session required")
+		return Reservation{}, fmt.Errorf("%w: authenticated source session required", errSplitNotCommitted)
 	}
 	h := p.byCID[holderID]
 	if h == nil || h.SandboxID != r.SandboxID {
-		return Reservation{}, errors.New("resource: target holder not registered")
+		return Reservation{}, fmt.Errorf("%w: target holder not registered", errSplitNotCommitted)
 	}
 	store := clientAccountStore{root.accountDirectory}
 	set, err := store.update(r.SandboxID, func(set *clientAccounts) error {
 		if existing, ok := set.Clients[holderID]; !ok || existing.SplitSource == "" {
-			if r.Phase != resource.PhaseActive || r.Revision != revision {
-				return errors.New("resource: source revision changed")
+			if r.Provisional || r.Phase != resource.PhaseActive || r.Revision != revision {
+				// A conservative Capacity charge is not the confirmed frozen
+				// balance, even if its synthetic revision happens to match.
+				return fmt.Errorf("%w: source balance/revision is unconfirmed", errSplitNotCommitted)
 			}
 			// Active runtime budgets need not fsync on every adjustment. Capture
 			// fixes the confirmed live balance in the same durable Split commit.
 			set.Clients[r.ClientID] = r.account()
 		}
 		_, err := set.split(r.ClientID, holderID, revision)
-		return err
+		if err != nil {
+			return fmt.Errorf("%w: %v", errSplitNotCommitted, err)
+		}
+		return nil
 	})
 	if err != nil {
 		return Reservation{}, err
 	}
-	if err = p.removeAggregatesLocked(r); err != nil {
+	if err = p.reconcileSplitLocked(set, r.ClientID, holderID); err != nil {
 		return Reservation{}, err
 	}
-	if err = p.removeAggregatesLocked(h); err != nil {
-		return Reservation{}, err
+	if current := p.byCID[holderID]; current != nil {
+		return cloneReservation(current), nil
 	}
-	r.applyAccount(set.Clients[r.ClientID])
-	if p.runtimeBySID[r.SandboxID] == r.ClientID && r.Phase != resource.PhaseActive {
-		delete(p.runtimeBySID, r.SandboxID)
+	ended := *h
+	ended.applyAccount(set.Clients[holderID])
+	return ended, nil
+}
+
+// reconcileSplitLocked applies the exact durable outcome without changing
+// another generation's dynamic balance, or reviving an ended/released Holder.
+func (p *State) reconcileSplitLocked(set *clientAccounts, sourceCID, holderCID string) error {
+	for _, id := range []string{sourceCID, holderCID} {
+		a, ok := set.Clients[id]
+		if !ok {
+			return errors.New("resource: incomplete Split result")
+		}
+		current := p.byCID[id]
+		if current == nil {
+			if a.Phase == resource.PhaseReleased {
+				continue
+			}
+			return errors.New("resource: Split instance missing from inventory")
+		}
+		if current.Process != a.Process || current.account().Pool != a.Pool {
+			return errors.New("resource: Split inventory identity mismatch")
+		}
 	}
-	h.applyAccount(set.Clients[holderID])
-	if err = p.addAggregatesLocked(r); err != nil {
-		return Reservation{}, err
+	for _, id := range []string{sourceCID, holderCID} {
+		a := set.Clients[id]
+		current := p.byCID[id]
+		if current == nil {
+			continue
+		}
+		if a.Phase == resource.PhaseReleased {
+			if _, err := p.detachLocked(id, true); err != nil {
+				return err
+			}
+			continue
+		}
+		next := *current
+		next.applyAccount(a)
+		if err := p.validateAggregateReplacementLocked([]*Reservation{current}, &next); err != nil {
+			return err
+		}
+		if err := p.removeAggregatesLocked(current); err != nil {
+			return err
+		}
+		current.applyAccount(a)
+		if p.runtimeBySID[current.SandboxID] == id && current.Phase != resource.PhaseActive {
+			delete(p.runtimeBySID, current.SandboxID)
+		}
+		if err := p.addAggregatesLocked(current); err != nil {
+			return err
+		}
 	}
-	if err = p.addAggregatesLocked(h); err != nil {
-		return Reservation{}, err
-	}
-	return cloneReservation(h), nil
+	return nil
 }
 
 // SplitReplay recognizes the committed transaction before checking target
@@ -165,12 +216,12 @@ func (s *State) SplitReplay(sourceCID, holderCID string, revision uint64) (resou
 	defer root.accountsMu.Unlock()
 	p := root.forClient(sourceCID, "")
 	p.mu.Lock()
+	defer p.mu.Unlock()
 	source := p.byCID[sourceCID]
 	var sid string
 	if source != nil {
 		sid = source.SandboxID
 	}
-	p.mu.Unlock()
 	if sid == "" {
 		return resource.ClientAccount{}, false, errors.New("resource: source session unavailable")
 	}
@@ -185,8 +236,19 @@ func (s *State) SplitReplay(sourceCID, holderCID string, revision uint64) (resou
 	if !ok || h.SplitSource == "" {
 		return h, false, nil
 	}
-	result, err := set.split(sourceCID, holderCID, revision)
-	return result, true, err
+	// A readable rename is not yet a durable ACK. Repeat the ordinary
+	// fsync/rename/directory-sync commit, then reconcile in-memory projections.
+	set, err = (clientAccountStore{root.accountDirectory}).update(sid, func(a *clientAccounts) error {
+		_, err := a.split(sourceCID, holderCID, revision)
+		return err
+	})
+	if err != nil {
+		return resource.ClientAccount{}, true, err
+	}
+	if err = p.reconcileSplitLocked(set, sourceCID, holderCID); err != nil {
+		return resource.ClientAccount{}, true, err
+	}
+	return set.Clients[holderCID], true, nil
 }
 
 // EndClient is called only with completed physical cleanup (or an inventory
