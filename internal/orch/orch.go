@@ -177,6 +177,7 @@ type Orchestrator struct {
 	// source.
 	resourceControllerSocketIdentity string
 	artifactPublisher                func(context.Context, *types.Sandbox, types.ResumeSource) (artifact.PublishReport, error)
+	pauseOutcomeReader               func(context.Context, *types.Sandbox) (string, error)
 	captureStateReader               func(context.Context, string, ctl.CaptureStateQuery) (ctl.CaptureState, error)
 	shutdownSandbox                  func(context.Context, string, ctl.ShutdownTarget) error
 	removeSandboxRunDir              func(string) error
@@ -1336,7 +1337,7 @@ func (o *Orchestrator) Pause(ctx context.Context, id, apiKey string, request san
 			return "", err
 		}
 	}
-	return o.pauseSandboxLocked(ctx, sb, request)
+	return o.pauseSandboxLocked(ctx, sb, request, nil)
 }
 
 func (o *Orchestrator) pauseWithExtension(ctx context.Context, id, apiKey string, request sandboxcfg.CaptureRequest) (string, error) {
@@ -1433,7 +1434,7 @@ func (o *Orchestrator) pauseWithExtension(ctx context.Context, id, apiKey string
 			return "", err
 		}
 	}
-	return o.pauseSandboxLocked(ctx, current, finalRequest)
+	return o.pauseSandboxLocked(ctx, current, finalRequest, nil)
 }
 
 // pauseSandbox captures a running sandbox and stops it — the work behind the
@@ -1469,7 +1470,7 @@ func (o *Orchestrator) pauseSandbox(ctx context.Context, sb *types.Sandbox) erro
 			return err
 		}
 	}
-	_, err = o.pauseSandboxLocked(ctx, current, request)
+	_, err = o.pauseSandboxLocked(ctx, current, request, nil)
 	return err
 }
 
@@ -1489,7 +1490,7 @@ func validateCaptureRequest(request sandboxcfg.CaptureRequest) error {
 	return nil
 }
 
-func (o *Orchestrator) pauseSandboxLocked(ctx context.Context, sb *types.Sandbox, request sandboxcfg.CaptureRequest, beforeCapture ...func() error) (string, error) {
+func (o *Orchestrator) pauseSandboxLocked(ctx context.Context, sb *types.Sandbox, request sandboxcfg.CaptureRequest, pressure reservePausePlacement) (string, error) {
 	if sb.State == types.StatePaused {
 		return "", api.ErrAlreadyPaused
 	}
@@ -1528,34 +1529,42 @@ func (o *Orchestrator) pauseSandboxLocked(ctx context.Context, sb *types.Sandbox
 		"mode", o.cfg.Checkpoint.Mode,
 		"merge_ref", checkpointPolicyValue(request.SnapshotPolicy.MergeRef),
 		"drop_caches", checkpointPolicyValue(request.SnapshotPolicy.DropCaches))
-	if err := o.preparePause(opCtx, sb, request, beforeCapture...); err != nil {
+	sb = cloneSandbox(sb)
+	if err := o.preparePause(opCtx, sb, request, pressure); err != nil {
 		return "", err
 	}
 	captureStarted := time.Now()
 	result, err := o.capture(opCtx, sb, request)
 	o.log.Info("pause capture completed", "sid", sb.ID, "capture_ms", float64(time.Since(captureStarted))/1e6, "err", err)
 	if err != nil {
-		if errors.Is(err, errCaptureOutcomePending) {
-			o.startSandboxRunEndCheck(sb.RunID)
+		if !errors.Is(err, errCaptureOutcomePending) {
+			if rollbackErr := o.rollbackPause(opCtx, sb); rollbackErr == nil {
+				return "", err
+			} else {
+				err = errors.Join(err, rollbackErr)
+			}
+		}
+		if errors.Is(err, errCaptureNotStarted) {
+			o.retryUnstartedPause(sb)
 		} else {
-			o.rollbackPause(opCtx, sb)
+			o.startSandboxRunEndCheck(sb.RunID)
 		}
 		return "", err
 	}
 	changed, err := o.commitPausedCapture(opCtx, sb, result.Source, result.CheckpointID)
 	if err != nil {
-		if m, ok := o.runs.ownership(sb.RunID); ok && m.RetirementOperationID != "" {
-			o.startSandboxRunEndCheck(sb.RunID)
-		}
+		o.startSandboxRunEndCheck(sb.RunID)
 		return "", fmt.Errorf("orch: commit pause %s: %w", sb.ID, err)
 	}
 	if !changed {
+		o.startSandboxRunEndCheck(sb.RunID)
 		return "", fmt.Errorf("orch: commit pause %s: running sandbox is no longer owned by runner %s", sb.ID, sb.RunID)
 	}
 	paused := cloneSandbox(sb)
 	paused.ResumeSource = result.Source
 	paused.LaunchMode = ""
 	paused.State = types.StatePaused
+	paused.PauseCheckpointID = ""
 	paused.RunningSinceUnixNano = 0
 	paused.PressureVersion++
 	if !paused.ResourceObligation {
@@ -2789,7 +2798,7 @@ func (o *Orchestrator) ReconcileSandboxes(ctx context.Context) error {
 	// collect the dead/result-owned ones and tear them down after the scan, since
 	// teardown + terminal writes must not run while the read cursor is open.
 	var deleting, paused, acceptedStarting, interrupted, acceptedRunning, dead, deadHistory []*types.Sandbox
-	var adopted []string
+	var adopted, pendingPauses []string
 	knownRuns := make(map[string]bool)
 	retiringRuns := make(map[string]store.RunPoolOwnership)
 	ownerships, err := o.st.RunPoolOwnerships(ctx)
@@ -2825,7 +2834,11 @@ func (o *Orchestrator) ReconcileSandboxes(ctx context.Context) error {
 			knownRuns[sb.RunID] = true
 		}
 		if _, retiring := retiringRuns[sb.RunID]; !retiring {
-			dead = append(dead, sb)
+			if sb.PauseCheckpointID != "" && sb.RunID != "" && alive[sb.RunID] && sb.ExecutionResult == nil {
+				pendingPauses = append(pendingPauses, sb.RunID)
+			} else {
+				dead = append(dead, sb)
+			}
 		}
 		return nil
 	}); err != nil {
@@ -2990,6 +3003,9 @@ func (o *Orchestrator) ReconcileSandboxes(ctx context.Context) error {
 	}
 	for _, sb := range deadHistory {
 		o.observeSandboxUpsert(sb)
+	}
+	for _, runID := range pendingPauses {
+		o.startSandboxRunEndCheck(runID)
 	}
 	for runID := range retiringRuns {
 		o.startSandboxRunEndCheck(runID)
@@ -3272,14 +3288,11 @@ func (o *Orchestrator) capture(ctx context.Context, sb *types.Sandbox, request s
 	if err := validateCaptureRequest(request); err != nil {
 		return sandboxcfg.CaptureResult{}, err
 	}
-	var checkpointID string
-	source, err := o.snapshotLocalWithCheckpointID(ctx, sb, request, func() (uuid.UUID, error) {
-		id, err := uuid.NewV7()
-		if err == nil && request.Checkpoint {
-			checkpointID = id.String()
-		}
-		return id, err
-	})
+	checkpointID := ""
+	if request.Checkpoint {
+		checkpointID = sb.PauseCheckpointID
+	}
+	source, err := o.snapshotLocalForAttempt(ctx, sb, request, sb.PauseCheckpointID)
 	if err != nil {
 		return sandboxcfg.CaptureResult{}, err
 	}
@@ -3295,19 +3308,27 @@ func (o *Orchestrator) snapshotLocalWithCheckpointID(ctx context.Context, sb *ty
 	if err != nil {
 		return types.ResumeSource{}, fmt.Errorf("orch: create disk Checkpoint ID: %w", err)
 	}
+	return o.snapshotLocalForAttempt(ctx, sb, request, id.String())
+}
+
+func (o *Orchestrator) snapshotLocalForAttempt(ctx context.Context, sb *types.Sandbox, request sandboxcfg.CaptureRequest, id string) (types.ResumeSource, error) {
+	var err error
 	kind := types.ResumeSourceSnapshot
 	if request.Kind == types.CaptureSandbox {
 		kind = types.ResumeSourceSandbox
 	}
 	var permit *ctl.HostRetirementPermit
 	if request.Kind == types.CaptureSnapshot {
-		permit, err = o.prepareCheckpointRetirement(ctx, sb, id.String())
+		permit, err = o.prepareCheckpointRetirement(ctx, sb, id)
 		if err != nil {
-			return types.ResumeSource{}, err
+			return types.ResumeSource{}, errors.Join(errCaptureNotStarted, err)
 		}
 		if permit != nil && request.Checkpoint {
 			if _, err := o.mutateRetirement(ctx, sb.RunID, func(m *store.RunPoolOwnership) error { m.RetainCheckpoint = true; return nil }); err != nil {
-				return types.ResumeSource{}, errors.Join(err, o.abortCheckpointRetirement(ctx, sb, *permit))
+				if undo := o.abortCheckpointRetirement(ctx, sb, *permit); undo != nil {
+					return types.ResumeSource{}, errors.Join(errCaptureOutcomePending, errCaptureNotStarted, err, undo)
+				}
+				return types.ResumeSource{}, errors.Join(errCaptureNotStarted, err)
 			}
 		}
 	}
@@ -3324,7 +3345,7 @@ func (o *Orchestrator) snapshotLocalWithCheckpointID(ctx context.Context, sb *ty
 		cmd := helperexec.CommandContext(ctx, o.executables.SandboxCtl(), args...)
 		cmd.Env, err = retirementCommandEnvironment(permit)
 		if err != nil {
-			return types.ResumeSource{}, err
+			return types.ResumeSource{}, errors.Join(errCaptureNotStarted, err)
 		}
 		var out, errb bytes.Buffer
 		cmd.Stdout, cmd.Stderr = &out, &errb
@@ -3337,7 +3358,7 @@ func (o *Orchestrator) snapshotLocalWithCheckpointID(ctx context.Context, sb *ty
 		}
 		return decodeCaptureSource(out.Bytes(), kind, checkpointID)
 	}
-	source, err := run(id.String())
+	source, err := run(id)
 	return o.recoverCaptureOutcome(ctx, sb, permit, source, err)
 }
 

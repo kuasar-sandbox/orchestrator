@@ -314,7 +314,7 @@ func (o *Orchestrator) pauseForPressureMode(ctx context.Context, candidate *type
 	if err != nil {
 		return err
 	}
-	intent := func() error {
+	intent := func() (*store.RecoveryPlacement, error) {
 		state := o.memoryPressure.Load().state
 		var reservation nodectl.Reservation
 		for _, r := range state.ReservationViews() {
@@ -324,7 +324,7 @@ func (o *Orchestrator) pauseForPressureMode(ctx context.Context, candidate *type
 			}
 		}
 		if destination != "" && o.balanceDestination(sb, reservation) != destination {
-			return api.ErrResourceUnavailable
+			return nil, api.ErrResourceUnavailable
 		}
 		var began bool
 		if destination == "" {
@@ -333,48 +333,13 @@ func (o *Orchestrator) pauseForPressureMode(ctx context.Context, candidate *type
 			began = state.BeginBalancePause(sb.ID, sb.PressureVersion+1)
 		}
 		if !began {
-			return api.ErrResourceUnavailable
+			return nil, api.ErrResourceUnavailable
 		}
 		captureStarted = true
 		placement := store.RecoveryPlacement{SourcePool: state.SandboxPool(sb.ID), DestinationPool: destination, CapacityMemory: reservation.Capacity.MemoryBytes, CapacityCPU: reservation.Capacity.CPUMilli, Budget: reservation.ReservationMemory}
-		changed, err := o.st.BeginResourcePause(ctx, sb, placement)
-		if err != nil || !changed {
-			state.ObserveObligation(sb.ID, sb.PressureVersion+1, "", false)
-			if err == nil {
-				err = api.ErrSandboxChanged
-			}
-			return err
-		}
-		// Keep the exact committed version even if the subsequent read fails;
-		// rollback must be able to cancel this intent before returning.
-		sb.ResourceObligation, sb.PauseReason = true, types.PauseReasonResource
-		sb.PressureVersion++
-		current, err := o.st.Get(ctx, sb.ID)
-		if err != nil {
-			return err
-		}
-		*sb = *current
-		o.cache(current)
-		o.observePressureSandbox(current)
-		return nil
+		return &placement, nil
 	}
-	if _, err = o.pauseSandboxLocked(ctx, sb, request, intent); err != nil {
-		cleanupCtx, cancel := cleanupContext()
-		defer cancel()
-		changed, cancelErr := o.st.CancelResourcePause(cleanupCtx, sb)
-		if cancelErr != nil {
-			return errors.Join(err, cancelErr)
-		}
-		if changed {
-			current, getErr := o.st.Get(cleanupCtx, sb.ID)
-			if getErr != nil {
-				return errors.Join(err, getErr)
-			}
-			o.cache(current)
-			o.publishUpsert(current)
-			o.observeSandboxUpsert(current)
-		}
-	}
+	_, err = o.pauseSandboxLocked(ctx, sb, request, intent)
 	return err
 }
 

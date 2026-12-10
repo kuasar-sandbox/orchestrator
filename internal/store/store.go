@@ -69,6 +69,7 @@ CREATE TABLE IF NOT EXISTS sandboxes (
   resource_obligation INTEGER NOT NULL DEFAULT 0,
   pressure_version INTEGER NOT NULL DEFAULT 0,
   running_since_ns INTEGER NOT NULL DEFAULT 0,
+  pause_checkpoint_id TEXT NOT NULL DEFAULT '',
   pressure_since_ns INTEGER NOT NULL DEFAULT 0,
   profile              TEXT NOT NULL,
   cluster_group        TEXT NOT NULL DEFAULT '',
@@ -312,7 +313,7 @@ func Open(path string, box *secretbox.Box) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
-	for _, name := range []string{"instance_id", "dead_run_id", "dead_token", "reset_id", "reset_state", "reset_error", "auto_reset_error", "delete_shutdown_run_id"} {
+	for _, name := range []string{"instance_id", "pause_checkpoint_id", "dead_run_id", "dead_token", "reset_id", "reset_state", "reset_error", "auto_reset_error", "delete_shutdown_run_id"} {
 		if err := ensureColumn(ctx, db, "sandboxes", name, "TEXT NOT NULL DEFAULT ''"); err != nil {
 			db.Close()
 			return nil, err
@@ -648,8 +649,8 @@ const sandboxInsertSQL = `
 	  resume_source_kind,resume_source_ref,resume_sandbox_ref,auto_pause_memory,idle_timeout,max_checkpoints,launch_mode,
 	  service_secret_enc,envd_access_token_enc,traffic_access_token_enc,forward_access_token_enc,metadata_json,env_json,created_unix,dead_unix,
 	  sandbox_result_run_id,sandbox_result_json,pause_reason,resource_obligation,pressure_version,running_since_ns,pressure_since_ns,
-	  instance_id,auto_reset,dead_run_id,dead_token,reset_id,reset_state,reset_automatic,reset_error,auto_reset_error,workspace_plan_enc,delete_shutdown_run_id)
-	VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+	  instance_id,auto_reset,dead_run_id,dead_token,reset_id,reset_state,reset_automatic,reset_error,auto_reset_error,workspace_plan_enc,delete_shutdown_run_id,pause_checkpoint_id)
+	VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
 
 const sandboxUpsertSQL = sandboxInsertSQL + `
 ON CONFLICT(id) DO UPDATE SET
@@ -664,7 +665,7 @@ ON CONFLICT(id) DO UPDATE SET
   sandbox_result_json=excluded.sandbox_result_json,
  pause_reason=excluded.pause_reason, resource_obligation=excluded.resource_obligation, pressure_version=excluded.pressure_version, running_since_ns=excluded.running_since_ns, pressure_since_ns=excluded.pressure_since_ns,
  dead_run_id=excluded.dead_run_id,dead_token=excluded.dead_token,reset_id=excluded.reset_id,reset_state=excluded.reset_state,
- reset_automatic=excluded.reset_automatic,reset_error=excluded.reset_error,auto_reset_error=excluded.auto_reset_error,delete_shutdown_run_id=excluded.delete_shutdown_run_id
+ reset_automatic=excluded.reset_automatic,reset_error=excluded.reset_error,auto_reset_error=excluded.auto_reset_error,delete_shutdown_run_id=excluded.delete_shutdown_run_id,pause_checkpoint_id=excluded.pause_checkpoint_id
  WHERE sandboxes.instance_id=excluded.instance_id`
 
 const sandboxInsertOnlySQL = sandboxInsertSQL + `
@@ -767,7 +768,7 @@ func (s *Store) prepareSandboxInsert(sb *types.Sandbox) ([]any, error) {
 		serviceSecretEnc, envdAccessTokenEnc, trafficAccessTokenEnc, forwardAccessTokenEnc,
 		mj(sb.Metadata), mj(sb.Env), sb.CreatedUnix, sb.DeadUnix, resultRunID, resultJSON,
 		sb.PauseReason, sb.ResourceObligation, sb.PressureVersion, sb.RunningSinceUnixNano, sb.PressureSinceUnixNano,
-		sb.InstanceID, sb.AutoReset, sb.DeadRunID, sb.DeadToken, sb.ResetID, sb.ResetState, sb.ResetAutomatic, sb.ResetError, sb.AutoResetError, planEnc, sb.DeleteShutdownRunID,
+		sb.InstanceID, sb.AutoReset, sb.DeadRunID, sb.DeadToken, sb.ResetID, sb.ResetState, sb.ResetAutomatic, sb.ResetError, sb.AutoResetError, planEnc, sb.DeleteShutdownRunID, sb.PauseCheckpointID,
 	}, nil
 }
 
@@ -1254,6 +1255,12 @@ func (s *Store) CommitPaused(ctx context.Context, id, runID string, source types
 // exact holder role. The prior prepare intent covers producer commit/EOF before
 // this transaction; clearing the current runner can never orphan that holder.
 func (s *Store) CommitPausedWithRetirement(ctx context.Context, id, runID string, source types.ResumeSource, checkpointID string, retirement *RunPoolOwnership) (bool, error) {
+	return s.CommitPauseAttempt(ctx, id, runID, "", source, checkpointID, retirement)
+}
+
+// CommitPauseAttempt checks the internal attempt independently of optional
+// registration. A late capture must not commit over another pause of this run.
+func (s *Store) CommitPauseAttempt(ctx context.Context, id, runID, attempt string, source types.ResumeSource, checkpointID string, retirement *RunPoolOwnership) (bool, error) {
 	if !source.Valid() {
 		return false, fmt.Errorf("store: commit running paused sandbox %s: invalid resume source", id)
 	}
@@ -1267,9 +1274,9 @@ func (s *Store) CommitPausedWithRetirement(ctx context.Context, id, runID string
 	// diagnostic result while committing the source for this admitted Pause.
 	result, err := tx.ExecContext(ctx, `
 		UPDATE sandboxes
-		   SET state=?, resume_source_kind=?, resume_source_ref=?, resume_sandbox_ref=?, launch_mode='', running_since_ns=0, pause_reason=CASE WHEN resource_obligation=1 THEN 'resource-pressure' ELSE 'explicit' END, pressure_version=pressure_version+1
-		 WHERE id=? AND state=? AND run_id=?`,
-		string(types.StatePaused), string(source.Kind), source.Ref, source.SandboxRef, id, string(types.StatePausing), runID)
+		   SET pause_checkpoint_id='', state=?, resume_source_kind=?, resume_source_ref=?, resume_sandbox_ref=?, launch_mode='', running_since_ns=0, pause_reason=CASE WHEN resource_obligation=1 THEN 'resource-pressure' ELSE 'explicit' END, pressure_version=pressure_version+1
+		 WHERE id=? AND state=? AND run_id=? AND pause_checkpoint_id=?`,
+		string(types.StatePaused), string(source.Kind), source.Ref, source.SandboxRef, id, string(types.StatePausing), runID, attempt)
 	if err != nil {
 		return false, fmt.Errorf("store: commit running paused sandbox %s: %w", id, err)
 	}
@@ -1378,7 +1385,7 @@ func (s *Store) BeginSandboxDelete(ctx context.Context, sb *types.Sandbox) (bool
 	}
 	result, err := s.db.ExecContext(ctx, `
 		UPDATE sandboxes SET
-           delete_shutdown_run_id=CASE
+           pause_checkpoint_id='', delete_shutdown_run_id=CASE
              WHEN state='deleting' THEN delete_shutdown_run_id
              WHEN state='running' AND sandbox_result_run_id='' THEN run_id
              ELSE '' END,
@@ -1492,7 +1499,7 @@ func (s *Store) CommitSandboxDead(ctx context.Context, sb *types.Sandbox) (bool,
 	}
 	result, err := s.db.ExecContext(ctx, `
 		UPDATE sandboxes
-		   SET resource_obligation=0, pause_reason='', pressure_version=pressure_version+1, state=?, launch_mode='', run_id='', floatingip='', vswitch_port='', inner_ip='', port_mac='',
+		   SET pause_checkpoint_id='', resource_obligation=0, pause_reason='', pressure_version=pressure_version+1, state=?, launch_mode='', run_id='', floatingip='', vswitch_port='', inner_ip='', port_mac='',
 		       run_dir='', envd_uds='', ci_uds='', dead_unix=unixepoch(), dead_run_id=?, dead_token=?,
 		       reset_id=CASE WHEN auto_reset=1 THEN ? ELSE '' END,
 		       reset_state=CASE WHEN auto_reset=1 THEN 'pending' ELSE '' END,
@@ -1500,11 +1507,11 @@ func (s *Store) CommitSandboxDead(ctx context.Context, sb *types.Sandbox) (bool,
 		 WHERE id=? AND state=? AND launch_mode=?
 		   AND run_id=? AND floatingip=? AND vswitch_port=? AND inner_ip=? AND port_mac=?
 		   AND run_dir=? AND base_dir=? AND envd_uds=? AND ci_uds=?
-		   AND resume_source_kind=? AND resume_source_ref=? AND resume_sandbox_ref=? AND created_unix=? AND instance_id=? AND pressure_version=?`,
+		   AND resume_source_kind=? AND resume_source_ref=? AND resume_sandbox_ref=? AND created_unix=? AND instance_id=? AND pressure_version=? AND pause_checkpoint_id=?`,
 		string(types.StateDead), sb.RunID, randomLifecycleID(), randomLifecycleID(), sb.ID, string(sb.State), string(sb.LaunchMode),
 		sb.RunID, sb.FloatingIP, sb.VswitchPort, sb.InnerIP, sb.PortMAC,
 		sb.RunDir, sb.BaseDir, sb.EnvdUDS, sb.CiUDS,
-		string(sb.ResumeSource.Kind), sb.ResumeSource.Ref, sb.ResumeSource.SandboxRef, sb.CreatedUnix, sb.InstanceID, sb.PressureVersion)
+		string(sb.ResumeSource.Kind), sb.ResumeSource.Ref, sb.ResumeSource.SandboxRef, sb.CreatedUnix, sb.InstanceID, sb.PressureVersion, sb.PauseCheckpointID)
 	if err != nil {
 		return false, fmt.Errorf("store: commit sandbox %s dead: %w", sb.ID, err)
 	}
@@ -1541,7 +1548,7 @@ var cols = `id,profile,cluster_group,cluster_route_key,stable_id,template_id,sta
   vswitch_port,inner_ip,port_mac,api_secret_hash,api_secret_enc,manifest_key_hash,manifest_key_enc,
   resume_source_kind,resume_source_ref,resume_sandbox_ref,auto_pause_memory,idle_timeout,max_checkpoints,launch_mode,
   service_secret_enc,envd_access_token_enc,traffic_access_token_enc,forward_access_token_enc,metadata_json,env_json,created_unix,dead_unix,sandbox_result_run_id,sandbox_result_json,pause_reason,resource_obligation,pressure_version,running_since_ns,pressure_since_ns,
-  instance_id,auto_reset,dead_run_id,dead_token,reset_id,reset_state,reset_automatic,reset_error,auto_reset_error,hold_value,workspace_plan_enc,delete_shutdown_run_id`
+  instance_id,auto_reset,dead_run_id,dead_token,reset_id,reset_state,reset_automatic,reset_error,auto_reset_error,hold_value,workspace_plan_enc,delete_shutdown_run_id,pause_checkpoint_id`
 
 func (s *Store) scan(row interface{ Scan(...any) error }) (*types.Sandbox, error) {
 	var sb types.Sandbox
@@ -1557,7 +1564,7 @@ func (s *Store) scan(row interface{ Scan(...any) error }) (*types.Sandbox, error
 		&resumeSourceKind, &sb.ResumeSource.Ref, &sb.ResumeSource.SandboxRef, &autoPauseMemory, &sb.IdleTimeout, &sb.MaxCheckpoints, &launchMode,
 		&serviceSecretEnc, &envdAccessTokenEnc, &trafficAccessTokenEnc, &forwardAccessTokenEnc,
 		&meta, &env, &sb.CreatedUnix, &sb.DeadUnix, &sandboxResultRunID, &sandboxResultJSON, &sb.PauseReason, &sb.ResourceObligation, &sb.PressureVersion, &sb.RunningSinceUnixNano, &sb.PressureSinceUnixNano,
-		&sb.InstanceID, &sb.AutoReset, &sb.DeadRunID, &sb.DeadToken, &sb.ResetID, &sb.ResetState, &sb.ResetAutomatic, &sb.ResetError, &sb.AutoResetError, &sb.HoldValue, &planEnc, &sb.DeleteShutdownRunID); err != nil {
+		&sb.InstanceID, &sb.AutoReset, &sb.DeadRunID, &sb.DeadToken, &sb.ResetID, &sb.ResetState, &sb.ResetAutomatic, &sb.ResetError, &sb.AutoResetError, &sb.HoldValue, &planEnc, &sb.DeleteShutdownRunID, &sb.PauseCheckpointID); err != nil {
 		return nil, err
 	}
 	pair, err := s.decryptVerifiedKeyPair(apiHash, apiEnc, manifestHash, manifestEnc)

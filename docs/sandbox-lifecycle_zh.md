@@ -500,8 +500,17 @@ capture 成功但 paused 事务失败时，未提交操作保持 pausing，交�
 不能宣称旧实例仍在 running。
 受管理的内存退役按精确捕获记录恢复：已提交、运行资源已退役且来源可用时，前滚完成
 paused/source 事务；物理 RAM 已释放但文件未发布时，将准确 pausing 运行收敛为 dead。
-结果未知时保留所有者等待重查。没有退役 intent 的中断 pausing，仍沿原有精确
-runner fencing 和终止清理流程收敛，不仅凭进程存活重新发布 running。
+
+每次进入 `pausing` 都持久化本次捕获的 CheckpointID，包括不保留命名检查点的请求。
+捕获命令未启动时可以撤销暂停。命令启动后发生错误，先检查已提交来源。若未提交，
+只有活动 runner 确认本次捕获未改变原机或已恢复原机，且没有退出记录或终止决定，
+才重新发布 `running`。查询同时匹配 SandboxID、InstanceID、RunID 和 CheckpointID。
+端口、运行资源和原恢复来源继续保留。资源压力暂停在同一次数据库回滚中撤销本轮恢复责任和放置记录。
+
+原机仍在恢复时继续等待。若连续 30 秒无法确认结果，后台任务在核对来源、退役责任和保留资源后，
+按原 RunID 停止并清理旧实例，保留此前可用的恢复来源，随后执行已有的 dead 和自动重置流程。
+已经进入终止流程的运行不再重新开放。旧版 runner 无法提供本轮结果，混合升级时建议先更新 Sandboxer
+并排空旧 runner，再升级 conductor。
 
 `checkpoint=true` 保存一个长期保留的不可变 E 或 S/E 对, 与 paused/source 在同一事务提交,
 返回 HTTP 200 `{"checkpointID":"<UUID-v7>"}`. 默认 Pause 仍返回 204. Create 选项
@@ -560,8 +569,8 @@ R0 独立清理自己的 VM、unit、进程和分代目录；H0 仅保留自己�
 
 非空 RunID/port/RunDir 表示运行资源清理仍未完成；成功释放后才以 exact CAS 清对应
 字段。失败阻止新的 Resume/Wake/Exec 接管，并由 admission 或重启恢复重试。
-BaseDir/checkpoint 保留。受管理捕获即使丢失命令响应，也按已提交记录前滚；仅明确的
-提交前拒绝或 abort 才可回滚，未知结果保留退役 intent。未提交捕获的失败按精确 RunID 完成回滚或退出结果处理。失败不发布半个 S/E 对，也不将内存来源静默降为磁盘来源。
+BaseDir/checkpoint 保留。受管理捕获即使丢失命令响应，也按已提交记录前滚。
+捕获记录标记为中止或缺失时，仍须单独确认原机状态。失败不发布半个 S/E 对，也不将内存来源静默降为磁盘来源。
 
 现有 SQLite 登记迁为 `(sandbox_id, checkpoint_id)` 复合主键，并将固定为 1 的
 配额约束改为正整数；迁移保留原登记、父行、外键、索引和触发器。导出或删除只消费
