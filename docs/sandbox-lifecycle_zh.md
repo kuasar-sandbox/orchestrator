@@ -381,6 +381,8 @@ Workspace export 与整机 export 共用节点发布目的地：配置
 
 ## Capture 与 Pause
 
+Pause 或 Export 的可移植磁盘／内存引用数超限时，HTTP API 返回 **409**，响应为 `{"code":"checkpoint_layer_limit_exceeded","message":"checkpoint layer limit exceeded"}`。上层按 `code` 判断，不匹配错误文字或把普通 500 当作层数超限。此限制针对引用列表，与保留 checkpoint 配额不同；原样重试或删除保留名称不会压平来源引用图。节点与 sandbox-ctl 须配套升级才能传递该错误类别；旧二进制仍可能返回通用失败。
+
 对运行中的 Sandbox 调用 `POST /sandboxes/{id}/pause`。根据需要恢复的状态选择请求体。
 
 | 目的 | 请求体示例 | 成功结果 |

@@ -373,6 +373,8 @@ The list reports `unattached` for an empty slot, `attaching` while the conductor
 
 ## Capture and Pause
 
+When Pause or Export exceeds the portable disk or memory reference limit, the HTTP API returns **409** with `{"code":"checkpoint_layer_limit_exceeded","message":"checkpoint layer limit exceeded"}`. Branch on `code`, not message text or generic 500 responses. This limit concerns reference lists, not retained-checkpoint quota; retrying unchanged inputs or deleting a retained name does not flatten the source graph. Node and sandbox-ctl must be upgraded together for typed propagation; older binaries may still report a generic failure.
+
 Call `POST /sandboxes/{id}/pause` on a running Sandbox. Choose the request body according to the state you want to recover.
 
 | Goal | Example body | Outcome |

@@ -18,6 +18,7 @@ import (
 	"github.com/kuasar-sandbox/orchestrator/internal/types"
 	"github.com/kuasar-sandbox/sandboxer/pkg/artifact"
 	"github.com/kuasar-sandbox/sandboxer/pkg/ctl"
+	"github.com/kuasar-sandbox/sandboxer/pkg/layerlimit"
 	"github.com/kuasar-sandbox/sandboxer/pkg/memorycheckpoint"
 )
 
@@ -479,7 +480,7 @@ func (o *Orchestrator) recoverCaptureOutcome(ctx context.Context, sb *types.Sand
 		return fixed, nil
 	}
 	var exitErr *exec.ExitError
-	rejected := errors.Is(captureErr, errCaptureNotStarted) || errors.As(captureErr, &exitErr) && exitErr.ExitCode() == 79
+	rejected := errors.Is(captureErr, errCaptureNotStarted) || errors.As(captureErr, &exitErr) && (exitErr.ExitCode() == 79 || exitErr.ExitCode() == layerlimit.RejectedExitCode)
 	if captureErr == nil && record == nil || record != nil && record.Aborted || rejected {
 		if err := o.abortCheckpointRetirement(ctx, sb, *permit); err != nil {
 			return types.ResumeSource{}, errors.Join(errCaptureOutcomePending, captureErr, err)

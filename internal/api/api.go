@@ -25,6 +25,7 @@ import (
 	"github.com/kuasar-sandbox/orchestrator/internal/strictjson"
 	"github.com/kuasar-sandbox/orchestrator/internal/types"
 	"github.com/kuasar-sandbox/orchestrator/internal/workspace"
+	"github.com/kuasar-sandbox/sandboxer/pkg/layerlimit"
 )
 
 // configHeaderNs maps each X-Kuasar-Sandbox-<Ns> request header to the namespaced
@@ -1465,6 +1466,8 @@ func (a *API) importSandbox(w http.ResponseWriter, r *http.Request) {
 // credential material, token fragments, or other internal diagnostics.
 func (a *API) failMigrate(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, layerlimit.ErrExceeded):
+		writeJSON(w, http.StatusConflict, map[string]string{"code": layerlimit.Code, "message": layerlimit.ErrExceeded.Error()})
 	case errors.Is(err, conductorextension.ErrRejected):
 		writeErr(w, http.StatusForbidden, conductorextension.ErrRejected.Error())
 	case errors.Is(err, ErrProxyUnavailable):
@@ -1597,6 +1600,8 @@ func isoUnix(sec int64) string { return time.Unix(sec, 0).UTC().Format(time.RFC3
 
 func (a *API) fail(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, layerlimit.ErrExceeded):
+		writeJSON(w, http.StatusConflict, map[string]string{"code": layerlimit.Code, "message": layerlimit.ErrExceeded.Error()})
 	case errors.Is(err, ErrAlreadyExists):
 		writeErr(w, http.StatusConflict, ErrAlreadyExists.Error())
 	case errors.Is(err, conductorextension.ErrRejected):
