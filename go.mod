@@ -17,7 +17,7 @@ require (
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/kuasar-sandbox/accelerator v0.2.1
 	github.com/kuasar-sandbox/connector v0.2.0
-	github.com/kuasar-sandbox/sandboxer v0.2.2
+	github.com/kuasar-sandbox/sandboxer v0.2.3
 	github.com/oklog/ulid/v2 v2.1.1
 	github.com/open-telemetry/opentelemetry-collector-contrib/connector/routingconnector v0.145.0
 	github.com/open-telemetry/opentelemetry-collector-contrib/exporter/clickhouseexporter v0.145.0
