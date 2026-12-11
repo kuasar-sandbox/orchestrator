@@ -525,7 +525,9 @@ Before assignment, run-sandbox accepts only membership in its matching RunID uni
 
 sandbox-ctl restores CLOEXEC immediately, configures limits and creates CH atomically in vmm with clone3(CLONE_INTO_CGROUP). memory.high therefore constrains VMM while sandbox-ctl can service UFFD/vsock/signals/reaping under guest pressure. Sandboxer owns high, balloon target/current and grow/shrink ordering; node controller only handles reservation requests. Linux 5.7+ and seccomp permission for clone3 are required. Unsupported hosts fail closed, with no post-start migration/shared-cgroup fallback.
 
-KillMode=control-group covers ctl/vmm recursively. systemd reclaims the delegated subtree after StopUnit; conductor need not move processes or remove cgroups itself. Delegation/hierarchy/controller/FD failures precede CH startup.
+If the direct `sandbox-ctl` child exits with a nonzero status or dies from a signal, the runner immediately checks its original `vmm/` directory FD against the current RunID. For a populated leaf it writes `1` to `cgroup.kill` before reporting the exit. This works even for a frozen VMM. A holder retirement request alone never triggers cleanup. If the identity check or write fails, including on kernels without `cgroup.kill`, the runner preserves the child's exit result and leaves cleanup to systemd.
+
+KillMode=control-group covers ctl/vmm recursively. After stopping and resetting the runner unit and confirming it is inactive, Conductor checks its delegated subtree. It also checks for residual directories if systemd already collected the unit. Conductor removes empty directories only when `cgroup.events` reports `populated=0`. A populated or unreadable subtree or a removal failure leaves cleanup ownership in place for retry. Delegation/hierarchy/controller/FD failures precede CH startup.
 
 <a id="numa-deployment-with-multiple-pools"></a>
 
