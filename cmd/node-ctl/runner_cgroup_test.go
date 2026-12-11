@@ -205,6 +205,98 @@ func TestValidateCgroup2FDRejectsOrdinaryDirectory(t *testing.T) {
 	}
 }
 
+func TestKillAbandonedVMMOnlyUsesAssignedRunnerLeaf(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		wantWrite bool
+		wantErr   bool
+	}{
+		{name: "frozen", wantWrite: true},
+		{name: "unfrozen", wantWrite: true},
+		{name: "empty"},
+		{name: "wrong-run", wantErr: true},
+		{name: "builder", wantErr: true},
+		{name: "not-in-ctl", wantErr: true},
+		{name: "wrong-fd", wantErr: true},
+		{name: "replaced", wantErr: true},
+		{name: "nested", wantErr: true},
+		{name: "unsupported", wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, unit, rel := newRunnerCgroupFixture(t, "cpu memory", "", true)
+			leaf := filepath.Join(unit, "vmm")
+			ctl := filepath.Join(unit, "ctl")
+			for _, dir := range []string{leaf, ctl} {
+				mustWrite(t, filepath.Join(dir, "cgroup.procs"), "4242\n")
+				mustWrite(t, filepath.Join(dir, "cgroup.kill"), "0")
+			}
+			runID, self, target := testRunnerRunID, rel+"/ctl", leaf
+			frozen := "1"
+			switch tc.name {
+			case "unfrozen":
+				frozen = "0"
+			case "empty":
+				mustWrite(t, filepath.Join(leaf, "cgroup.procs"), "")
+			case "wrong-run":
+				runID = "sr-other"
+			case "builder":
+				self = strings.Replace(self, "sandbox-runner.slice", "sandbox-builder.slice", 1)
+			case "not-in-ctl":
+				self = rel
+			case "wrong-fd":
+				target = ctl
+			case "nested":
+				mustMkdirAll(t, filepath.Join(leaf, "child"))
+			case "unsupported":
+				if err := os.Remove(filepath.Join(leaf, "cgroup.kill")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			mustWrite(t, filepath.Join(leaf, "cgroup.freeze"), frozen)
+			fd, err := os.Open(target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer fd.Close()
+			if tc.name == "replaced" {
+				if err := os.Rename(leaf, leaf+".old"); err != nil {
+					t.Fatal(err)
+				}
+				mustMkdirAll(t, leaf)
+				mustWrite(t, filepath.Join(leaf, "cgroup.kill"), "0")
+				mustWrite(t, filepath.Join(leaf, "cgroup.procs"), "8888\n")
+			}
+			err = killAbandonedVMMAt(root, []byte("0::"+self+"\n"), runID, fd)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("cleanup error = %v, wantErr %t", err, tc.wantErr)
+			}
+			check := func(path, want string) {
+				t.Helper()
+				if data, err := os.ReadFile(path); err != nil || string(data) != want {
+					t.Fatalf("%s = %q, %v, want %q", path, data, err, want)
+				}
+			}
+			check(filepath.Join(ctl, "cgroup.kill"), "0")
+			if tc.name == "replaced" {
+				check(filepath.Join(leaf+".old", "cgroup.kill"), "0")
+			} else {
+				check(filepath.Join(leaf, "cgroup.freeze"), frozen)
+			}
+			path := filepath.Join(leaf, "cgroup.kill")
+			switch {
+			case tc.wantWrite:
+				check(path, "1")
+			case tc.name == "unsupported":
+				if _, err := os.Stat(path); !os.IsNotExist(err) {
+					t.Fatalf("unexpected cgroup.kill file: %v", err)
+				}
+			default:
+				check(path, "0")
+			}
+		})
+	}
+}
+
 func mustMkdirAll(t *testing.T, path string) {
 	t.Helper()
 	if err := os.MkdirAll(path, 0o755); err != nil {
