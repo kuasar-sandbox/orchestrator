@@ -348,6 +348,16 @@ func (o *Orchestrator) finalizeSandboxResultOnce(ctx context.Context, sid, runID
 	}
 	switch sb.State {
 	case types.StateRunning, types.StatePausing:
+		if sb.State == types.StatePausing {
+			m, ok, err := o.st.RunPoolOwnership(cleanupCtx, sb.RunID)
+			if err != nil {
+				return err
+			}
+			if ok && m.RetirementOperationID != "" {
+				o.startSandboxRunEndCheck(sb.RunID)
+				return nil
+			}
+		}
 		return o.finalizeRunningSandboxDeadLocked(cleanupCtx, sb)
 	case types.StateStarting:
 		if attempt, ok := o.launches.Lookup(sid); ok && attempt.RunID() == runID {
@@ -392,7 +402,7 @@ func (o *Orchestrator) finalizeMissingRunningSandboxOnce(ctx context.Context, ob
 	if sb == nil || sb.State != observed.State || sb.RunID != observed.RunID ||
 		sb.InstanceID != observed.InstanceID || sb.CreatedUnix != observed.CreatedUnix || sb.APISecret != observed.APISecret ||
 		sb.TemplateID != observed.TemplateID || sb.BaseDir != observed.BaseDir ||
-		sb.RunDir != observed.RunDir || sb.ResumeSource != observed.ResumeSource {
+		sb.RunDir != observed.RunDir || sb.ResumeSource != observed.ResumeSource || sb.PauseCheckpointID != observed.PauseCheckpointID {
 		return nil
 	}
 	if sb.State == types.StateRunning && sb.ExecutionResult == nil && sb.RunID != "" && sb.DeadRunID != sb.RunID {

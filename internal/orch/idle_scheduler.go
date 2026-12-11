@@ -230,7 +230,7 @@ func (o *Orchestrator) pauseIdleCandidate(ctx context.Context, sid string, c *id
 		request := sandboxcfg.CaptureRequest{Kind: types.CaptureSnapshot, IfIdle: true, IfIdleSince: cloneTime(&c.t0.Wall), IdleSinceBootNS: c.t0.BootNS}
 		request.SnapshotPolicy, err = o.resolveSnapshotPolicy(sb.Metadata, sandboxcfg.SnapshotPolicy{})
 		if err == nil {
-			_, err = o.pauseSandboxLocked(ctx, sb, request)
+			_, err = o.pauseSandboxLocked(ctx, sb, request, nil)
 		}
 	} else if err == nil { // Eligibility changed while this callback waited for SID.
 		o.idleMu.Lock()

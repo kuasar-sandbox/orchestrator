@@ -18,15 +18,16 @@ func randomLifecycleID() string {
 	return hex.EncodeToString(b[:])
 }
 
-// MarkSandboxRunEnded retains a confirmed exact-run end fact before cleanup.
+// MarkSandboxRunEnded records a confirmed exit or an irrevocable decision
+// to stop an exact pause attempt before cleanup.
 // It does not fabricate an execution result or start dead TTL/automatic Reset.
 func (s *Store) MarkSandboxRunEnded(ctx context.Context, sb *types.Sandbox) (bool, error) {
-	if sb == nil || sb.State != types.StateRunning || sb.RunID == "" || sb.InstanceID == "" {
+	if sb == nil || (sb.State != types.StateRunning && (sb.State != types.StatePausing || sb.PauseCheckpointID == "")) || sb.RunID == "" || sb.InstanceID == "" {
 		return false, errors.New("store: missing exact running identity")
 	}
 	r, err := s.db.ExecContext(ctx, `UPDATE sandboxes SET dead_run_id=run_id
-	 WHERE id=? AND instance_id=? AND state='running' AND run_id=? AND pressure_version=?`,
-		sb.ID, sb.InstanceID, sb.RunID, sb.PressureVersion)
+	 WHERE id=? AND instance_id=? AND state=? AND run_id=? AND pressure_version=? AND pause_checkpoint_id=?`,
+		sb.ID, sb.InstanceID, string(sb.State), sb.RunID, sb.PressureVersion, sb.PauseCheckpointID)
 	if err != nil {
 		return false, err
 	}

@@ -44,6 +44,9 @@ func TestCapturePairCLIToPausedDatabase(t *testing.T) {
 					cfg.Paths.RunRoot = filepath.Join(short, "run")
 					cfg.Paths.BaseRoot = filepath.Join(short, "base")
 					o, sb, key, launcher, vs, _ := newCheckpointPauseFixture(t, cfg, "")
+					if torn {
+						confirmTestPauseRecovery(o, sb, launcher)
+					}
 					o.executables = configresolve.ExecutablesForNodeCtl(filepath.Join(filepath.Dir(binary), "node-ctl"))
 					// Capturing E from a running memory restore must discard its old S/E.
 					sb.ResumeSource = types.ResumeSource{Kind: types.ResumeSourceSnapshot, Ref: "manifest://" + strings.Repeat("a", 64), SandboxRef: "manifest://" + strings.Repeat("b", 64)}

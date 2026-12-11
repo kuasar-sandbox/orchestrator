@@ -541,8 +541,20 @@ capture 成功但 paused 事务失败时，未提交操作保持 pausing，交�
 不能宣称旧实例仍在 running。
 受管理的内存退役按精确捕获记录恢复：已提交、运行资源已退役且来源可用时，前滚完成
 paused/source 事务；物理 RAM 已释放但文件未发布时，将准确 pausing 运行收敛为 dead。
-结果未知时保留所有者等待重查。没有退役 intent 的中断 pausing，仍沿原有精确
-runner fencing 和终止清理流程收敛，不仅凭进程存活重新发布 running。
+
+每次进入 `pausing` 都持久化本次捕获的 CheckpointID，包括不保留命名检查点的请求。
+捕获命令未启动时可以撤销暂停。命令启动后发生错误，先检查已提交来源。若未提交，
+只有活动 runner 确认本次捕获未改变原机或已恢复原机，且没有退出记录或终止决定，
+才重新发布 `running`。查询同时匹配 SandboxID、InstanceID、RunID 和 CheckpointID。
+端口、运行资源和原恢复来源继续保留。资源压力暂停在同一次数据库回滚中撤销本轮恢复责任和放置记录。
+
+原机仍在恢复时继续等待。若连续 30 秒无法确认结果，后台任务在核对来源、退役责任和保留资源后，
+按原 RunID 停止并清理旧实例，保留此前可用的恢复来源，随后执行已有的 dead 和自动重置流程。
+已经进入终止流程的运行不再重新开放。
+
+滚动升级时先更新 Guest Runtime、Sandboxer 和 sandbox-ctl，排空无法提供本轮结果的旧 runner，
+再切换 conductor。旧 Guest 可能在重新连接成功后才执行迟到的 quiesce。替换宿主机程序或
+恢复旧内存快照都会保留旧 Guest 的行为。要保证请求顺序，请使用更新后的 Guest 重新启动实例。
 
 `checkpoint=true` 保存一个长期保留的不可变 E 或 S/E 对, 与 paused/source 在同一事务提交,
 返回 HTTP 200 `{"checkpointID":"<UUID-v7>"}`. 默认 Pause 仍返回 204. Create 选项
@@ -617,9 +629,8 @@ holder unit 及其分代目录。两条路径随后都 detach 精确网络、尝
 
 非空 RunID/port/RunDir 表示运行资源清理仍未完成；成功释放后才以 exact CAS 清对应
 字段。失败阻止新的 Resume/Wake/Exec 接管，并由 admission 或重启恢复重试。
-BaseDir/checkpoint 保留。受管理捕获即使丢失命令响应，也按已提交记录前滚；仅明确的
-提交前拒绝或 abort 才可回滚，未知结果保留退役 intent。普通同步捕获失败继续原有
-精确 RunID 回滚/退出结果流程。失败不发布半个 S/E 对，也不将内存来源静默降为磁盘来源。
+BaseDir/checkpoint 保留。受管理捕获即使丢失命令响应，也按已提交记录前滚。
+捕获记录标记为中止或缺失时，仍须单独确认原机状态。失败不发布半个 S/E 对，也不将内存来源静默降为磁盘来源。
 
 现有 SQLite 登记迁为 `(sandbox_id, checkpoint_id)` 复合主键，并将固定为 1 的
 配额约束改为正整数；迁移保留原登记、父行、外键、索引和触发器。导出或删除只消费
@@ -643,6 +654,7 @@ UUID 生成失败时尚不启动捕获命令；没有再次捕获的重复请求
 
 旧运行实例不原地转换。只有 sandbox-ctl 明确返回不支持（退出码 78）时，才允许一次
 不带 `--checkpoint` 的普通捕获重试；重试使用独立参数和输出缓冲，并校验自己的完整报告。
+Pause 在重试前持久化新的操作 ID，保留对外的 Checkpoint 名称。确认原机恢复时只接受本次复制的回执。
 I/O、空间不足、损坏或报告不完整都不能触发降级。新启动必须支持已启用的模式。
 部署需使用包含 [sandboxer #336](https://github.com/kuasar-sandbox/sandboxer/pull/336)
 的匹配源码和二进制（`7cd3ed4c5a8807b75b175bdb845867effb1c5018` 或后继版本）；
