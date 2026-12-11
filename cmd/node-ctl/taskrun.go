@@ -434,7 +434,18 @@ func startSandboxChildAndReport(socket, sandboxID, runID, path string, argv, env
 		}
 	}, log)
 	waited := make(chan error, 1)
-	go func() { waited <- cmd.Wait() }()
+	go func() {
+		err := cmd.Wait()
+		// The main loop may still be retrying a retirement ACK. Once the
+		// direct child has died, its VMM has lost its backend even if that
+		// child had become a holder. Never wait for the controller to reap it.
+		if _, exited := err.(*exec.ExitError); exited {
+			if reapErr := killAbandonedVMM(runID, vmmCgroup); reapErr != nil && log != nil {
+				log.Warn("leaving residual VMM cleanup to systemd", "run_id", runID, "err", reapErr)
+			}
+		}
+		waited <- err
+	}()
 	var err error
 	for waiting := true; waiting; {
 		select {
