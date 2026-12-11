@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 
@@ -160,6 +161,57 @@ func prepareTaskCgroupAt(
 
 func runnerUnitCgroup(self, runID string) (string, bool, error) {
 	return taskUnitCgroup(self, runID, "/sandbox.slice/sandbox-runner.slice")
+}
+
+// killAbandonedVMM targets only the leaf reserved by prepareRunnerCgroup for
+// this single assignment. The child has already exited, so there can be no
+// further launches. cgroup.kill works even if the VMM is frozen. A successful
+// write requests termination; final cleanup still verifies populated=0.
+func killAbandonedVMM(runID string, vmm *os.File) error {
+	if err := validateCgroup2FD(vmm); err != nil {
+		return err
+	}
+	identity, err := os.ReadFile(selfCgroupFile)
+	if err != nil {
+		return err
+	}
+	return killAbandonedVMMAt(hostCgroupRoot, identity, runID, vmm)
+}
+
+func killAbandonedVMMAt(root string, identity []byte, runID string, vmm *os.File) error {
+	self, err := unifiedCgroupPath(identity)
+	if err != nil {
+		return err
+	}
+	unit, inCtl, err := runnerUnitCgroup(self, runID)
+	if err != nil || !inCtl || runID == "" {
+		return fmt.Errorf("not in the assigned runner ctl subgroup: %q", self)
+	}
+	// Use the original FD for every operation. The unit path is only an
+	// identity check, never a fallback target if the directory was replaced.
+	defer runtime.KeepAlive(vmm)
+	dir := fmt.Sprintf("/proc/self/fd/%d", vmm.Fd())
+	target, err := os.Readlink(dir)
+	if err != nil {
+		return err
+	}
+	if target != filepath.Join(root, unit, "vmm") {
+		return fmt.Errorf("unexpected runner VMM cgroup %q", target)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			return fmt.Errorf("runner VMM cgroup contains subgroups")
+		}
+	}
+	procs, err := os.ReadFile(filepath.Join(dir, "cgroup.procs"))
+	if err != nil || len(bytes.TrimSpace(procs)) == 0 {
+		return err
+	}
+	return writeExistingFile(filepath.Join(dir, "cgroup.kill"), "1")
 }
 
 func taskUnitCgroup(self, runID, expectedSlice string) (string, bool, error) {
