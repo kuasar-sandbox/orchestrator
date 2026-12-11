@@ -83,7 +83,7 @@ func TestHolderRegisterRetriesVisibleAccountAfterDirectorySyncFailure(t *testing
 			request := &Message{Type: resource.TypeRegister, ClientID: h.ClientID, SandboxID: r.SandboxID, SourceClientID: r.ClientID}
 			token := ""
 			reply := server.handleRegisterInstance(nil, os.Getpid(), request, &token)
-			if reply.Type != TypeError || token != "" {
+			if reply.Type != TypeError || reply.Reason != "resource_retry" || token != "" {
 				t.Fatalf("ACK before durable retry: %+v", reply)
 			}
 			if err := os.Chmod(s.accountDirectory, 0700); err != nil {
@@ -100,7 +100,7 @@ func TestHolderRegisterRetriesVisibleAccountAfterDirectorySyncFailure(t *testing
 			}
 			wrong := *request
 			wrong.SourceClientID, _ = resource.NewClientID()
-			if reply := server.handleRegisterInstance(nil, os.Getpid(), &wrong, &token); reply.Type != TypeError {
+			if reply := server.handleRegisterInstance(nil, os.Getpid(), &wrong, &token); reply.Type != TypeError || reply.Reason == "resource_retry" {
 				t.Fatal("retry accepted another source")
 			}
 			changed := h

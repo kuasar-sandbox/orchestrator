@@ -71,7 +71,13 @@ func (i *Inventory) instanceScopeAllowed(l resource.Lease) bool {
 }
 
 func (s *Server) handleRegisterInstance(conn net.Conn, peerPID int, req *Message, token *string) *Message {
-	bad := func(err error) *Message { return &Message{Type: TypeError, Msg: err.Error()} }
+	bad := func(err error) *Message {
+		reason := ""
+		if errors.Is(err, errHolderRegistrationRetry) {
+			reason = "resource_retry"
+		}
+		return &Message{Type: TypeError, Reason: reason, Msg: err.Error()}
+	}
 	if s.Inventory == nil {
 		return bad(errors.New("instance inventory unavailable"))
 	}

@@ -57,6 +57,10 @@ func (r *Reservation) applyAccount(a resource.ClientAccount) {
 	r.SourceClientID, r.SplitSource, r.SplitRevision = a.SourceClientID, a.SplitSource, a.SplitRevision
 }
 
+// A visible pending registration can be replayed only by its original identity.
+// Never acknowledge it until the account replacement and directory sync finish.
+var errHolderRegistrationRetry = errors.New("resource: retry pending registration")
+
 // RegisterHolder is invoked after peer/lease authentication. Registration does
 // not wait for the parent and carries no authority to debit its reservation.
 func (s *State) RegisterHolder(a resource.ClientAccount, token string, conn net.Conn) (Reservation, error) {
@@ -117,7 +121,7 @@ func (s *State) RegisterHolder(a resource.ClientAccount, token string, conn net.
 	// another Register. Its zero balance leaves the source's charge unchanged.
 	// Even with this inventory entry, no Register ACK precedes durable replay.
 	if persistErr != nil {
-		return Reservation{}, persistErr
+		return Reservation{}, errors.Join(errHolderRegistrationRetry, persistErr)
 	}
 	if durable.SplitSource != "" {
 		// A concurrent Split may have renamed its transaction before losing its ACK.

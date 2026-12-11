@@ -990,13 +990,16 @@ Runtime/Holder 对端要求 `client_instances_v1`。内存 Holder 的资源参�
 Split 和依赖结束结算沿用 write/fsync/rename/directory-sync 合同替换该文档。
 账户目录位于 checkpoint/BaseDir 之外，提交先于 ACK。ACK 不确定时通过重放收敛，
 不执行补偿退款。重放须完成持久化确认，并在 ACK 前核对 R/H、运行实例索引和资源池
-汇总；不能重新激活已结束的 Holder。结果不可读时返回 `resource_retry`，只有
-`split_not_committed` 明确确认转移未发生。未知错误不授权终止继承来源的 Holder。
+汇总；不能重新激活已结束的 Holder。结果不可读时返回 `resource_retry`。
+`split_not_committed` 和 `holder_pending` 都在重放查询之后返回，明确该目标没有
+已提交的 Split；后者表示没有可用的待转移目标。未知错误不授权终止继承来源的 Holder。
 已释放身份保留为零额度墓碑，用于重放和 inventory。
 
 待转移 Holder 的注册同样遵守先持久化、后 ACK 的边界。重命名成功但目录同步失败
-时，零余额 inventory 记录仍可被普通死亡扫描发现，R0 继续承担原额度。经过身份
-认证的重试须完成持久化并恢复准确的待转移账户，无需重启协调器。若 Split 已并发
+时，零余额 inventory 记录仍可被普通死亡扫描发现，R0 继续承担原额度。首次注册及
+其重放对这种已可见但未确认持久化的写入返回 `resource_retry`。原进程保留 lease 并
+退避重试，WaitSplit 重连同样如此。身份冲突仍为终止错误；新进程不能复用旧 CID。
+经过身份认证的重试须完成持久化并恢复准确的待转移账户，无需重启协调器。若 Split 已并发
 提交，则同时收敛 R0/H0；注册不能在 R0 余额上再次加计 H0，也不能用旧账户快照
 覆盖后继 Runtime 的当前预算。
 

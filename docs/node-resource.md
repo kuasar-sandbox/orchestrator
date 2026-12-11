@@ -1084,15 +1084,20 @@ It lives outside checkpoint/BaseDir, and commits before acknowledgment.
 An uncertain acknowledgment is resolved by replay, not compensating refunds.
 Replay completes persistence and reconciles R/H, the runtime index and pool
 aggregates before ACK; it cannot reactivate an ended Holder. Unreadable results
-return `resource_retry`; only `split_not_committed` confirms that transfer did
-not occur. An unknown error never authorizes terminating the inherited Holder.
+return `resource_retry`. Both `split_not_committed` and `holder_pending` follow
+replay lookup and establish that this target has no committed Split; the latter
+means no available pending target. An unknown error never authorizes terminating
+the inherited Holder.
 Released identities remain as zero-charge tombstones for replay and inventory.
 
 Pending Holder registration follows the same persistence-before-ACK boundary.
 If rename succeeds but directory sync fails, its zero-balance inventory entry
 remains available to the ordinary death sweeper while R0 keeps its charge.
-An authenticated retry completes persistence and restores the exact pending
-account without restarting the controller. A concurrently committed Split is
+The initial registration and its replay return `resource_retry` for that visible
+but unconfirmed write. The original process retains its lease and retries with
+backoff, including when reconnecting from WaitSplit. Identity conflicts remain
+terminal; a new process cannot reuse the old CID. An authenticated retry completes
+persistence and restores the exact pending account without restarting the controller. A concurrently committed Split is
 reconciled for both R0 and H0; registration never adds H0 on top of R0 or restores
 a successor Runtime from an older account snapshot.
 
