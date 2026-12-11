@@ -52,30 +52,46 @@ func (o *Orchestrator) lockPauseAdmission(ctx context.Context, sid string, reque
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	guardCtx, unlock, err := o.lockLifecycleMutation(ctx, sid)
-	if err != nil {
-		return ctx, nil, nil, err
-	}
-	sb, err := o.st.Get(guardCtx, sid)
-	if err == nil && validate != nil {
-		err = validate(sb)
-	}
-	if err == nil && sb != nil && sb.State == types.StateRunning {
-		guardCtx = context.WithValue(guardCtx, captureAdmissionKey{}, &captureAdmissionState{})
-		_, err = o.captureMemorySavePending(guardCtx, sb, request, true)
-	}
-	if err != nil {
+	var expectedInstance, expectedRun string
+	for {
+		guardCtx, unlock, err := o.lockLifecycleMutation(ctx, sid)
+		if err != nil {
+			return ctx, nil, nil, err
+		}
+		sb, err := o.st.Get(guardCtx, sid)
+		if err == nil && expectedRun != "" && (sb == nil || sb.InstanceID != expectedInstance || sb.RunID != expectedRun) {
+			err = api.ErrPauseRunChanged
+		}
+		if err == nil && validate != nil {
+			err = validate(sb)
+		}
+		pending := false
+		if err == nil && sb != nil && sb.State == types.StateRunning {
+			guardCtx = context.WithValue(guardCtx, captureAdmissionKey{}, &captureAdmissionState{})
+			pending, err = o.captureMemorySavePending(guardCtx, sb, request, true)
+		}
+		if err != nil {
+			unlock()
+			return ctx, nil, nil, err
+		}
+		if !pending {
+			return guardCtx, unlock, sb, nil
+		}
+		expectedInstance, expectedRun = sb.InstanceID, sb.RunID
 		unlock()
-		return ctx, nil, nil, err
+		// Wait with the guest running and no lifecycle/source grant. Recheck
+		// the exact run before admitting the capture after ownership arrives.
+		if _, err = o.previousMemorySavePending(ctx, sb, false, true, request.Kind == types.CaptureSandbox); err != nil {
+			return ctx, nil, nil, err
+		}
 	}
-	return guardCtx, unlock, sb, nil
 }
 
 // Only an operation that may retain another frozen generation needs this
 // admission barrier. Disk export and a known legacy parent keep their existing
 // synchronous path. Unknown parent/runtime capability remains conservative.
 func (o *Orchestrator) captureMemorySavePending(ctx context.Context, sb *types.Sandbox, request sandboxcfg.CaptureRequest, noWait bool) (bool, error) {
-	if request.Kind == types.CaptureSandbox || sb == nil || sb.InstanceID == "" || sb.RunID == "" {
+	if sb == nil || sb.InstanceID == "" || sb.RunID == "" {
 		return false, nil
 	}
 	if plan := captureAdmissionFor(ctx, sb); noWait && plan != nil && plan.checked {
@@ -92,7 +108,7 @@ func (o *Orchestrator) captureMemorySavePending(ctx context.Context, sb *types.S
 			return false, nil
 		}
 	}
-	return o.previousMemorySavePending(ctx, sb, noWait, true)
+	return o.previousMemorySavePending(ctx, sb, noWait, true, request.Kind == types.CaptureSandbox)
 }
 
 func (o *Orchestrator) previousMemorySavePending(ctx context.Context, sb *types.Sandbox, noWait bool, forCapture ...bool) (bool, error) {
@@ -142,8 +158,11 @@ func (o *Orchestrator) previousMemorySavePending(ctx context.Context, sb *types.
 		if state.LifecycleVersion != ctl.CheckpointLifecycleVersion {
 			return false, fmt.Errorf("capture requires checkpoint lifecycle v%d", ctl.CheckpointLifecycleVersion)
 		}
-		state.Pending = false
-		rememberCaptureAdmission(ctx, sb, false, state.RetentionSupported)
+		if len(forCapture) > 1 && forCapture[1] && state.DiskRetentionSupported != nil {
+			state.RetentionSupported = state.DiskRetentionSupported
+		}
+		state.Pending = state.DisksPending
+		rememberCaptureAdmission(ctx, sb, state.DisksPending, state.RetentionSupported)
 	}
 	return state.Pending, nil
 }

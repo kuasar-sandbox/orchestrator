@@ -16,6 +16,7 @@ import (
 	"github.com/kuasar-sandbox/orchestrator/internal/store"
 	"github.com/kuasar-sandbox/orchestrator/internal/types"
 	"github.com/kuasar-sandbox/sandboxer/pkg/artifact"
+	"github.com/kuasar-sandbox/sandboxer/pkg/checkpoint"
 	"github.com/kuasar-sandbox/sandboxer/pkg/ctl"
 	"github.com/kuasar-sandbox/sandboxer/pkg/holder"
 	"github.com/kuasar-sandbox/sandboxer/pkg/memorycheckpoint"
@@ -297,7 +298,7 @@ func retirementCommandEnvironment(permit *ctl.HostRetirementPermit) ([]string, e
 func runRetirementEvent(m store.RunPoolOwnership) configsock.RunRetirementEvent {
 	return configsock.RunRetirementEvent{OperationID: m.RetirementOperationID, SandboxID: m.TaskID,
 		InstanceID: m.RetirementInstanceID, RunID: m.RunID, CheckpointID: m.RetirementCheckpointID,
-		MemoryID: m.MemoryID, Epoch: m.MemoryEpoch}
+		MemoryID: m.MemoryID, Epoch: m.MemoryEpoch, GroupID: m.GroupID}
 }
 
 func (o *Orchestrator) readRunCapture(ctx context.Context, m store.RunPoolOwnership) (*artifact.CaptureRecord, error) {
@@ -306,7 +307,9 @@ func (o *Orchestrator) readRunCapture(ctx context.Context, m store.RunPoolOwners
 	}
 	run := artifact.CurrentRun{SandboxID: m.TaskID, InstanceID: m.RetirementInstanceID, RunID: m.RunID}
 	var attempt []string
-	if m.MemoryID != "" {
+	if m.GroupID != "" {
+		attempt = []string{m.GroupID}
+	} else if m.MemoryID != "" {
 		attempt = []string{m.MemoryID}
 	}
 	record, err := artifact.ReadCheckpointCapture(ctx, filepath.Join(m.RetirementBaseDir, "checkpoint"), run, m.RetirementCheckpointID, attempt...)
@@ -321,6 +324,9 @@ func (o *Orchestrator) readRunCapture(ctx context.Context, m store.RunPoolOwners
 	}
 	if record.HostOperationID != m.RetirementOperationID {
 		return nil, errors.Join(errCaptureOutcomePending, errors.New("capture host operation identity mismatch"))
+	}
+	if m.GroupID != "" && record.GroupID != m.GroupID {
+		return nil, errors.Join(errCaptureOutcomePending, errors.New("capture group changed"))
 	}
 	if m.MemoryID != "" && (record.MemoryID != m.MemoryID || record.Epoch != m.MemoryEpoch) {
 		return nil, errors.Join(errCaptureOutcomePending, errors.New("capture memory generation changed"))
@@ -385,7 +391,7 @@ func (o *Orchestrator) mutateRetirement(ctx context.Context, runID string, mutat
 	return m, nil
 }
 
-func (o *Orchestrator) prepareCheckpointRetirement(ctx context.Context, sb *types.Sandbox, checkpointID string) (*ctl.HostRetirementPermit, error) {
+func (o *Orchestrator) prepareCheckpointRetirement(ctx context.Context, sb *types.Sandbox, checkpointID string, group ...bool) (*ctl.HostRetirementPermit, error) {
 	if plan := captureAdmissionFor(ctx, sb); plan != nil && plan.checked && plan.retentionSupported != nil && !*plan.retentionSupported {
 		return nil, nil
 	}
@@ -395,7 +401,11 @@ func (o *Orchestrator) prepareCheckpointRetirement(ctx context.Context, sb *type
 	o.runSessionsMu.Lock()
 	session := o.runSessions[runSessionKey{kind: runKindSandbox, runID: sb.RunID}]
 	known, supported := session != nil, session != nil && session.holderRetirement
+	groupUnsupported := len(group) > 0 && group[0] && session != nil && !session.groupRetirement
 	o.runSessionsMu.Unlock()
+	if groupUnsupported {
+		return nil, errors.New("runner lacks whole-checkpoint retirement capability")
+	}
 	if !known {
 		if o.allowLegacyAssignmentWithoutRunSession {
 			return nil, nil
@@ -440,6 +450,7 @@ func (o *Orchestrator) abortCheckpointRetirement(ctx context.Context, sb *types.
 		m.RetirementOperationID, m.RetirementCheckpointID, m.RetirementInstanceID = "", "", ""
 		m.RetirementBaseDir = ""
 		m.MemoryID, m.MemoryEpoch, m.RetainCheckpoint, m.ParentRetired = "", 0, false, false
+		m.GroupID = ""
 		return nil
 	})
 	return err
@@ -453,6 +464,9 @@ func captureSource(record *artifact.CaptureRecord) (types.ResumeSource, error) {
 		return types.ResumeSource{}, errCaptureOutcomePending
 	}
 	source := types.ResumeSource{Kind: types.ResumeSourceSnapshot, Ref: record.SnapshotRef, SandboxRef: record.SandboxRef}
+	if record.GroupID != "" && record.MemoryID == "" {
+		source = types.ResumeSource{Kind: types.ResumeSourceSandbox, Ref: record.SandboxRef}
+	}
 	if !source.Valid() {
 		return types.ResumeSource{}, errors.Join(errCaptureOutcomePending, errors.New("committed capture has invalid source"))
 	}
@@ -553,6 +567,10 @@ func (o *Orchestrator) capturedHolderOwnership(ctx context.Context, sb *types.Sa
 		return nil, err
 	}
 	m.Role, m.MemoryID, m.MemoryEpoch = store.RunRoleMemoryHolder, record.MemoryID, record.Epoch
+	m.GroupID = record.GroupID
+	if m.GroupID != "" {
+		m.Role = store.RunRoleCheckpointHolder
+	}
 	return &m, nil
 }
 
@@ -593,7 +611,7 @@ func (o *Orchestrator) RunRetirementRole(ctx context.Context, kind, runID string
 		return configsock.RunRoleResponse{}, nil
 	}
 	out := configsock.RunRoleResponse{Pending: true}
-	if m.Role == store.RunRoleMemoryHolder {
+	if m.IsCaptureHolder() {
 		event := runRetirementEvent(m)
 		out.Retirement, out.Acknowledged = &event, m.ParentRetired
 	}
@@ -605,7 +623,7 @@ func (o *Orchestrator) RunRetirementRole(ctx context.Context, kind, runID string
 	}
 	firstAck := false
 	m, err = o.mutateRetirement(ctx, runID, func(current *store.RunPoolOwnership) error {
-		if current.Role != store.RunRoleMemoryHolder || runRetirementEvent(*current) != *ack {
+		if !current.IsCaptureHolder() || runRetirementEvent(*current) != *ack {
 			return errors.New("runner retirement identity changed")
 		}
 		firstAck = !current.ParentRetired
@@ -639,7 +657,7 @@ func (o *Orchestrator) RunRetirementRole(ctx context.Context, kind, runID string
 // A prepared resource receipt still protects B until CommitRetained converts
 // it to R; keep paused cleanup pending if that commit has not completed yet.
 func (o *Orchestrator) retireHolderExecution(m store.RunPoolOwnership) error {
-	if m.Role != store.RunRoleMemoryHolder || !m.ParentRetired || m.TaskID == "" || m.RunID == "" {
+	if !m.IsCaptureHolder() || !m.ParentRetired || m.TaskID == "" || m.RunID == "" {
 		return errRetirementPending
 	}
 	record, err := o.readRunCapture(context.Background(), m)
@@ -718,7 +736,7 @@ func (o *Orchestrator) commitCheckpointRetirement(ctx context.Context, sb *types
 	if err != nil {
 		return err
 	}
-	if !found || m.Role != store.RunRoleMemoryHolder || m.MemoryID != capture.MemoryID || m.MemoryEpoch != capture.Epoch {
+	if !found || !m.IsCaptureHolder() || m.GroupID != capture.GroupID || m.MemoryID != capture.MemoryID || m.MemoryEpoch != capture.Epoch {
 		return errors.New("missing committed holder role")
 	}
 	return o.awaitParentRetirement(ctx, m)
@@ -736,7 +754,7 @@ func (o *Orchestrator) cleanupRetiredRunner(ctx context.Context, sb *types.Sandb
 	if err != nil {
 		return true, err
 	}
-	if record == nil || !record.Committed || !record.RuntimeRetired || m.Role != store.RunRoleMemoryHolder {
+	if record == nil || !record.Committed || !record.RuntimeRetired || !m.IsCaptureHolder() {
 		return true, errCaptureOutcomePending
 	}
 	permit := ctl.HostRetirementPermit{Version: 1, SandboxID: sb.ID, InstanceID: sb.InstanceID, RunID: sb.RunID, CheckpointID: m.RetirementCheckpointID, OperationID: m.RetirementOperationID}
@@ -844,7 +862,7 @@ func (o *Orchestrator) reconcileRetiredRun(ctx context.Context, observed store.R
 		o.startPausedCleanupRetry(sb.ID)
 		return errRetirementPending
 	}
-	if current.Role != store.RunRoleMemoryHolder {
+	if !current.IsCaptureHolder() {
 		if !record.Lost() {
 			if _, err := captureSource(record); err != nil {
 				return err
@@ -857,6 +875,10 @@ func (o *Orchestrator) reconcileRetiredRun(ctx context.Context, observed store.R
 				return errors.New("capture operation changed during recovery")
 			}
 			m.Role, m.MemoryID, m.MemoryEpoch = store.RunRoleMemoryHolder, record.MemoryID, record.Epoch
+			m.GroupID = record.GroupID
+			if m.GroupID != "" {
+				m.Role = store.RunRoleCheckpointHolder
+			}
 			return nil
 		})
 		if err != nil {
@@ -1020,23 +1042,37 @@ func (o *Orchestrator) releaseInstanceRunWhenReady(ctx context.Context, m store.
 		if err != nil {
 			return err
 		}
-		object, err := objects.Read(record.MemoryID)
-		if err != nil {
-			return err
-		}
-		var frozen memorycheckpoint.FrozenObject
-		if err = json.Unmarshal(object.Origin.Descriptor, &frozen); err != nil {
-			return err
-		}
-		if err = frozen.Validate(); err != nil {
-			return err
-		}
-		alive, err := frozen.Producer.Alive()
-		if err != nil {
-			return err
-		}
-		if alive {
-			return errRetirementPending
+		if record.GroupID != "" {
+			g, _, err := checkpoint.ReadRecord(filepath.Join(m.RetirementBaseDir, "checkpoint"), record.GroupID)
+			if err != nil {
+				return err
+			}
+			alive, err := g.Producer.Alive()
+			if err != nil {
+				return err
+			}
+			if alive {
+				return errRetirementPending
+			}
+		} else {
+			object, err := objects.Read(record.MemoryID)
+			if err != nil {
+				return err
+			}
+			var frozen memorycheckpoint.FrozenObject
+			if err = json.Unmarshal(object.Origin.Descriptor, &frozen); err != nil {
+				return err
+			}
+			if err = frozen.Validate(); err != nil {
+				return err
+			}
+			alive, err := frozen.Producer.Alive()
+			if err != nil {
+				return err
+			}
+			if alive {
+				return errRetirementPending
+			}
 		}
 	}
 	if !fenced {
@@ -1056,6 +1092,27 @@ func (o *Orchestrator) recoverInstanceExecution(ctx context.Context, m store.Run
 		return record, nil
 	}
 	directory := filepath.Join(m.RetirementBaseDir, "checkpoint")
+	if record.GroupID != "" {
+		g, object, err := checkpoint.ReadRecord(directory, record.GroupID)
+		if err != nil {
+			return nil, err
+		}
+		alive, err := g.Producer.Alive()
+		if err != nil || alive {
+			return record, err
+		}
+		if err = o.fenceSandboxRunnerUnit(ctx, m.RunID); err != nil {
+			return record, errors.Join(errRetirementPending, err)
+		}
+		objects, err := holder.NewStore(directory)
+		if err != nil {
+			return nil, err
+		}
+		if err = objects.Update(object.ID, object.Owner, func(r *holder.Record) error { r.ExecutionRetired = true; return nil }); err != nil {
+			return nil, err
+		}
+		return o.readRunCapture(ctx, m)
+	}
 	frozen, object, err := memorycheckpoint.ReadObject(directory, record.MemoryID)
 	if err != nil {
 		return nil, err

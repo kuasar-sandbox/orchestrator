@@ -1293,7 +1293,7 @@ func (s *Store) CommitPauseAttempt(ctx context.Context, id, runID, attempt strin
 		}
 	}
 	if retirement != nil {
-		if retirement.RunID != runID || retirement.TaskID != id || retirement.Role != RunRoleMemoryHolder || retirement.RetirementOperationID == "" || retirement.MemoryID == "" || retirement.MemoryEpoch == 0 {
+		if retirement.RunID != runID || retirement.TaskID != id || !retirement.ValidCaptureHolder() || retirement.RetirementOperationID == "" {
 			return false, fmt.Errorf("store: invalid paused holder identity")
 		}
 		raw, err := json.Marshal(retirement)

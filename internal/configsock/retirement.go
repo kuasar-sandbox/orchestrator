@@ -9,12 +9,14 @@ import (
 )
 
 const FeatureCheckpointHolderRetirementV1 = "checkpoint_holder_retirement_v1"
+const FeatureCheckpointGroupRetirementV1 = "checkpoint_group_retirement_v1"
 
 var ErrRunRetirementUnsupported = errors.New("runner retirement unsupported")
 
 // RunRetirementEvent identifies one committed retirement, not a reusable
 // request to stop whichever sandbox currently occupies a shared path.
 type RunRetirementEvent struct {
+	GroupID      string `json:"group_id,omitempty"`
 	OperationID  string `json:"operation_id"`
 	SandboxID    string `json:"sandbox_id"`
 	InstanceID   string `json:"instance_id"`
@@ -25,7 +27,7 @@ type RunRetirementEvent struct {
 }
 
 func (e RunRetirementEvent) Valid() bool {
-	return e.OperationID != "" && e.SandboxID != "" && e.InstanceID != "" && e.RunID != "" && e.CheckpointID != "" && e.MemoryID != "" && e.Epoch != 0
+	return e.OperationID != "" && e.SandboxID != "" && e.InstanceID != "" && e.RunID != "" && e.CheckpointID != "" && ((e.MemoryID != "" && e.Epoch != 0) || (e.GroupID != "" && e.MemoryID == "" && e.Epoch == 0))
 }
 
 type RunRoleRequest struct {

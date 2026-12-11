@@ -21,6 +21,7 @@ type runSessionGeneration struct {
 	key              runSessionKey
 	gen              uint64
 	holderRetirement bool
+	groupRetirement  bool
 	retirements      chan configsock.RunRetirementEvent
 }
 
@@ -45,6 +46,10 @@ func (o *Orchestrator) RegisterRunSessionFeatures(ctx context.Context, kind, run
 	o.runSessionsNext++
 	session := &runSessionGeneration{owner: o, key: key, gen: o.runSessionsNext, retirements: make(chan configsock.RunRetirementEvent, 1)}
 	for _, feature := range features {
+		if kind == runKindSandbox && feature == configsock.FeatureCheckpointGroupRetirementV1 {
+			session.groupRetirement = true
+			session.holderRetirement = true
+		}
 		if kind == runKindSandbox && feature == configsock.FeatureCheckpointHolderRetirementV1 {
 			session.holderRetirement = true
 		}
@@ -54,7 +59,7 @@ func (o *Orchestrator) RegisterRunSessionFeatures(ctx context.Context, kind, run
 	}
 	o.runSessions[key] = session
 	if session.holderRetirement {
-		if m, ok := o.runs.ownership(runID); ok && m.Role == store.RunRoleMemoryHolder {
+		if m, ok := o.runs.ownership(runID); ok && m.IsCaptureHolder() {
 			session.retirements <- runRetirementEvent(m)
 		}
 	}

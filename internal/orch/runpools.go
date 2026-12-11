@@ -160,7 +160,7 @@ func (r *runIndex) assigned(runID string, reservation *runReservation) {
 func (r *runIndex) releaseRuntimeSlot(runID string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if m, ok := r.metadata[runID]; !ok || m.Role != store.RunRoleMemoryHolder || !m.ParentRetired {
+	if m, ok := r.metadata[runID]; !ok || !m.IsCaptureHolder() || !m.ParentRetired {
 		return
 	}
 	delete(r.waiting, runID)

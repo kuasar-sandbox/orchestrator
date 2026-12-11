@@ -1475,6 +1475,9 @@ func (o *Orchestrator) pauseSandbox(ctx context.Context, sb *types.Sandbox) erro
 }
 
 func validateCaptureRequest(request sandboxcfg.CaptureRequest) error {
+	if request.SnapshotPolicy.MergeRef != nil && !*request.SnapshotPolicy.MergeRef {
+		request.SnapshotPolicy.MergeRef = nil
+	}
 	if request.IdleSinceBootNS < 0 {
 		return fmt.Errorf("%w: invalid idle anchor", api.ErrBadRequest)
 	}
@@ -1739,7 +1742,11 @@ func (o *Orchestrator) resolveSnapshotPolicy(metadata map[string]string, actionO
 	switch o.cfg.Checkpoint.Mode {
 	case config.CheckpointLocal, config.CheckpointBundle:
 		policy := sandboxcfg.OverlaySnapshotPolicy(o.nodeSnapshotPolicy(), metadataPolicy)
-		return sandboxcfg.OverlaySnapshotPolicy(policy, actionOverride), nil
+		resolved := sandboxcfg.OverlaySnapshotPolicy(policy, actionOverride)
+		if resolved.MergeRef != nil && !*resolved.MergeRef {
+			resolved.MergeRef = nil
+		}
+		return resolved, nil
 	default:
 		return sandboxcfg.SnapshotPolicy{}, fmt.Errorf("%w: unsupported checkpoint.mode %q", api.ErrBadRequest, o.cfg.Checkpoint.Mode)
 	}
@@ -3318,8 +3325,8 @@ func (o *Orchestrator) snapshotLocalForAttempt(ctx context.Context, sb *types.Sa
 		kind = types.ResumeSourceSandbox
 	}
 	var permit *ctl.HostRetirementPermit
-	if request.Kind == types.CaptureSnapshot {
-		permit, err = o.prepareCheckpointRetirement(ctx, sb, id)
+	{
+		permit, err = o.prepareCheckpointRetirement(ctx, sb, id, true)
 		if err != nil {
 			return types.ResumeSource{}, errors.Join(errCaptureNotStarted, err)
 		}

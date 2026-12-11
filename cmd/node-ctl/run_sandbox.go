@@ -40,7 +40,7 @@ func runSandbox(args []string, log *slog.Logger) error {
 		prepareCgroup: func() (*os.File, error) { return prepareRunnerCgroup(*runID) },
 		openSession: func(ctx context.Context, socket, kind, runID string) (runSessionCloser, error) {
 			var err error
-			session, err = configsock.OpenRunSessionKeeperWithFeatures(ctx, socket, kind, runID, []string{configsock.FeatureCheckpointHolderRetirementV1})
+			session, err = configsock.OpenRunSessionKeeperWithFeatures(ctx, socket, kind, runID, []string{configsock.FeatureCheckpointHolderRetirementV1, configsock.FeatureCheckpointGroupRetirementV1})
 			return session, err
 		},
 		waitAssignment: configsock.WaitAssignment,

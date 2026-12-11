@@ -466,7 +466,7 @@ func (o *Orchestrator) launchArtifactSandbox(ctx context.Context, attempt *launc
 
 func (o *Orchestrator) resolveArtifactResources(spec sandboxcfg.SandboxSpec, artifactCapacity rtconfig.CapacityConfig) (rtconfig.ResourcesConfig, error) {
 	dynamic := o.cfg.ResourceListen != nil && o.cfg.ResourceListen.Enabled
-	return sandboxcfg.ResolveResources(sandboxcfg.ResourceResolveInput{
+	resources, err := sandboxcfg.ResolveResources(sandboxcfg.ResourceResolveInput{
 		Node:                     configresolve.SandboxResources(o.cfg.Sandbox.Resources),
 		Patch:                    spec.Resource,
 		Restore:                  true,
@@ -474,6 +474,17 @@ func (o *Orchestrator) resolveArtifactResources(spec sandboxcfg.SandboxSpec, art
 		Dynamic:                  dynamic,
 		ControllerSocketIdentity: o.resourceControllerSocketIdentity,
 	})
+	if err != nil {
+		return resources, err
+	}
+	capacity, err := schedulingCapacity(resources)
+	if err != nil {
+		return resources, err
+	}
+	if capacity.MemoryBytes > 32<<30 {
+		return resources, errors.New("checkpoint memory capacity must not exceed 32 GiB")
+	}
+	return resources, nil
 }
 
 // validatePreparedPair admits S-only input only from the launch's explicit

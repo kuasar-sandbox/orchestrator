@@ -430,11 +430,16 @@ checkpoint，也不设置资源恢复责任。running 实例若仍有 `ResourceO
 
 ### Checkpoint 内存保存
 
-`checkpoint.mode=local`（tarstream）和 `bundle` 都支持独立 Holder 进程。
-受管内存 Checkpoint 提交不可变内容对象及 S/E 对，把已确认内存额度转给 Holder CID，
-并逻辑退役原 Runtime。只有持久 Split 和脱离原 runner 清理范围均完成后，Holder 才
-发布 ready。abstract socket 不需要保留 RunDir 中的文件，普通清理可删除旧 RunDir，
-Holder 继续本地化内容。
+`checkpoint.mode=local` 和 `bundle` 都支持整机 Checkpoint Holder。带内存和纯磁盘
+Pause 均提交同一份不可变整组清单，确认整组独立可读及精确原 Runtime 退役后才返回。
+磁盘回放与内存保存可继续后台执行。带内存时仍通过持久 Split 转移已确认的 Guest 内存
+额度；纯磁盘组没有 MemoryID，也不承担 Guest 内存额度。Holder 脱离旧 runner 的
+清理范围，移除旧 RunDir 不影响内容服务。
+
+启用 checkpoint 的最终内存 Capacity 上限为 32 GiB，纯磁盘场景也适用。后继运行在
+接管全部活动 writer 前，从冻结磁盘视图读取并写入私有 cache。再次 Pause 在生命周期
+和来源锁外等待磁盘接管，支持取消并复核 RunID；不等前代内存保存。SDK、node-ctl 与
+sandbox-ctl 必须成套升级并支持整组退役协议。
 
 活动检查点应使用专用目录。目录属主必须是运行 `sandbox-ctl` 的有效用户，
 组和其他用户均不可写，建议使用 `0700`。含有 `.holder` 或旧版 `.live` 元数据的目录
@@ -567,10 +572,10 @@ checkpoint create 返回生产者的实际身份：`--snapshot=true --json` 返�
 结构化结果, 再原子提交 pausing→paused; Snapshot 保存实际 S/E 对, E-only capture
 清除旧 Snapshot 及其关联. capture 失败绝不提交半对.
 
-Pause 不等待其他 holder 的后台保存。它依次完成协议能力与请求/配额
+Pause 在冻结前等待磁盘接管，不等待其他 Holder 的内存保存。它依次完成协议能力与请求/配额
 校验、在线 Proxy 握手、运行实例捕获，以及精确 RunID 的来源/paused 原子提交。
-非内存 checkpoint 在提交后 Stop/Reset 旧 runner；内存捕获启动独立 H，完成持久 Split
-和实际 detach，再等待旧父进程停止并 join metrics、读取最终 usage 并确认逻辑退役。
+两种捕获都启动独立 Checkpoint Holder 并验证整组可读；带内存时另完成持久 Split。
+确认实际 detach 后，等待旧父进程停止并 join metrics、读取最终 usage 并确认逻辑退役。
 R0 独立清理自己的 VM、unit、进程和分代目录；H0 仅保留自己的服务与冻结内容。
 两条路径随后都 detach 精确网络、尝试选择性清理 checkpoint，清除普通 RunDir 所有权并
 发布 paused。内容读者保护延期垃圾回收，不延迟 R0 清理。H0 独立本地化内容，
@@ -597,11 +602,11 @@ BaseDir/checkpoint 保留。受管理捕获即使丢失命令响应，也按已�
 
 每次实际命名捕获都生成新的 UUID v7，根盘和全部可写数据盘共用该 ID。
 UUID 生成失败时尚不启动捕获命令；没有再次捕获的重复请求不创建新版本。
-`checkpoint.mode` 在实例启动时固定新内存转储的载体，在发布时选择新磁盘 payload 载体；已有载体直接继承。`memory`、`merge_ref`、`drop_caches` 保留各自的含义。E 在 `checkpoint.json` 中记录固定磁盘版本，本次捕获不复制普通磁盘 payload。
+`checkpoint.mode` 在启动时选择小型 E/S 载体，在发布时选择新物化 payload 的载体；已有文件载体直接继承。新命名内存 checkpoint 使用共享累计 DIFF，接受并忽略 merge_ref=false；drop_caches 保留原语义。E 在 `checkpoint.json` 中记录固定磁盘版本，本次捕获不复制普通磁盘 payload。
 
 所有托管 Pause/Capture 都调用 `sandbox-ctl checkpoint create`；memory 选择 `--snapshot=true|false`。请求的 `Checkpoint` 只控制长期版本登记。没有退出码 78 的普通捕获重试或旧二进制协商；必须成套部署匹配的 SDK、sandbox-ctl 与 node-ctl。运行中的 owner、Builder 和 holder 通过既有退役/恢复流程交接，不因替换可执行文件就视为完成。
 
-节点在 promote、Builder checkpoint 发布和 Workspace 发布中统一转交配置的 mode，由 artifact 层判定是否生成新 payload。内存 Holder 固定创建时的实际载体，后续配置变化不转换 S；同时物化的 E 独立采用本次 mode。E/S 可分别为 tarstream 或 Bundle。Manifest Store 始终使用原生 Manifest/Chunks；ImageClass 的 Store/Bundle 策略继续由 `checkpoint.remote.manifest` 决定。
+节点在 promote、Builder checkpoint 发布和 Workspace 发布中统一转交配置的 mode，由 artifact 层判定是否生成新 payload。已有内存文件载体保留创建时格式；新版本化内存按发布策略物化；同时物化的 E 独立采用本次 mode。E/S 可分别为 tarstream 或 Bundle。Manifest Store 始终使用原生 Manifest/Chunks；ImageClass 的 Store/Bundle 策略继续由 `checkpoint.remote.manifest` 决定。
 
 Task-local Open、Clone、Validate 保留 Checkpoint 布局。即使普通 active-base 字段为空，
 根盘和数据盘也已有活动内容，因此预检不注入空白盘。普通直接 EROFS 来源仍需准备可写 upper。
@@ -620,12 +625,11 @@ Drain、内存捕获和业务收尾仍有成本。DIFF 重开先完成必要检�
 
 ### 托管 checkpoint 历史合并与选择性清理
 
-`merge_ref=false` 独立记录本轮驻留工作集。已有 `S1 -> S0` 时，下一次捕获先流式生成新的
-不可变历史 Snapshot `S1′ = S1(memory) 覆盖 S0(memory)`，再写出
-`S2(当前工作集) -> S1′`。后续本地捕获重复该组合，最新 S 下最多保留一个本沙箱拥有的本地
-内存 lower。`merge_ref=true` 将当前驻留内存与整个可合并本地前缀合并；false → true → false
-切换同样收敛。reader 仍支持旧的多层输入。恢复执行状态和 `sandbox_ref` 只来自最新 S，
-历史 S 只提供 memory。
+命名内存 checkpoint 固定把可合并本地历史写入累计 DIFF 版本。merge_ref 省略、true、false
+均接受，false 在字段冲突、引用预算与工作集检查前归一化。完成版本直接持有共享页，旧名称
+撤销且读者退出后可回收被覆盖块。后继整组磁盘和内存全部完成前，继续保护完整前驱。
+旧工作集及多层输入仍可读取，普通 Builder 快照保留原归并策略。恢复执行状态和 sandbox_ref
+只来自最新 S，历史 S 只提供 memory。
 
 前缀必须属于当前沙箱的规范 `BaseDir/checkpoint`。先按完整来源绑定和 Bundle 实际成员选择
 物理载体，再比较路径。named location 或外部模板是边界，即使文件可在本机读取、甚至映射
