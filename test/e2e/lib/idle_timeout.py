@@ -30,7 +30,7 @@ def capture_barrier_fact(database, sid):
         assert owner['retirement_instance_id'] == row[1] and owner['retirement_base_dir'] == row[3], owner
         assert not owner.get('role') and not owner.get('parent_retired'), owner
         from disk_checkpoint import memory_record
-        record = memory_record(Path(row[3]) / 'checkpoint')
+        record = memory_record(Path(row[3]) / 'checkpoint', checkpoint_id=owner['retirement_checkpoint_id'])
         assert record['producer'] == dict(sandbox_id=sid, instance_id=row[1], run_id=row[2]), record
         assert record['checkpoint_id'] == owner['retirement_checkpoint_id'], record
         assert record['host_operation_id'] == owner['retirement_operation_id'], record

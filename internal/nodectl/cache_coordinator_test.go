@@ -3,6 +3,7 @@ package nodectl
 import (
 	"fmt"
 	"net"
+	"os"
 	"sync"
 	"testing"
 	"time"
@@ -23,7 +24,7 @@ func newReclaimTestCoordinator(s *State) (*CacheCoordinator, *time.Time) {
 	return c, &now
 }
 
-func admitReclaimTest(t *testing.T, c *CacheCoordinator, pool, sid string, cache uint64) reclaimTestRun {
+func admitReclaimTest(t *testing.T, c *CacheCoordinator, pool, sid string, cache uint64, cid ...string) reclaimTestRun {
 	t.Helper()
 	if pool != "" {
 		if err := c.state.BindResourcePool(sid, pool); err != nil {
@@ -36,6 +37,16 @@ func admitReclaimTest(t *testing.T, c *CacheCoordinator, pool, sid string, cache
 	spec := AdmitSpec{SandboxID: sid, Token: "token-" + sid, PeerPID: 100 + len(c.members), CgroupPath: "/cg/" + sid, Conn: server,
 		Capacity: Resources{MemoryBytes: 512 << 20, CPUMilli: 1000}, ConfiguredAllocatable: Resources{MemoryBytes: 128 << 20, CPUMilli: 1000}, InitialBudget: 128 << 20,
 		CacheMax: 128 << 20, InitialCache: cache, ClientFeatures: []string{resource.FeatureCacheBudgetV1, resource.CacheMaximumFeature(128 << 20), resource.FeatureCacheReclaimV1, resource.CacheReclaimRunFeature(runID)}}
+	if len(cid) > 0 {
+		spec.ClientID = cid[0]
+		identity, err := resource.IdentifyProcess(os.Getpid())
+		if err != nil {
+			t.Fatal(err)
+		}
+		spec.Process = identity
+		spec.PeerPID = identity.PID
+		spec.ClientFeatures = append(spec.ClientFeatures, resource.FeatureClientInstances)
+	}
 	if _, _, err := c.Admit(spec, &resource.CacheReclaimState{RunID: runID, Current: cache}); err != nil {
 		t.Fatal(err)
 	}
@@ -545,7 +556,7 @@ func TestCacheCoordinatorDisconnectedUnissuedIntentDoesNotBlockYield(t *testing.
 	updateReclaimTest(t, c, a, resource.CacheReclaimState{Intent: reclaimIntent(1, 1, 8<<20)})
 	p := c.state.forSID(a.spec.SandboxID)
 	p.mu.Lock()
-	p.bySID[a.spec.SandboxID].Conn = nil
+	p.byCID[a.spec.SandboxID].Conn = nil
 	p.mu.Unlock()
 	c.tokens = cacheReclaimBurst
 	cacheDemandTest(t, c, b, 16<<20, 4<<20)

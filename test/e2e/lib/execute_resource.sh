@@ -165,12 +165,26 @@ PY
 }
 
 assert_resource_lease() { # $1=sid, $2=capacity bytes, $3=headroom bytes, $4=startup headroom
-    python3 - "$WORK/sandbox-resource.sock" "$1" "$2" "$3" "$4" <<'PY'
-import hashlib, json, pathlib, sys
+    python3 - "$ORCH_BIN_DIR/node-ctl" "$WORK/sandbox-resource.sock" "$1" "$2" "$3" "$4" <<'PY'
+import json, pathlib, subprocess, sys
 
-socket, sid, capacity, headroom, startup = sys.argv[1:]
-lease = pathlib.Path(socket + ".leases") / (hashlib.sha256(sid.encode()).hexdigest() + ".json")
+node, socket, sid, capacity, headroom, startup = sys.argv[1:]
+# Initial Admit is in memory; the durable SID transaction is created at Split.
+# Resolve this live Runtime from the coordinator, then validate its exact lease.
+clients = json.loads(subprocess.check_output([node, "resource", "list", "--socket", socket], text=True)) or []
+active = [row for row in clients if row["sandbox_id"] == sid and row["role"] == "runtime" and row["phase"] == "active"]
+assert len(active) == 1, "expected exactly one active Runtime CID"
+client = active[0]
+cid = client["client_id"]
+assert len(cid) == 32 and all(c in "0123456789abcdef" for c in cid), cid
+lease = pathlib.Path(socket + ".leases") / ("client-" + cid + ".json")
 row = json.loads(lease.read_text())
+assert row["version"] == 2 and row["client_id"] == cid and row["role"] == "runtime", row
+assert row["process"]["pid"] == client["peer_pid"] and client["connected"], "lease differs from live resource peer"
+identity = row["process"]
+assert identity["boot_id"] == pathlib.Path("/proc/sys/kernel/random/boot_id").read_text().strip(), "lease boot changed"
+fields = pathlib.Path("/proc", str(identity["pid"]), "stat").read_text().rsplit(")", 1)[1].split()
+assert fields[0] not in ("Z", "X") and int(fields[19]) == identity["start_time"], "lease process generation changed"
 expected = {
     "sandbox_id": sid,
     "controller_socket": socket,

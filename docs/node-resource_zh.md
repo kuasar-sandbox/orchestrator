@@ -728,17 +728,16 @@ per-sandbox resource stats 读取当前 sandbox-ctl owner,独立于 controller h
 
 ### inventory 与 controller restart
 
-lifecycle lease 保存 sandbox identity、Capacity、headroom、cold startup headroom、cgroup
-identity 和 feature 信息。controller 启动扫描 lease、managed pidfile 与 configured
+lifecycle lease 保存 CID、role、sandbox identity、Capacity、headroom、cold startup headroom、
+process/cgroup identity 和 feature 信息。controller 启动扫描 lease、managed pidfile 与 configured
 cgroup roots。此前 Conductor 已恢复持久逻辑池/资源池身份、worker 槽位和声明容量账本；
 inventory 再计入对应运行池，无法确认的受管消费者不能被当作空闲。完整兼容规则见
 [池恢复](#pool-compatibility-and-recovery)。
 
-1. 已知 lease 按 Capacity provisional charge。
-2. identity 不完整的 live cgroup 按可证明的保守上界 charge。
-3. sandbox 重新连接后发送 StateSync。
-4. State 在一个临界区中删除 provisional charge 并插入 sandbox 上报的
-   NodeReservation。
+1. 从持久 SID 账户恢复 Holder 固定余额和 retiring Runtime 余额。
+2. 活动 Runtime lease 先按 Capacity 保守计费；身份不完整的存活消费者按可证明的保守上界计费。
+3. 每个准确 CID 重新 Register；只有活动 Runtime 发送其安全 StateSync baseline。
+4. 原子替换该 Runtime 的临时占账；结束 H/R 的对账不能修改后继 CID。
 
 controller 不读取旧持久化 state schema,也不从 memory.current 重建 Guest Budget。
 恢复的只读检查包括 cgroup.events、cgroup.procs、进程 cgroup identity 与 memory.max,
@@ -765,8 +764,9 @@ startup TTL 将未完成启动标记为 `startup_expired`，不授权释放存�
 只要连接仍活跃，或 inventory 发现 locked lease/managed pidfile、populated cgroup，
 sweeper 就保留 reservation。检查出错且不能确认为对象已消失时，也保守保留占账。
 只有启动已过期或断连 heartbeat 已陈旧、且消费者确认消失，才可被 sweeper 清理。
-已确认的 Release 与符合条件的清理按 reservation identity/token 原子删除索引和
-aggregate charge。未知或 provisional reservation 不接受普通 grow transaction。
+已确认的 Release 与符合条件的清理通过认证会话结清准确 CID。已经结束的 Holder
+仍保留固定额度，直到其来源 Runtime 也结束；零余额 tombstone 保留重放身份。
+未知或 provisional reservation 不接受普通 grow transaction。
 
 <a id="resource-model"></a>
 
@@ -854,7 +854,7 @@ NodeReservation 才是共享 node pool 当前已经承诺给该 sandbox 的额�
 - grow 只由 sandbox 发起;node 先记账再返回 grant。
 - shrink 只由 sandbox 在 balloon current 收敛且 `memory.high` 已按顺序处理后提交。
 - `Settled` 是生命周期事实,不从 `memory.current` 推导或改写 reservation。
-- controller restart 先按 Capacity provisional charge,StateSync 后原子替换。
+- controller restart 对活动 Runtime 先按 Capacity 保守计费，再由 StateSync 替换；Holder 固定余额和 retiring Runtime 余额从 SID 账户恢复。
 - stale heartbeat、host charge 或 node 管理命令不能改变某个 sandbox 的
   reservation。
 
@@ -965,6 +965,65 @@ shrink 使用同一消息,但 `RequestedDelta=0`:sandbox 在本地完成 balloon
 current convergence 和 `memory.high` 顺序后,以较小的绝对 baseline 提交释放。node
 不轮询 CH,也不判断 shrink 是否完成。
 
+<a id="client-instances"></a>
+
+## Runtime 与 Holder 客户端实例
+
+SID 标识业务沙箱，CID 标识一次资源客户端实例。主 reservation、token、连接和 lease
+索引使用 CID；SID 是辅助分组键，R0、H0 及新准入的 R1 可并存而不互相覆盖。
+Runtime/Holder 对端要求 `client_instances_v1`。内存 Holder 的资源参数组必须完整
+给出或完整省略；Live Holder 不接收冻结内存额度。
+
+| 实例 | 准入与余额 | 完成条件 |
+| --- | --- | --- |
+| R0，活动 Runtime | 普通 pool placement 及当前已确认内存额度 Q | 认证 Split 固定当前 Q，把内存设为零并进入 retiring |
+| H0，待转移 Holder | Register 携带预期来源 R0 和不可变 lease；Split 前无额度 | Split 在 R0 的 pool 内转入固定 Q；CPU、cache、VM slot 为零 |
+| R1，后继 Runtime | 独立普通准入，可选择其他 pool | 自身预算、StateSync 和 Release 仅作用于 R1 |
+| H0，内容已结束 | R0 物理清理未完成时继续保留 Q | 普通 CID Release/inventory 结束 H0；R0 也结束后 Q 才归零 |
+
+只有 R0 的认证连接能授权 Split(R0,H0,revision)。H0 不能只凭声明 R0 就扣减其余额，
+也不接收 R0 的 token。H0 是唯一幂等键；相同重放返回持久事务结果，来源/revision
+改变或身份冲突时失败。事务内部读取当前已确认 Q，不从 memfd 长度、驻留页或脏页
+估算。活动 Runtime 的每个预算热路径消息不要求新增 fsync。
+
+协调器在 `<resource-socket>.accounts` 目录中为每个 SID 保存一份原子账户文档。
+Split 和依赖结束结算沿用 write/fsync/rename/directory-sync 合同替换该文档。
+账户目录位于 checkpoint/BaseDir 之外，提交先于 ACK。ACK 不确定时通过重放收敛，
+不执行补偿退款。重放须完成持久化确认，并在 ACK 前核对 R/H、运行实例索引和资源池
+汇总；不能重新激活已结束的 Holder。结果不可读时返回 `resource_retry`。
+`split_not_committed` 和 `holder_pending` 都在重放查询之后返回，明确该目标没有
+已提交的 Split；后者表示没有可用的待转移目标。未知错误不授权终止继承来源的 Holder。
+已释放身份保留为零额度墓碑，用于重放和 inventory。
+
+待转移 Holder 的注册同样遵守先持久化、后 ACK 的边界。重命名成功但目录同步失败
+时，零余额 inventory 记录仍可被普通死亡扫描发现，R0 继续承担原额度。首次注册及
+其重放对这种已可见但未确认持久化的写入返回 `resource_retry`。原进程保留 lease 并
+退避重试，WaitSplit 重连同样如此。身份冲突仍为终止错误；新进程不能复用旧 CID。
+经过身份认证的重试须完成持久化并恢复准确的待转移账户，无需重启协调器。若 Split 已并发
+提交，则同时收敛 R0/H0；注册不能在 R0 余额上再次加计 H0，也不能用旧账户快照
+覆盖后继 Runtime 的当前预算。
+
+Split 前子进程仍在 R0 实际清理范围内。Split 后账本持有 H0 额度，子进程须实际
+分离后才发布 ready。内容完成不释放账户。H0 存活时 R0 清理仍独立推进；H0 先死亡
+则保留固定 Q，R0 结束时解除依赖，并对已结束 H0 恰好释放一次。
+
+重启后精确恢复 H0 固定余额和 retiring R0 余额。活动 Runtime 则先按 Capacity
+保守计费，不恢复旧的较小持久预算，等待准确 Runtime 自身 StateSync 收敛。即使临时
+revision 与冻结请求相同，这笔临时余额也不能授权首次 Split。retiring R0 的缓存额度
+保留到实际清理完成，不转给 H0。所有未结清账户保留原资源池，包括单池配置；原池被
+删除时拒绝恢复，并在诊断中指出池名和 CID。
+
+R0 在发布执行退役标记前死亡时，恢复先证明准确生产者已退出，再隔离该 RunID 的执行
+范围后推进逻辑退役。来源仍有效则完成暂停；来源丢失则结束本次运行并保留上一个可用
+版本。资源账户的物理结清仍独立验证。
+未知/旧 token 或未知 CID 不能获得成功 Release。重连注册相同 CID/role/process/lease，
+取得新会话 token 后重放原 Release；不得重新 Admit retiring R0，或加载其旧活动
+StateSync。会话 token 授权连接，不写入内容记录。
+
+排空旧活动 Runtime lease、retained 账户和来源 FD 会话后，成套升级 SDK、
+sandbox-ctl 和 node-ctl。剩余旧活动责任使启动失败，不转换为新 CID 余额。
+旧已完成内容仍作为普通只读制品输入。
+
 <a id="controller-protocol"></a>
 
 ## Reservation 协议
@@ -974,8 +1033,9 @@ current convergence 和 `memory.high` 顺序后,以较小的绝对 baseline 提�
 ### 传输与认证
 
 协议由 sandboxer `pkg/resource` 定义,使用 Unix socket 上的 length-prefixed JSON。
-每个 sandbox 使用长连接和 token。controller restart/reconnect 使用 lifecycle lease、
-`SO_PEERCRED`、managed pidfile/cgroup identity 和 `StateSync` 重建 session。
+每个 CID 使用独立长连接和 session token。controller restart/reconnect 通过 role、
+lifecycle lease、`SO_PEERCRED` 和准确 process/cgroup identity 重新注册同一 CID。
+活动 Runtime 随后 StateSync；retiring Runtime 和 Holder 保留持久阶段与余额。
 
 <a id="current-messages"></a>
 
@@ -983,13 +1043,15 @@ current convergence 和 `memory.high` 顺序后,以较小的绝对 baseline 提�
 
 | 消息 | 方向 | node 作用 |
 |---|---|---|
-| Admit | sandbox→node | 完整 initial reservation admission |
+| Admit | Runtime→node | 为新 CID 准入完整 initial reservation |
+| Register | Runtime/Holder→node | 认证同一 CID 并取得新会话；H 登记预期来源 R |
+| Split | Runtime→node | 在同一 pool 内原子转移当前内存额度给已登记 H CID |
 | Settled | sandbox→node | 只切换生命周期 stage |
 | RequestBudget | sandbox→node | reconcile absolute baseline,可选 grow grant |
 | OOMReport | sandbox→node | 诊断计数,不直接修改 reservation |
 | Heartbeat | sandbox→node | liveness/host charge,返回 reservation echo |
 | StateSync | sandbox→node | 以 sandbox 的安全绝对 baseline 替换 provisional state |
-| Release | sandbox→node | 删除 reservation 和 aggregate charge |
+| Release | Runtime/Holder→node | 结束准确认证 CID；H 和来源 R 都结束后才结清 H 额度 |
 | AdminDrain/Status/List | admin→node | admission drain 与观察 |
 
 没有 node→sandbox 的 balloon/cgroup 命令,也没有 admin grant/reclaim。

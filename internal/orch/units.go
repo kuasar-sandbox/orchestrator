@@ -33,6 +33,7 @@ func (o *Orchestrator) InstallUnits(ctx context.Context) error {
 	}
 	files := map[string]string{
 		"sandbox-runner.slice":  sliceFile("kuasar sandbox runners"),
+		"sandbox-holder.slice":  sliceFile("kuasar independent content holders"),
 		"sandbox-builder.slice": sliceFile("kuasar image builders"),
 	}
 	for _, kind := range []struct {

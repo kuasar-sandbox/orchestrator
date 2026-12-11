@@ -5,7 +5,6 @@ No credentials/argv are recorded. Signals use pidfd and fresh durable
 RunID/unit/process-start checks. This helper builds or starts no products.
 """
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -140,14 +139,38 @@ def assert_same_run(before, after):
 
 def verify_lease(work, observed):
     socket = work / "sandbox-resource.sock"
-    lease_path = Path(str(socket) + ".leases") / (hashlib.sha256(observed["sid"].encode()).hexdigest() + ".json")
-    lease = json.loads(lease_path.read_text())
-    if lease["sandbox_id"] != observed["sid"] or lease["pid"] != observed["processes"]["runtime"]["pid"]:
-        raise ValueError("StateSync lease did not retain the runtime PID identity")
+    runtime = observed["processes"]["runtime"]
+    matches = []
+    # SID selects this test sandbox; the immutable Runtime CID owns its lease.
+    # A detached Holder may retain the same SID without owning this execution.
+    for path in Path(str(socket) + ".leases").glob("client-*.json"):
+        try:
+            lease = json.loads(path.read_text())
+        except FileNotFoundError:
+            continue
+        if (lease.get("sandbox_id") == observed["sid"]
+                and lease.get("role") == "runtime" and lease.get("pid") == runtime["pid"]):
+            matches.append((path, lease))
+    if len(matches) != 1:
+        raise ValueError("expected exactly one lease for the observed Runtime process")
+    path, lease = matches[0]
+    cid = lease.get("client_id", "")
+    scope = str(Path("/sys/fs/cgroup") / observed["cgroup"].lstrip("/"))
+    if (lease.get("version") != 2 or not re.fullmatch(r"[0-9a-f]{32}", cid)
+            or path.name != "client-" + cid + ".json"
+            or lease.get("controller_socket") != str(socket)
+            or lease.get("cgroup_path") != scope + "/vmm"
+            or lease.get("cleanup_scope") != scope):
+        raise ValueError("Runtime lease does not match the exact client/controller/scope")
+    identity = lease.get("process", {})
+    if (identity.get("pid") != runtime["pid"]
+            or identity.get("start_time") != runtime["start_ticks"]
+            or identity.get("boot_id") != Path("/proc/sys/kernel/random/boot_id").read_text().strip()):
+        raise ValueError("Runtime lease process generation changed")
     if lease["pid"] == observed["processes"]["parent"]["pid"]:
         raise ValueError("resident parent masqueraded as runtime in the controller lease")
-    if "state_sync_v1" not in lease.get("client_features", []):
-        raise ValueError("runtime does not advertise StateSync")
+    if not {"state_sync_v1", "client_instances_v1"} <= set(lease.get("client_features", [])):
+        raise ValueError("runtime does not advertise instance StateSync")
 
 
 def assert_dead(work, observed, run_root=None):

@@ -18,6 +18,7 @@ import (
 
 const (
 	hotPathHelperEnv = "NODECTL_TEST_HELPER_HOT_PATH"
+	hotPathReady     = "NODECTL-HOT-PATH-READY"
 	hotPathBegin     = "NODECTL-HOT-PATH-BEGIN"
 	hotPathEnd       = "NODECTL-HOT-PATH-END"
 )
@@ -36,6 +37,7 @@ func runHotPathTraceHelper(t *testing.T) {
 	})
 	server := &Server{
 		Path: socket, State: state, Admission: admission,
+		Inventory: &Inventory{ControllerSocket: socket, CgroupScanPaths: []string{filepath.Dir(socket)}},
 		Allocator: NewAllocator(AllocatorPolicy{
 			MemoryGrantPerSecBytes: 1 << 30,
 			MinGrantStep:           1,
@@ -55,9 +57,13 @@ func runHotPathTraceHelper(t *testing.T) {
 		_ = server.Serve(ctx)
 		close(done)
 	}()
+	input := bufio.NewReader(os.Stdin)
+	_, _ = fmt.Fprintln(os.Stdout, hotPathReady)
+	_, _ = input.ReadString('\n')
 	_, _ = fmt.Fprintln(os.Stdout, hotPathBegin)
-	_, _ = bufio.NewReader(os.Stdin).ReadString('\n')
+	_, _ = input.ReadString('\n')
 	_, _ = fmt.Fprintln(os.Stdout, hotPathEnd)
+	_, _ = input.ReadString('\n')
 	cancel()
 	<-done
 }
@@ -84,13 +90,12 @@ func readTraceMarker(t *testing.T, scanner *bufio.Scanner, want string) {
 	}
 }
 
-func traceHotPathRPCs(t *testing.T, socket string) {
+func prepareHotPathClient(t *testing.T, socket string) (*instanceTestClient, *AdmitResult) {
 	t.Helper()
-	client := &Client{SocketPath: socket}
+	client := newInstanceTestClient(t, &Server{Path: socket, Identity: socket})
 	if err := client.Connect(); err != nil {
 		t.Fatal(err)
 	}
-	defer client.Close()
 
 	admitted, err := client.Admit(AdmitParams{
 		SandboxID: "strace-hot-path", CapacityMemoryBytes: 512 << 20,
@@ -99,6 +104,13 @@ func traceHotPathRPCs(t *testing.T, socket string) {
 	if err != nil || admitted.Status != StatusAdmitted {
 		t.Fatalf("Admit = %+v, %v", admitted, err)
 	}
+	return client, admitted
+}
+
+// Admission and Release durably authenticate/commit the CID account. The
+// frequent budget/report RPCs must retain their memory-only hot path.
+func traceHotPathRPCs(t *testing.T, client *instanceTestClient, admitted *AdmitResult) {
+	t.Helper()
 	if err := client.Settled(64<<20, 1); err != nil {
 		t.Fatal(err)
 	}
@@ -112,9 +124,6 @@ func traceHotPathRPCs(t *testing.T, socket string) {
 		t.Fatalf("RequestBudget = granted %d current %d, %v", granted, current, err)
 	}
 	if err := client.OOMReport(1, 123, 64<<20); err != nil {
-		t.Fatal(err)
-	}
-	if err := client.Release("strace-complete"); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -264,15 +273,27 @@ func TestResourceRPCHotPathDoesNotPerformFileIO(t *testing.T) {
 		_ = cmd.Wait()
 	})
 	scanner := bufio.NewScanner(stdout)
+	readTraceMarker(t, scanner, hotPathReady)
+	client, admitted := prepareHotPathClient(t, socket)
+	if _, err := fmt.Fprintln(stdin, "begin"); err != nil {
+		t.Fatal(err)
+	}
 	readTraceMarker(t, scanner, hotPathBegin)
-	traceHotPathRPCs(t, socket)
+	traceHotPathRPCs(t, client, admitted)
 	if _, err := fmt.Fprintln(stdin, "done"); err != nil {
+		t.Fatal(err)
+	}
+	readTraceMarker(t, scanner, hotPathEnd)
+	if err := client.Release("strace-complete"); err != nil {
+		t.Fatal(err)
+	}
+	client.Close()
+	if _, err := fmt.Fprintln(stdin, "shutdown"); err != nil {
 		t.Fatal(err)
 	}
 	if err := stdin.Close(); err != nil {
 		t.Fatal(err)
 	}
-	readTraceMarker(t, scanner, hotPathEnd)
 	err = cmd.Wait()
 	waited = true
 	if err != nil {

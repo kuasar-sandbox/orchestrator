@@ -2773,6 +2773,9 @@ func (o *Orchestrator) Reconcile(ctx context.Context) error {
 // network ownership but remain starting with their durable launch_mode; run-pool
 // startup retries that same accepted cold or memory decision.
 func (o *Orchestrator) ReconcileSandboxes(ctx context.Context) error {
+	if err := o.requireDrainedCheckpointUpgrade(ctx); err != nil {
+		return err
+	}
 	if o.memoryPressure.Load() == nil {
 		if err := o.restoreResourcePlacements(ctx, nil); err != nil {
 			return err

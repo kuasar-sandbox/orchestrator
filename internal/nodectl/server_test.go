@@ -15,7 +15,7 @@ import (
 )
 
 // startTestServer spins up a controller daemon backed by a tmpdir UDS.
-func startTestServer(t *testing.T, physMem uint64) (*Server, *Client, func()) {
+func startTestServer(t *testing.T, physMem uint64) (*Server, *instanceTestClient, func()) {
 	t.Helper()
 	dir := shortTestDir(t)
 	sock := filepath.Join(dir, "ctl.sock")
@@ -46,6 +46,7 @@ func startTestServer(t *testing.T, physMem uint64) (*Server, *Client, func()) {
 		State:     state,
 		Admission: admission,
 		Allocator: allocator,
+		Inventory: &Inventory{ControllerSocket: sock, CgroupScanPaths: []string{dir}},
 		Logf:      t.Logf,
 	}
 	if err := srv.Listen(); err != nil {
@@ -59,7 +60,7 @@ func startTestServer(t *testing.T, physMem uint64) (*Server, *Client, func()) {
 		close(srvDone)
 	}()
 
-	c := &Client{SocketPath: sock}
+	c := newInstanceTestClient(t, srv)
 	if err := c.Connect(); err != nil {
 		cancel()
 		t.Fatal(err)
@@ -336,7 +337,7 @@ func TestQueuedAdmitDisconnectBeforeFirstTokenRequestClearsConnection(t *testing
 		admission.Stop()
 	}()
 
-	client := &Client{SocketPath: srv.Path}
+	client := newInstanceTestClient(t, srv)
 	if err := client.Connect(); err != nil {
 		t.Fatal(err)
 	}
@@ -419,7 +420,11 @@ func TestQueuedSavedAdmitReconnectPreservesReservation(t *testing.T) {
 	}
 	socket := filepath.Join(dir, "controller.sock")
 	cgroupRoot := filepath.Join(dir, "cgroups")
-	srv := &Server{
+	cid, err := resource.NewClientID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &Server{Path: socket, Identity: socket,
 		State: state, Admission: admission, Allocator: NewAllocator(AllocatorPolicy{}), Logf: t.Logf,
 		Inventory: &Inventory{ControllerSocket: socket, CgroupScanPaths: []string{cgroupRoot}},
 	}
@@ -483,6 +488,7 @@ func TestQueuedSavedAdmitReconnectPreservesReservation(t *testing.T) {
 		if err := conn.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil {
 			t.Fatal(err)
 		}
+		message.ClientID, message.SandboxID = cid, sid
 		if err := WriteMessage(conn, message); err != nil {
 			t.Fatal(err)
 		}
@@ -516,12 +522,24 @@ func TestQueuedSavedAdmitReconnectPreservesReservation(t *testing.T) {
 		FloorMemoryBytes: 64 << 20, FloorCPU: 1, StartupBudgetMemory: 256 << 20,
 		AllocatableAtSnapshot: budget, CacheMaximum: maxCache, CacheInitial: initialCache,
 		ClientFeatures: []string{
-			FeatureStateSyncV1, FeatureCacheBudgetV1, resource.CacheMaximumFeature(maxCache),
+			resource.FeatureClientInstances, FeatureStateSyncV1, FeatureCacheBudgetV1, resource.CacheMaximumFeature(maxCache),
 			resource.FeatureCacheReclaimV1, resource.CacheReclaimRunFeature(cacheRunID),
 		},
 		CacheReclaim: &resource.CacheReclaimState{RunID: cacheRunID, Current: initialCache},
 	}
 
+	identity, err := resource.IdentifyProcess(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease, err := resource.CreateLease(resource.Lease{Version: resource.InstanceLeaseVersion, ClientID: cid, Role: resource.RoleRuntime, Process: identity, SandboxID: sid, PID: os.Getpid(), ControllerSocket: socket, CgroupPath: request.CgroupPath, CapacityMemory: request.CapacityMemoryBytes, CapacityCPUMilli: 1000, FloorMemory: request.FloorMemoryBytes, FloorCPUMilli: 1000, StartupMemory: request.StartupBudgetMemory, ClientFeatures: request.ClientFeatures})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Close()
+	if err := state.SetAccountDirectory(socket + ".accounts"); err != nil {
+		t.Fatal(err)
+	}
 	first, firstServer, firstDone := connect()
 	write(first, request)
 	waitQueued(1)

@@ -131,6 +131,68 @@ class DiskCheckpoint(unittest.TestCase):
                 with self.assertRaises(error):
                     disk_checkpoint.memory_descriptor(self.artifact)
 
+    def unified_attempt(self, memory="memory-unified"):
+        descriptor = {"version": 1, "checkpoint_id": IDENTITY, "memory_id": memory}
+        frozen = {"captured": True, "descriptor": descriptor,
+                  "capture": {"run": {"sandbox_id": "sandbox", "run_id": "run-0"}},
+                  "snapshot_ref": "file://snapshot", "sandbox_ref": self.reference,
+                  "source_client_id": "runtime-0"}
+        record = {"version": 1, "id": memory, "owner": "holder-0", "complete": False,
+                  "execution_retired": True, "origin": {"kind": "memfd", "descriptor": frozen}}
+        path = self.checkpoint / ".holder" / (disk_checkpoint.hashlib.sha256(memory.encode()).hexdigest() + ".json")
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(json.dumps(record))
+        return record, path
+
+    def test_unified_descriptor_uses_memory_identity_without_legacy_map(self):
+        descriptor = {"version": 2, "memory_id": "memory-unified"}
+        _, entries = self.memory_entries()
+        self.artifact_payload(entries=entries[:-1] + [("memory.checkpoint.json", json.dumps(descriptor))], sparse=True)
+        self.assertEqual(disk_checkpoint.memory_descriptor(self.artifact), descriptor)
+
+    def test_unified_details_resolve_exact_memory_object(self):
+        record, path = self.unified_attempt()
+        details = record["origin"]["descriptor"]["descriptor"]
+        details.update(parents=["file://previous.snapshot"], working_set=True)
+        path.write_text(json.dumps(record))
+        self.unified_attempt("other-memory")
+        descriptor = {"version": 2, "memory_id": record["id"]}
+        _, entries = self.memory_entries()
+        self.artifact_payload(entries=entries[:-1] + [("memory.checkpoint.json", json.dumps(descriptor))])
+        self.assertEqual(disk_checkpoint.memory_details(self.artifact), details)
+        path.unlink()
+        with self.assertRaisesRegex(AssertionError, "ambiguous or missing"):
+            disk_checkpoint.memory_details(self.artifact)
+
+    def test_unified_record_selects_exact_content_not_latest_hint(self):
+        record, _ = self.unified_attempt()
+        self.unified_attempt("another-memory")
+        (self.checkpoint / "current-memory.json").write_text("invalid legacy hint")
+        actual = disk_checkpoint.memory_record(self.checkpoint, {"memory_id": record["id"]})
+        self.assertEqual(actual["memory_id"], record["id"])
+        self.assertEqual(actual["holder_cid"], "holder-0")
+        self.assertNotIn("ram_released", actual)
+        with self.assertRaisesRegex(AssertionError, "ambiguous or missing"):
+            disk_checkpoint.memory_record(self.checkpoint, checkpoint_id=IDENTITY)
+
+    def test_unified_collection_observes_completion_and_actual_deletion(self):
+        record, path = self.unified_attempt()
+        old = self.checkpoint / "obsolete.sandbox"
+        old.touch()
+        observations = []
+        def advance(_):
+            observations.append(old.exists())
+            if len(observations) == 1:
+                path.write_text(json.dumps({**record, "complete": True}))
+            else:
+                old.unlink()
+        with mock.patch.object(disk_checkpoint.time, "sleep", side_effect=advance):
+            result = disk_checkpoint.wait_memory_collected(self.checkpoint, record["id"], [old])
+        self.assertEqual(observations, [True, True])
+        self.assertNotIn("ram_released", result["initial"])
+        self.assertTrue(result["final"]["file_ready"])
+        self.assertEqual(result["final"]["remaining"], [])
+
     def memory_attempt(self, *, memory="memory-one", epoch=1, legacy=False):
         locator = {"checkpoint_id": IDENTITY, "memory_id": memory, "epoch": epoch}
         digest = disk_checkpoint.hashlib.sha256(IDENTITY.encode()).hexdigest()

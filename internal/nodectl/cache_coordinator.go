@@ -264,14 +264,14 @@ func (c *CacheCoordinator) Admit(spec AdmitSpec, in *resource.CacheReclaimState)
 		return r, old, err
 	}
 	if in != nil {
-		m := c.members[r.SandboxID]
+		m := c.members[r.ClientID]
 		if m == nil || m.runID != in.RunID {
-			c.members[r.SandboxID] = &cacheReclaimMember{runID: in.RunID, sid: r.SandboxID, pid: r.PeerPID, pool: c.state.forSID(r.SandboxID), growthPending: in.Current != r.CacheReservation}
+			c.members[r.ClientID] = &cacheReclaimMember{runID: in.RunID, sid: r.ClientID, pid: r.PeerPID, pool: c.state.forClient(r.ClientID, r.SandboxID), growthPending: in.Current != r.CacheReservation}
 		}
 	} else {
 		// State.Admit has already validated a new/replayed lifecycle. A new
 		// legacy run must not inherit a prior run's authority after PID reuse.
-		delete(c.members, r.SandboxID)
+		delete(c.members, r.ClientID)
 	}
 	return r, old, nil
 }
@@ -282,7 +282,7 @@ func (c *CacheCoordinator) Sync(spec SyncSpec, in *resource.CacheReclaimState) (
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	m := c.members[spec.SandboxID]
+	m := c.members[clientKey(spec.ClientID, spec.SandboxID)]
 	if m != nil && in == nil {
 		return Reservation{}, nil, resource.CacheReclaimResult{}, fmt.Errorf("coordinated cache run cannot discard recovery state")
 	}
@@ -295,7 +295,7 @@ func (c *CacheCoordinator) Sync(spec SyncSpec, in *resource.CacheReclaimState) (
 			return Reservation{}, nil, resource.CacheReclaimResult{}, fmt.Errorf("cache reclaim live identity changed")
 		}
 		if m == nil {
-			next = &cacheReclaimMember{runID: in.RunID, sid: spec.SandboxID, pid: spec.PeerPID, pool: c.state.forSID(spec.SandboxID)}
+			next = &cacheReclaimMember{runID: in.RunID, sid: clientKey(spec.ClientID, spec.SandboxID), pid: spec.PeerPID, pool: c.state.forClient(spec.ClientID, spec.SandboxID)}
 		} else {
 			next = cloneCacheMember(m)
 		}
@@ -309,14 +309,14 @@ func (c *CacheCoordinator) Sync(spec SyncSpec, in *resource.CacheReclaimState) (
 		return r, old, resource.CacheReclaimResult{}, err
 	}
 	if next != nil {
-		next.pool = c.state.forSID(r.SandboxID)
+		next.pool = c.state.forClient(r.ClientID, r.SandboxID)
 		next.growthPending = in.Current != r.CacheReservation
-		c.members[r.SandboxID] = next
+		c.members[r.ClientID] = next
 	}
 	c.lockPools()
 	defer c.unlockPools()
 	c.scheduleLocked(c.clock())
-	return r, old, c.replyLocked(r.SandboxID, r.CacheReservation), nil
+	return r, old, c.replyLocked(r.ClientID, r.CacheReservation), nil
 }
 
 func (c *CacheCoordinator) Update(token string, in *resource.CacheReclaimState) (resource.CacheReclaimResult, error) {
@@ -334,7 +334,7 @@ func (c *CacheCoordinator) Update(token string, in *resource.CacheReclaimState) 
 	if err := validateCacheReclaimState(r.ClientFeatures, in, r.CacheMax); err != nil {
 		return resource.CacheReclaimResult{}, err
 	}
-	m := c.members[r.SandboxID]
+	m := c.members[r.ClientID]
 	if m == nil {
 		return resource.CacheReclaimResult{}, fmt.Errorf("cache reclaim StateSync required")
 	}
@@ -357,9 +357,9 @@ func (c *CacheCoordinator) Update(token string, in *resource.CacheReclaimState) 
 	if in.Done == nil || baseline != nil {
 		next.growthPending = false
 	}
-	c.members[r.SandboxID] = next
+	c.members[r.ClientID] = next
 	c.scheduleLocked(c.clock())
-	return c.replyLocked(r.SandboxID, r.CacheReservation), nil
+	return c.replyLocked(r.ClientID, r.CacheReservation), nil
 }
 
 // Poll does not alter a reported intent. It can only replay or issue bounded
@@ -374,7 +374,7 @@ func (c *CacheCoordinator) Poll(token string) resource.CacheReclaimResult {
 		return resource.CacheReclaimResult{}
 	}
 	c.scheduleLocked(c.clock())
-	return c.replyLocked(r.SandboxID, r.CacheReservation)
+	return c.replyLocked(r.ClientID, r.CacheReservation)
 }
 
 func (c *CacheCoordinator) Grant(token string, current, requested, maximum, done uint64, allocator *Allocator) (CacheGrantResult, bool, error) {
@@ -383,7 +383,7 @@ func (c *CacheCoordinator) Grant(token string, current, requested, maximum, done
 	c.lockPools()
 	_, r := c.byTokenLocked(token)
 	if r != nil && r.CacheCoordinated {
-		if m := c.members[r.SandboxID]; m == nil || m.task != nil {
+		if m := c.members[r.ClientID]; m == nil || m.task != nil {
 			out := CacheGrantResult{Reservation: r.CacheReservation, CooldownMs: 200}
 			c.unlockPools()
 			return out, true, nil
@@ -396,7 +396,7 @@ func (c *CacheCoordinator) Grant(token string, current, requested, maximum, done
 	}
 	c.lockPools()
 	if _, r := c.byTokenLocked(token); r != nil {
-		if m := c.members[r.SandboxID]; m != nil && result.GrantedDelta > 0 {
+		if m := c.members[r.ClientID]; m != nil && result.GrantedDelta > 0 {
 			m.growthPending = true
 		}
 	}
@@ -434,7 +434,7 @@ func cacheShortageLocked(p *State, now time.Time) (uint64, map[string]bool) {
 		amount := min(d.amount, r.CacheMax-r.CacheReservation)
 		if amount > headroom {
 			demand = max(demand, amount-headroom)
-			waiters[r.SandboxID] = true
+			waiters[r.ClientID] = true
 		}
 	}
 	for key, d := range p.admissionCacheDemand {
@@ -452,7 +452,7 @@ func (c *CacheCoordinator) refreshMembersLocked() (int, int) {
 	live := make(map[string]*Reservation)
 	unknown, legacy := 0, 0
 	for _, p := range c.pools {
-		for sid, r := range p.state.bySID {
+		for sid, r := range p.state.byCID {
 			live[sid] = r
 			if r.CacheRecoveryUnknown || r.Provisional && (r.CacheMax > 0 || r.RecoverySource == RecoveryUnknownLease || r.RecoverySource == RecoveryUnknownManaged) {
 				unknown++
@@ -518,7 +518,7 @@ func (c *CacheCoordinator) scheduleLocked(now time.Time) {
 	var inBytes uint64
 	inCount, inAuto, inYield := 0, false, false
 	for _, m := range c.members {
-		r := m.pool.bySID[m.sid]
+		r := m.pool.byCID[m.sid]
 		if r == nil || r.Provisional {
 			continue
 		}
@@ -574,7 +574,7 @@ func (c *CacheCoordinator) scheduleLocked(now time.Time) {
 		return probes[i].lastIssued < probes[j].lastIssued
 	})
 	issue := func(m *cacheReclaimMember, source string, bytes uint64) bool {
-		r := m.pool.bySID[m.sid]
+		r := m.pool.byCID[m.sid]
 		if m.task != nil || m.growthPending || r.Conn == nil || m.seq == math.MaxUint64 || inCount >= cacheReclaimMaxInFlight {
 			return false
 		}
@@ -618,7 +618,7 @@ func (c *CacheCoordinator) scheduleLocked(now time.Time) {
 		return
 	}
 	sort.Slice(donors, func(i, j int) bool {
-		a, b := donors[i].pool.bySID[donors[i].sid], donors[j].pool.bySID[donors[j].sid]
+		a, b := donors[i].pool.byCID[donors[i].sid], donors[j].pool.byCID[donors[j].sid]
 		if a.CacheReservation == b.CacheReservation {
 			return donors[i].sid < donors[j].sid
 		}

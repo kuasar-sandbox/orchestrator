@@ -3,6 +3,9 @@
 set -euo pipefail
 . "${E2E_LIB:?}/orchestrator/execute_env.sh"
 write_orchestrator_config unset controller
+# This lifecycle case builds one 6 GiB template. Admit that serial startup
+# on a 12 GiB developer host using the same fixture policy as checkpoint E2E.
+sed -i '/^resource_listen:$/a\  watermarks: { startup_factor: 0.8 }' "$WORK/config.yaml"
 start_orchestrator "$WORK/orch.log"
 wait_mmds_listener
 "$BIN/node-ctl" manifest-key add --socket "$WORK/node-ctl.socket" "$MK" >/dev/null
@@ -330,7 +333,7 @@ for merge in false false false true false; do
     current_pair=$(checkpoint_pair "$SID" snapshot "$CHECKPOINT_DIR/$SID.snapshot") || fail "invalid current history S/E pair"
     PYTHONPATH="$SCRIPT_DIR" python3 - "$WORK/history-current.json" "$WORK/w-policy.json" "$merge" "$CHECKPOINT_DIR" "$SID" "$previous_pair" "$current_pair" <<'PY_HISTORY'
 import json, os, sys
-from disk_checkpoint import memory_descriptor, wait_memory_collected
+from disk_checkpoint import memory_details, wait_memory_collected
 current, original = (json.load(open(path)) for path in sys.argv[1:3])
 refs, external = current.get("FromRefs") or [], original.get("FromRefs") or []
 if refs != external:
@@ -345,8 +348,8 @@ def checkpoint_path(ref):
 # Require the exact previous immutable S, one direct parent, and this round's
 # C/W selection. The following restores still verify the actual guest state.
 previous_s, current_s = (json.loads(pair)[2] for pair in (before, after))
-descriptor = memory_descriptor(checkpoint_path(current_s))
-previous_descriptor = memory_descriptor(checkpoint_path(previous_s))
+descriptor = memory_details(checkpoint_path(current_s))
+previous_descriptor = memory_details(checkpoint_path(previous_s))
 expected_parent = "file://" + os.path.join(root, previous_s.split("@runtime:", 1)[0].removeprefix("file://"))
 assert descriptor.get("parents") == [expected_parent], (descriptor, expected_parent)
 assert descriptor.get("working_set", False) == (sys.argv[3] == "false"), descriptor

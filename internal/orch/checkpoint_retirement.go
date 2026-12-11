@@ -17,7 +17,9 @@ import (
 	"github.com/kuasar-sandbox/orchestrator/internal/types"
 	"github.com/kuasar-sandbox/sandboxer/pkg/artifact"
 	"github.com/kuasar-sandbox/sandboxer/pkg/ctl"
+	"github.com/kuasar-sandbox/sandboxer/pkg/holder"
 	"github.com/kuasar-sandbox/sandboxer/pkg/memorycheckpoint"
+	"github.com/kuasar-sandbox/sandboxer/pkg/resource"
 )
 
 var errRetirementPending = errors.New("checkpoint runtime retirement is pending")
@@ -61,6 +63,12 @@ func (o *Orchestrator) ensureRetiredMemoryReleased(ctx context.Context, sid stri
 		if err != nil {
 			return err
 		}
+		if record != nil && record.Version == memorycheckpoint.ObjectCaptureVersion {
+			if err := o.releaseRetiredRun(ctx, m, record); err != nil {
+				return err
+			}
+			continue
+		}
 		if record == nil || !record.RAMReleased {
 			if record != nil && record.Aborted {
 				continue
@@ -92,6 +100,9 @@ func (o *Orchestrator) ensureRunnerMayFence(ctx context.Context, runID string) e
 	if err != nil {
 		return err
 	}
+	if record != nil && record.Version == memorycheckpoint.ObjectCaptureVersion && record.RuntimeRetired {
+		return nil
+	}
 	if record == nil || !record.Aborted && !record.RAMReleased {
 		return api.ErrPreviousMemorySavePending
 	}
@@ -99,22 +110,14 @@ func (o *Orchestrator) ensureRunnerMayFence(ctx context.Context, runID string) e
 }
 
 func (o *Orchestrator) releaseRetiredRun(ctx context.Context, m store.RunPoolOwnership, record *artifact.CaptureRecord) error {
+	if record != nil && record.Version == memorycheckpoint.ObjectCaptureVersion {
+		return o.releaseInstanceRun(ctx, m, record)
+	}
 	if record == nil || !record.RAMReleased {
 		return api.ErrPreviousMemorySavePending
 	}
-	state, err := o.retirementResourceState()
-	if err != nil {
+	if _, err := o.retirementResourceState(); err != nil {
 		return err
-	}
-	if state != nil {
-		if err := state.ReconcileRetainedMemory(m.TaskID); err != nil {
-			return err
-		}
-		if _, ok := state.RetainedCapture(m.TaskID, record.MemoryID, record.Epoch); ok {
-			// The controller must persist settlement while its capture proof is
-			// still readable. A later hard delete may remove that proof.
-			return api.ErrPreviousMemorySavePending
-		}
 	}
 	if err := o.fenceSandboxRunner(ctx, m.RunID); err != nil {
 		return err
@@ -140,56 +143,58 @@ func (o *Orchestrator) releaseRetiredRun(ctx context.Context, m store.RunPoolOwn
 }
 
 func (o *Orchestrator) discardRetiredMemoryForDelete(ctx context.Context, sb *types.Sandbox) error {
+	if _, err := o.retirementResourceState(); err != nil {
+		return err
+	}
+	g := sourceGrant(ctx)
+	if sb.State != types.StateDeleting || g == nil || g.sid != sb.ID || g.instanceID != sb.InstanceID || g.baseDir != sb.BaseDir {
+		return errors.New("discarding holder tasks requires deleting source ownership")
+	}
 	rows, err := o.st.RunPoolOwnerships(ctx)
 	if err != nil {
 		return err
 	}
 	var retiring []store.RunPoolOwnership
+	directories := map[string]bool{filepath.Join(sb.BaseDir, "checkpoint"): true}
 	for _, m := range rows {
 		if m.TaskID == sb.ID && m.RetirementOperationID != "" {
 			retiring = append(retiring, m)
+			directories[filepath.Join(m.RetirementBaseDir, "checkpoint")] = true
 		}
 	}
-	if len(retiring) == 0 {
-		return nil
+	// Wait for an in-progress local publication before fencing execution. The
+	// external source grant prevents new host source operations. Release the
+	// global fence before waiting for units, content I/O or per-object readers.
+	var existing []string
+	for dir := range directories {
+		if _, err := os.Stat(dir); err == nil {
+			existing = append(existing, dir)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
 	}
-	g := sourceGrant(ctx)
-	if sb.State != types.StateDeleting || g == nil || g.sid != sb.ID || g.instanceID != sb.InstanceID || g.baseDir != sb.BaseDir {
-		return errors.New("discarding checkpoint memory requires deleting source ownership")
-	}
-	// Deleting ownership and its source grant have withdrawn every durable
-	// root. Revoke all committed holders before waiting for any unit: a newer
-	// save can retain an older holder's RAM pin until its own cancellation.
-	// SIGTERM alone leaves detached executables waiting for their saves and
-	// makes each blocked holder consume systemd's full stop timeout.
-	for _, m := range retiring {
-		record, err := o.readRunCapture(ctx, m)
+	if len(existing) > 0 {
+		fence, err := artifact.LockCheckpointSources(ctx, existing...)
 		if err != nil {
 			return err
 		}
-		if record == nil || !record.Committed || !record.RuntimeRetired || record.Aborted || record.RAMReleased {
-			continue
+		for _, dir := range existing {
+			records, readErr := memorycheckpoint.ListRecords(dir)
+			if readErr != nil {
+				fence.Close()
+				return readErr
+			}
+			for _, record := range records {
+				if err := memorycheckpoint.RequireLegacyDrained(record); err != nil {
+					fence.Close()
+					return err
+				}
+			}
 		}
-		dir := filepath.Join(m.RetirementBaseDir, "checkpoint")
-		ref := memorycheckpoint.Reference{CheckpointID: record.CheckpointID, MemoryID: record.MemoryID}
-		// Supplement the external source grant with the SDK's publication fence.
-		guard, err := artifact.LockCheckpointSources(ctx, dir)
-		if err != nil {
+		if err := fence.Close(); err != nil {
 			return err
 		}
-		err = memorycheckpoint.DeleteCheckpoint(ctx, dir, ref)
-		err = errors.Join(err, guard.Close())
-		if err != nil {
-			// An unavailable/old holder still uses the existing destruction-only
-			// path below. Its exact unit and physical reader proofs remain required.
-			o.log.Warn("terminal holder cancellation unavailable; fencing units", "sid", sb.ID, "run_id", m.RunID, "err", err)
-			// Do not spend the entire cleanup budget on more unavailable RPCs:
-			// the existing unit fence must get a chance to make progress.
-			break
-		}
 	}
-	// Fence the new runtime as well as old holders: a resumed VM may still own
-	// an immutable predecessor memfd. No proof is published from disconnection.
 	fenced := map[string]bool{}
 	if sb.RunID != "" {
 		if err := o.fenceSandboxRunnerUnit(ctx, sb.RunID); err != nil {
@@ -205,32 +210,59 @@ func (o *Orchestrator) discardRetiredMemoryForDelete(ctx context.Context, sb *ty
 			fenced[m.RunID] = true
 		}
 	}
+	// The external source grant has withdrawn all durable roots. Per-object
+	// reader guards still protect open views; a live reader defers hard deletion.
+	access, err := artifact.NewProcessStorage(nil)
+	if err != nil {
+		return err
+	}
+	defer access.Close()
+	for dir := range directories {
+		if _, err = os.Stat(dir); errors.Is(err, os.ErrNotExist) {
+			continue
+		} else if err != nil {
+			return err
+		}
+		legacyGuard, guardErr := memorycheckpoint.ExclusiveDirectory(dir)
+		if guardErr != nil {
+			return errors.Join(errRetirementPending, guardErr)
+		}
+		// Legacy completed readers retain the stable directory pin. Keep their
+		// deletion guard until the shared content cleanup has finished.
+		defer legacyGuard.Close()
+		if err = access.CleanupHolderTasks(ctx, artifact.Checkpoint{Directory: dir, SandboxID: sb.ID, Retain: []artifact.CheckpointSource{}}); err != nil {
+			return errors.Join(errRetirementPending, err)
+		}
+	}
 	for _, m := range retiring {
-		producer := artifact.CurrentRun{SandboxID: m.TaskID, InstanceID: m.RetirementInstanceID, RunID: m.RunID}
-		dir := filepath.Join(m.RetirementBaseDir, "checkpoint")
-		record, err := artifact.DiscardCheckpointCapture(ctx, dir, producer, m.RetirementCheckpointID)
-		if errors.Is(err, os.ErrNotExist) {
-			if err := o.discardAbsentCapture(ctx, m, dir); err != nil {
+		record, err := o.readRunCapture(ctx, m)
+		if err != nil {
+			return err
+		}
+		if record == nil {
+			if err = o.discardAbsentCapture(ctx, m); err != nil {
 				return err
 			}
 			continue
 		}
-		if err != nil {
-			return errors.Join(errRetirementPending, err)
-		}
-		if err := o.releaseRetiredRun(ctx, m, record); err != nil {
+		if record.Version == memorycheckpoint.ObjectCaptureVersion {
+			// Terminal fencing, unlike fast Pause, has positively ended execution.
+			if err = o.releaseInstanceRunWhenReady(ctx, m, record, true); err != nil {
+				return err
+			}
+		} else if err = o.releaseRetiredRun(ctx, m, record); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (o *Orchestrator) discardAbsentCapture(ctx context.Context, m store.RunPoolOwnership, dir string) error {
-	pin, err := memorycheckpoint.ExclusiveDirectory(dir)
-	if err != nil {
-		return errors.Join(errRetirementPending, err)
+func (o *Orchestrator) discardAbsentCapture(ctx context.Context, m store.RunPoolOwnership) error {
+	if _, err := o.retirementResourceState(); err != nil {
+		return err
 	}
-	defer pin.Close()
+	// The caller holds the directory guard for every existing source directory.
+	// Reacquiring the same OFD exclusion would conflict with our own guard.
 	// All exact units are fenced and no new reader can attach under the source
 	// grant. Recheck absence after taking the reader fence, then require the
 	// resource controller to confirm there is no prepared/holding receipt.
@@ -240,15 +272,6 @@ func (o *Orchestrator) discardAbsentCapture(ctx context.Context, m store.RunPool
 	}
 	if record != nil {
 		return errCaptureOutcomePending
-	}
-	state, err := o.retirementResourceState()
-	if err != nil {
-		return err
-	}
-	if state != nil {
-		if state.RetainedCaptureOperation(memorycheckpoint.RunIdentity{SandboxID: m.TaskID, InstanceID: m.RetirementInstanceID, RunID: m.RunID}, m.RetirementCheckpointID, m.RetirementOperationID) {
-			return api.ErrPreviousMemorySavePending
-		}
 	}
 	return o.runs.forget(m.RunID)
 }
@@ -305,11 +328,14 @@ func (o *Orchestrator) readRunCapture(ctx context.Context, m store.RunPoolOwners
 	return record, nil
 }
 
-// Recover only from the SDK's exact writer/PID/RAM-pin proof. In particular,
-// neither a missing service nor an exited process alone may release ownership.
-// All proof locks are nonblocking, including when a lifecycle caller owns SID.
+// Content records describe availability and execution retirement. Physical
+// resource release comes only from the exact CID account. Legacy records must
+// already have been drained by the previous implementation.
 func (o *Orchestrator) recoverRunCapture(ctx context.Context, m store.RunPoolOwnership) (*artifact.CaptureRecord, error) {
 	record, err := o.readRunCapture(ctx, m)
+	if err == nil && record != nil && record.Version == memorycheckpoint.ObjectCaptureVersion {
+		return o.recoverInstanceExecution(ctx, m, record)
+	}
 	if err != nil || record == nil || record.Committed && !record.RuntimeRetired || record.RAMReleased || record.Aborted || record.Discarded {
 		return record, err
 	}
@@ -404,19 +430,10 @@ func (o *Orchestrator) prepareCheckpointRetirement(ctx context.Context, sb *type
 }
 
 func (o *Orchestrator) abortCheckpointRetirement(ctx context.Context, sb *types.Sandbox, permit ctl.HostRetirementPermit) error {
-	state, err := o.retirementResourceState()
-	if err != nil {
+	if _, err := o.retirementResourceState(); err != nil {
 		return err
 	}
-	if state != nil {
-		if err := state.ReconcileRetainedMemory(sb.ID); err != nil {
-			return err
-		}
-		if state.RetainedCaptureOperation(memorycheckpoint.RunIdentity{SandboxID: sb.ID, InstanceID: sb.InstanceID, RunID: sb.RunID}, permit.CheckpointID, permit.OperationID) {
-			return api.ErrPreviousMemorySavePending
-		}
-	}
-	_, err = o.mutateRetirement(ctx, sb.RunID, func(m *store.RunPoolOwnership) error {
+	_, err := o.mutateRetirement(ctx, sb.RunID, func(m *store.RunPoolOwnership) error {
 		if m.TaskID != sb.ID || m.RetirementOperationID != permit.OperationID || m.Role != "" {
 			return errors.New("cannot abort committed runner retirement")
 		}
@@ -625,9 +642,28 @@ func (o *Orchestrator) retireHolderExecution(m store.RunPoolOwnership) error {
 	if m.Role != store.RunRoleMemoryHolder || !m.ParentRetired || m.TaskID == "" || m.RunID == "" {
 		return errRetirementPending
 	}
+	record, err := o.readRunCapture(context.Background(), m)
+	if err != nil {
+		return err
+	}
+	if record == nil || !record.RuntimeRetired {
+		return errRetirementPending
+	}
 	state, err := o.retirementResourceState()
 	if err != nil {
 		return err
+	}
+	if record.Version == memorycheckpoint.ObjectCaptureVersion && record.RuntimeClientID != "" {
+		if state == nil {
+			return errRetirementPending
+		}
+		account, found, err := state.ClientAccount(m.TaskID, record.RuntimeClientID)
+		if err != nil {
+			return err
+		}
+		if !found || (account.Phase != resource.PhaseRetiring && account.Phase != resource.PhaseReleased) {
+			return errRetirementPending
+		}
 	}
 	if state != nil {
 		if err := state.RetireExecution(m.TaskID, m.RunID); err != nil {
@@ -762,6 +798,10 @@ func (o *Orchestrator) reconcileRetiredRun(ctx context.Context, observed store.R
 		// may have exited while its parent waited for the unknown capture role.
 		return errRetirementPending
 	}
+	if record.Committed && !record.RuntimeRetired {
+		return errCaptureOutcomePending
+	}
+
 	if sandbox != nil && sandbox.State == types.StatePausing && sandbox.RunID == current.RunID && sandbox.InstanceID == current.RetirementInstanceID {
 		unlock := o.lifecycle.Lock(current.TaskID)
 		defer unlock()
@@ -889,14 +929,8 @@ func (o *Orchestrator) reconcileUnstartedCapture(ctx context.Context, observed s
 		if record != nil {
 			return errCaptureOutcomePending
 		}
-		state, err := o.retirementResourceState()
-		if err != nil {
+		if _, err := o.retirementResourceState(); err != nil {
 			return err
-		}
-		if state != nil {
-			if state.RetainedCaptureOperation(memorycheckpoint.RunIdentity{SandboxID: current.TaskID, InstanceID: current.RetirementInstanceID, RunID: current.RunID}, current.RetirementCheckpointID, current.RetirementOperationID) {
-				return api.ErrPreviousMemorySavePending
-			}
 		}
 		return nil
 	}
@@ -954,4 +988,94 @@ func sameUnstartedCapture(a, b store.RunPoolOwnership) bool {
 		a.RunID == b.RunID && a.TaskID == b.TaskID && a.RetirementOperationID == b.RetirementOperationID &&
 		a.RetirementCheckpointID == b.RetirementCheckpointID && a.RetirementInstanceID == b.RetirementInstanceID &&
 		a.RetirementBaseDir == b.RetirementBaseDir
+}
+
+// The execution row owns R's physical cleanup, not the independent H process.
+// Completion, deletion and checkpoint directory removal cannot settle Q.
+func (o *Orchestrator) releaseInstanceRun(ctx context.Context, m store.RunPoolOwnership, record *artifact.CaptureRecord) error {
+	if !record.RuntimeRetired {
+		return errRetirementPending
+	}
+	return o.releaseInstanceRunWhenReady(ctx, m, record, false)
+}
+
+func (o *Orchestrator) releaseInstanceRunWhenReady(ctx context.Context, m store.RunPoolOwnership, record *artifact.CaptureRecord, fenced bool) error {
+	state, err := o.retirementResourceState()
+	if err != nil {
+		return err
+	}
+	if record.RuntimeClientID != "" {
+		if state == nil {
+			return errRetirementPending
+		}
+		account, found, err := state.ClientAccount(m.TaskID, record.RuntimeClientID)
+		if err != nil {
+			return err
+		}
+		if !found || account.Role != resource.RoleRuntime || account.Phase != resource.PhaseReleased {
+			return errRetirementPending
+		}
+	} else {
+		objects, err := holder.NewStore(filepath.Join(m.RetirementBaseDir, "checkpoint"))
+		if err != nil {
+			return err
+		}
+		object, err := objects.Read(record.MemoryID)
+		if err != nil {
+			return err
+		}
+		var frozen memorycheckpoint.FrozenObject
+		if err = json.Unmarshal(object.Origin.Descriptor, &frozen); err != nil {
+			return err
+		}
+		if err = frozen.Validate(); err != nil {
+			return err
+		}
+		alive, err := frozen.Producer.Alive()
+		if err != nil {
+			return err
+		}
+		if alive {
+			return errRetirementPending
+		}
+	}
+	if !fenced {
+		if err = o.fenceSandboxRunnerUnit(ctx, m.RunID); err != nil {
+			return err
+		}
+	}
+	return o.runs.forget(m.RunID)
+}
+
+// A producer can die after H becomes independent but before publishing its
+// execution fence. Confirm exact process death and fence that RunID before
+// advancing logical retirement. Content availability and CID settlement remain
+// separate: loss preserves the previous source through normal dead-run recovery.
+func (o *Orchestrator) recoverInstanceExecution(ctx context.Context, m store.RunPoolOwnership, record *artifact.CaptureRecord) (*artifact.CaptureRecord, error) {
+	if record.RuntimeRetired || record.Deleted {
+		return record, nil
+	}
+	directory := filepath.Join(m.RetirementBaseDir, "checkpoint")
+	frozen, object, err := memorycheckpoint.ReadObject(directory, record.MemoryID)
+	if err != nil {
+		return nil, err
+	}
+	alive, err := frozen.Producer.Alive()
+	if err != nil || alive {
+		return record, err
+	}
+	if err = o.fenceSandboxRunnerUnit(ctx, m.RunID); err != nil {
+		return record, errors.Join(errRetirementPending, err)
+	}
+	objects, err := holder.NewStore(directory)
+	if err != nil {
+		return nil, err
+	}
+	if err = objects.Update(object.ID, object.Owner, func(r *holder.Record) error {
+		r.ExecutionRetired = true
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	return o.readRunCapture(ctx, m)
 }

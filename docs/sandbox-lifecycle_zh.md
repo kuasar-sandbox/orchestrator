@@ -430,82 +430,46 @@ checkpoint，也不设置资源恢复责任。running 实例若仍有 `ResourceO
 
 ### Checkpoint 内存保存
 
-`checkpoint.mode=local`（tarstream）与 `bundle` 只选择保存格式，两者都支持 holder
-交接与后台保存。
+`checkpoint.mode=local`（tarstream）和 `bundle` 都支持独立 Holder 进程。
+受管内存 Checkpoint 提交不可变内容对象及 S/E 对，把已确认内存额度转给 Holder CID，
+并逻辑退役原 Runtime。只有持久 Split 和脱离原 runner 清理范围均完成后，Holder 才
+发布 ready。abstract socket 不需要保留 RunDir 中的文件，普通清理可删除旧 RunDir，
+Holder 继续本地化内容。
 
-启动时启用 checkpoint 支持的 runtime，在内存捕获指定实际 checkpoint ID 时，可以在
-冻结不可变内存、释放运行资源并完整删除普通 RunDir 后完成 Pause。原 `sandbox-ctl`
-作为仍有明确所有者的 memory holder 继续写出内存。临时 socket 位于规范化 RunDir
-父目录内独占创建的平级目录，名称包含短身份哈希及随机尾部。捕获记录绑定该目录的
-准确路径、dev/inode 和不可变身份 marker；holder 独立持有目录锁。清理仅删除自身
-socket、marker 和本代目录，不处理 RunDir 或任何父目录；替换目录、被占锁目录及
-未知内容均受保护。RunDir 父目录必须允许创建平级目录，创建失败在捕获提交前返回。
-保存期间 Resume 和 Export 使用同一个本地 Snapshot
-视图，文件完成后切换到文件。Resume 分配独立的可写内存；旧 holder 的内存只有在所有
-读者释放后才释放资源记账。
+Resume 和 export 使用统一内容 SDK：未完成内容通过 READ RPC 读取，完成内容使用
+普通本地 artifact reader。消费者不接收冻结来源 FD 或 RAM pin。Resume 使用独立的
+可写内存和新的 Runtime CID。文件完成与资源释放属于不同权威：内容记录保存完成/
+删除事实，节点 CID 账户存储在 BaseDir 之外持有余额及结算状态。
 
-资源控制器重启后，内存退役和删除继续保留待重试状态，直到完整恢复持久库存；仅创建或
-发布控制器 State 不代表已经就绪。恢复后的控制器持久结清记账之前，清理不能删除捕获
-证明。已结清的历史 receipt 不再占用源池内存，因此不要求旧源池继续存在于配置中；
-后继运行的预算仍由自己的有效 lease 和资源池负责。
+R0、H0 和后继 R1 可以在同 SID 下并存。R0 经认证执行 Split，在来源 pool 内原子地
+把 R0 内存设为零，把其已确认额度转给 H0。H0 不占 CPU、cache 或 VM slot。
+R1 独立准入，不接管、退款或吸收 H0。后续每次 Pause 只转移本 Runtime 的余额。
+旧 Release/StateSync 不能覆盖 R1。参见[客户端实例](node-resource_zh.md#client-instances)。
 
-物理 RAM 释放与文件可用性是独立持久事实。holder 在同一条 SCM_RIGHTS 消息中传递
-只读 memfd 和 RAM 生命周期 pin，覆盖已经接收及仍在 socket 队列中的 FD。读者先
-结束 RAM FD/映射，再关闭 pin；文件型 GC pin 与资源 ACK 重试不能延长 RAM 占有。
-正常完成和异常恢复均须对记录绑定的原 RAM pin inode 取得排他锁，才发布
-`RAMReleased`。异常恢复还须取得稳定 record writer 锁、确认准确 PID/start-time 已退出，
-发布 `RAMReleased` 还须确认 `Committed` 与 `RuntimeRetired`。未提交的准备记录在
-同样证明下只能发布 `Aborted`；host 保留准确清理所有权直到独立 holder 目录删除，
-再清除准备 intent 并沿既有 run-end 流程清理普通执行。准备回滚本身不释放普通 B，
-也不证明 VM 已退役。host 与资源控制器共用同一非阻塞证明；进程死亡、socket 消失
-或看似完整的 payload 都不能单独证明释放。
-有效捕获记录（包括 Aborted intent）及其稳定 writer/RAM 锁 inode 随 BaseDir 保留到
-终端删除，current-memory locator 前移不会隐藏尚待资源 receipt 结算的准确证明。
-Aborted 准备后的每次重试使用独立 memoryID、递增 epoch、JSON 和绑定 nonce 的 RAM pin；
-同一逻辑 checkpoint 的尝试共用稳定准备 writer 锁。
-这些元数据保留不延长无引用 payload 的生命周期；数据文件仍按普通引用图执行 GC。
+原 Runtime 独立等待 VMM 退出、释放私有映射并结束 R0，不等待 H0 本地化。
+H0 等待自身 I/O 和读者排空后结束内容服务，再等待来源清理，最后由普通 CID Release
+释放固定额度。若 H0 先死亡，账户保留额度到 R0 结束。provider 死亡且没有已提交
+本地输出时，该来源不可用，不推断文件完成。只有准确的 pausing 运行可在退役确认后
+收敛为 dead；已 paused 的记录及运行中的后继保留业务状态，完整历史来源仍可使用。
 
-producer 未发布 `FileReady` 即退出时，已有 RAM 读者继续占有原额度；最后一个 pin
-关闭后，恢复发布 `RAMReleased` 并结清原池准确 R，即使对应内存快照已经丢失。
-恢复不补造 `FileReady`，也不把该捕获标记为主动 Discarded。仅准确旧运行仍处于
-`pausing` 时收敛为 `dead`，保留 BaseDir 与原历史来源；已 paused 或正在运行的后继
-不改变业务状态。选择丢失来源恢复或导出会明确失败。未知身份、原 proof 缺失/被替换
-或运行退役尚未确认时，保留责任及诊断，由既有准确 fence 后的删除/Reset 流程处理。
+协调器重启后，清理等待完整持久账户与进程 inventory。旧 token 或未知 CID 不能确认
+Release。客户端重新注册同一身份并重试原 Release；不能把 retiring R0 重新 Admit
+或安装成新的活动预算。恢复保留 H0 固定额度和 retiring R0 余额；活动 Runtime 则
+先按 Capacity 保守计费，再由自己的 StateSync 收敛。记录损坏、进程或 cgroup 身份
+不确定时保留诊断和责任。
 
-终态清理先 fence 准确当前运行、清理网络并完整删除其 RunDir，再等待历史运行的 RAM
-或目录责任；当前运行本身仍是持 RAM 的 holder 时，原 exact-run fence 保护仍然生效。
-硬删除在 BaseDir 删除前继续执行原有全代际 fence 与读者证明。R 持久结清且旧 unit
-已 fence 后，独立 holder 目录清理错误只保留重试所有权，不重新计 R，也不阻塞控制器
-启动。捕获 JSON、原证明及未结清资源的错误保持原有失败语义。启动时 accepted-running/dead
-路径仅对已识别的退役/保存 pending 使用既有 worker 延期，不用宽泛 pending 分类
-吞掉损坏记录。恢复库存还包含已经准入、尚未规范化的 live handoff 候选。
-对 capture 根本未启动的 intent，只有准确 fence、取得稳定准备锁并复查没有 capture/R
-之后才清除；保留 BaseDir 和原 ResumeSource。
+公开 Checkpoint 删除立即释放名称及名额，已打开视图和后代继续保护内容。终态删除
+先停止准确 Runtime 实例，再根据完整来源图清理无引用 Holder 任务；等待 I/O 前释放
+发布锁。BaseDir 删除要求所有相关 CID 账户结清且读者保护解除。清理失败保留持久
+重试 owner，不重新建立资源额度，也不静默丢失待完成责任。
 
-同一 SID 可以同时存在多个 holder，新的暂停不等待旧 RAM 释放，Bundle 与 tarstream
-行为一致。已移除的 Pause 输入 `noWaitForPreviousMemorySave`（含
-`NoWaitForPreviousMemorySave`）返回 HTTP 400，即使值为 false 或 null。恢复从权威节点库存接管该 SID 所有未
-结清额度，与所选 checkpoint 或分支无关：Q = B + ΣRi。每份 Ri 按准确 capture 只计
-一次并留在原 SourcePool，新 B/cache 由目标池准入。ReservationMemory、balloon、
-StateSync、Guest Capacity 和 startup 仍只表示本代 B，下一轮也只把 B 转为新 Ri。
-名称删除或 FileReady 不直接减账，准确 RAMReleased 证明持久结算后才扣除对应 Ri。
-旧捕获丢失不阻止从完整来源恢复的后继再次暂停，但剩余 RAM 仍须凭释放证明结算。
-
-receipt v2 将 SID 账户头的 holding/adopting/active 与各捕获的
-prepared/held/settled 分开。`checkpoint_memory_handoff_v2` 使用定长 account ID/
-revision 和 handoff 身份，不把全集塞进 64 KiB 帧。首次受理先准入并计入 B/cache，
-再持久化候选 intent；重放固定原合同，不因 Ri 乱序结清或 revision 推进而变化。
-准入失败保留旧 R，恢复失败仅释放本次 B，最后一份 R 结清不能清空待完成候选。
-重启库存覆盖所有 holder 的来源 lease、进程和 cgroup；已 settled 身份仍可被发现时
-保留零额度防重认记录，空账户头随 SID 终态清理。每代 Abort/Release 按准确 capture/
-operation 判断，只有终端删除检查全部 R。CaptureState lifecycle version 2 与资源
-能力须配套，旧端不能部分接管集合。
-
-所有托管 Pause 都调用 checkpoint create。内存捕获要求当前 Conductor、node-ctl
-父进程、sandboxer runtime 以及启用的资源控制器明确支持完整保留生命周期。
-不支持或未知能力时拒绝捕获，不同步降级。后继 runtime 接管已有保存责任后才进入
-running。回退配套 host 组件前须完成全部保存；不认识本地 checkpoint 描述符的旧
-reader 需从已发布的普通 S/E 恢复，仅等待 payload 文件完成不足以兼容。
+已删除的 Pause 输入 `noWaitForPreviousMemorySave` 和
+`NoWaitForPreviousMemorySave` 均返回 HTTP 400，包括 false 或 null。所有受管 Pause
+捕获仍使用 Checkpoint 创建。内存捕获要求配套 SDK、sandbox-ctl、node-ctl 支持
+`client_instances_v1` 和匹配生命周期合同；不支持时明确报错，不回退同步捕获。
+成套升级前排空旧活动 Runtime、retained 账本和来源 FD 会话；启动拒绝剩余旧活动
+责任。旧已完成文件可直接读取，不重新转储。降级到不理解本机描述的 reader 前，
+先发布普通可移植 S/E。
 
 `ifIdleSince` 可为 `ifIdle=true` 增加持续空闲时间阈值。格式为带时区的
 RFC 3339 时间，保留亚秒精度；缺省/null 保持原行为。未指定 `ifIdle=true`、
@@ -596,11 +560,12 @@ checkpoint create 返回生产者的实际身份：`--snapshot=true --json` 返�
 
 Pause 不等待其他 holder 的后台保存。它依次完成协议能力与请求/配额
 校验、在线 Proxy 握手、运行实例捕获，以及精确 RunID 的来源/paused 原子提交。
-非内存 checkpoint 在提交后 Stop/Reset 旧 runner；内存 checkpoint 同时提交 holder 角色，
-等待旧父进程停止并 join metrics 采样、将最终 usage 读入私有值并确认退役，保留
-holder unit 及其分代目录。两条路径随后都 detach 精确网络、尝试选择性清理 checkpoint，
-清除普通 RunDir 所有权并发布 paused。内存读者的 pin 仅延期垃圾回收，不延迟普通运行
-资源清理。holder 的 payload 写入和最终 RAM 释放继续后台完成。
+非内存 checkpoint 在提交后 Stop/Reset 旧 runner；内存捕获启动独立 H，完成持久 Split
+和实际 detach，再等待旧父进程停止并 join metrics、读取最终 usage 并确认逻辑退役。
+R0 独立清理自己的 VM、unit、进程和分代目录；H0 仅保留自己的服务与冻结内容。
+两条路径随后都 detach 精确网络、尝试选择性清理 checkpoint，清除普通 RunDir 所有权并
+发布 paused。内容读者保护延期垃圾回收，不延迟 R0 清理。H0 独立本地化内容，
+只有 H0 与 R0 都结束后才结清 H0 额度。
 
 非空 RunID/port/RunDir 表示运行资源清理仍未完成；成功释放后才以 exact CAS 清对应
 字段。失败阻止新的 Resume/Wake/Exec 接管，并由 admission 或重启恢复重试。
@@ -698,8 +663,9 @@ Pause 成功不代表节点启动时已经完成该路径检查。外部发布�
 新来源已提交后，即使清理失败，Pause 仍成功。内存读者持有 pin 时，SDK 在修改别名或删除
 任何内容之前返回 `artifact.ErrCheckpointMemoryReadersBusy`。普通清理中，
 `node-ctl checkpoint-cleanup` 仅在这个结果且 storage Close 成功时返回内部延期退出码 80。
-owner 延期垃圾回收并完成普通 paused 收尾，无需等待内存保存。RAM 结清且 runner fence
-完成后，holder run-end worker 释放旧 run ownership，并调度既有 SID paused-cleanup worker。
+owner 延期垃圾回收并完成普通 paused 收尾，无需等待内存保存。准确 R0 清理和 runner
+fence 完成后，run-end worker 释放旧 run ownership，并调度既有 SID paused-cleanup
+worker。Holder 内容完成独立决定内容何时可回收。
 当前 paused 行承担剩余 BaseDir GC 责任，RunDir 已清空及重启后也可重试。读者 pin、来源
 fence 冲突和 I/O 错误保留此 worker 的重试责任，不延长 RAM 计费或重新建立运行所有权。
 每次重试都在 SID lifecycle lock 下读取当前来源；运行中的继任者跳过，已暂停的继任者

@@ -794,17 +794,17 @@ These reads work in static/dynamic mode with usage or telemetry disabled. They d
 
 ### Inventory and controller restart
 
-Lifecycle leases retain sandbox identity, Capacity, headroom, cold-start headroom, cgroup identity and feature information. At startup, inventory scans leases, managed pidfiles and configured cgroup roots:
+Lifecycle leases retain CID, role, sandbox identity, Capacity, headroom, cold-start headroom, process/cgroup identity and feature information. At startup, inventory scans leases, managed pidfiles and configured cgroup roots:
 
 Before this inventory, Conductor restores durable logical/resource-pool identities,
 worker slots and declared-capacity claims. Inventory then charges the appropriate
 runtime pool; ambiguous or unknown managed consumers cannot be treated as free.
 The full compatibility rules are in [pool recovery](#pool-compatibility-and-recovery).
 
-1. Provisionally charge known leases at Capacity.
-2. Charge live cgroups with incomplete identity at a provable conservative upper bound.
-3. Receive StateSync when each sandbox reconnects.
-4. Within one State critical section, remove provisional charge and insert the reported NodeReservation.
+1. Restore fixed Holder and retiring Runtime balances from the durable SID account.
+2. Provisionally charge active Runtime leases at Capacity; charge incomplete live identities at a provable conservative upper bound.
+3. Register each exact CID again. Only active Runtimes send their safe StateSync baseline.
+4. Atomically replace that Runtime's provisional charge. Reconcile ended H/R identities without changing a successor CID.
 
 The controller does not read the old persistent state schema or reconstruct guest Budget from memory.current. Read-only recovery checks include cgroup.events, cgroup.procs, process cgroup identity and memory.max; these establish liveness/conservative accounting, not a second guest-memory controller.
 
@@ -826,8 +826,10 @@ to release a live consumer's charge. The sweeper retains the reservation while a
 connection is live or inventory finds a locked lease/managed pidfile or populated
 cgroup. Non-disappearance inspection errors also retain the charge conservatively.
 Only an expired startup or stale disconnected heartbeat whose consumer is gone
-can be swept. Confirmed Release and eligible cleanup remove indices and aggregate
-charge atomically by reservation identity/token. Unknown or provisional
+can be swept. Confirmed Release and eligible cleanup settle the exact CID under
+its authenticated session. An ended Holder retains its fixed quota until its
+source Runtime has also ended; zero-charge tombstones preserve replay identity.
+Unknown or provisional
 reservations cannot use ordinary growth transactions.
 
 <a id="resource-model"></a>
@@ -926,7 +928,7 @@ guarantee when capacity, available grants or control-loop response time are insu
 - Only the sandbox initiates growth; the node accounts for a grant before returning it.
 - Only the sandbox submits shrink, after balloon current converges and memory.high is handled in the required order.
 - `Settled` is a lifecycle fact; it does not derive or rewrite reservation from memory.current.
-- Controller restart provisionally charges Capacity, then atomically replaces that charge after StateSync.
+- Controller restart provisionally charges active Runtimes at Capacity, then replaces their charge after StateSync; fixed Holder and retiring Runtime balances recover from the SID account.
 - Stale heartbeats, host charge and node administrative commands cannot alter an individual sandbox's reservation.
 
 <a id="pool"></a>
@@ -1049,6 +1051,85 @@ Partial grants are allowed. Sandboxer accumulates reservation first and deflates
 
 Shrink uses the same message with RequestedDelta=0. After local balloon inflation, current convergence and ordered memory.high adjustment, the sandbox submits a smaller absolute baseline to release reservation. The node neither polls CH nor decides whether shrink has completed.
 
+<a id="client-instances"></a>
+
+## Runtime and Holder client instances
+
+SID identifies the business sandbox; CID identifies one resource client instance.
+The primary reservation, token, connection and lease indexes use CID. SID is a
+secondary grouping key, so R0, H0 and a newly admitted R1 can coexist without
+overwriting one another. Runtime/Holder peers require `client_instances_v1`.
+The resource feature group on a memory Holder is all-or-none, and Live Holders
+do not receive frozen-memory quota.
+
+| Instance | Admission and balance | Completion |
+| --- | --- | --- |
+| R0, active Runtime | Ordinary pool placement and current confirmed memory quota Q | Authenticated Split fixes the current Q, sets memory to zero and phase to retiring |
+| H0, pending Holder | Register includes expected source R0 and its immutable lease; no quota before Split | Split gives fixed Q in R0's pool; CPU, cache and VM slots are zero |
+| R1, successor Runtime | Independent ordinary admission, possibly to another pool | Its own budget, StateSync and Release affect only R1 |
+| H0, content ended | Q remains while source R0 physical cleanup is pending | Ordinary CID Release/inventory ends H0; Q becomes zero only once R0 has ended too |
+
+Only R0's authenticated connection authorizes Split(R0,H0,revision). H0 cannot
+spend a source balance merely by naming R0, and never receives R0's token.
+H0 is the sole idempotency key. Identical replay returns the durable transaction;
+changed source/revision or reuse with a conflicting identity fails.
+The current live confirmed Q is read inside the transaction, never estimated
+from memfd length, resident pages or dirty bytes. Active runtime adjustments do
+not require a new fsync on every hot-path budget message.
+
+The coordinator stores one atomic account document per SID under its
+`<resource-socket>.accounts` directory. Split and dependent-end settlement replace
+that document through the existing write/fsync/rename/directory-sync contract.
+It lives outside checkpoint/BaseDir, and commits before acknowledgment.
+An uncertain acknowledgment is resolved by replay, not compensating refunds.
+Replay completes persistence and reconciles R/H, the runtime index and pool
+aggregates before ACK; it cannot reactivate an ended Holder. Unreadable results
+return `resource_retry`. Both `split_not_committed` and `holder_pending` follow
+replay lookup and establish that this target has no committed Split; the latter
+means no available pending target. An unknown error never authorizes terminating
+the inherited Holder.
+Released identities remain as zero-charge tombstones for replay and inventory.
+
+Pending Holder registration follows the same persistence-before-ACK boundary.
+If rename succeeds but directory sync fails, its zero-balance inventory entry
+remains available to the ordinary death sweeper while R0 keeps its charge.
+The initial registration and its replay return `resource_retry` for that visible
+but unconfirmed write. The original process retains its lease and retries with
+backoff, including when reconnecting from WaitSplit. Identity conflicts remain
+terminal; a new process cannot reuse the old CID. An authenticated retry completes
+persistence and restores the exact pending account without restarting the controller. A concurrently committed Split is
+reconciled for both R0 and H0; registration never adds H0 on top of R0 or restores
+a successor Runtime from an older account snapshot.
+
+Before Split the child remains covered by R0's actual cleanup scope. After Split
+the ledger owns H0's charge; the child must actually detach before publishing
+ready. Content completion does not release the account. R0 cleanup proceeds
+independently while H0 remains alive. H0 death first retains its fixed Q; R0 end
+clears the dependency and releases an already-ended H0 exactly once.
+
+After restart, fixed H0 and retiring R0 balances are restored exactly. Active
+Runtime discovery provisionally charges Capacity, not an older smaller durable
+budget, until the exact Runtime's StateSync converges. This provisional balance
+cannot authorize a first Split, even if its synthetic revision matches the
+frozen request. Retiring R0 retains its cache charge until physical cleanup;
+cache is never transferred to H0. Every unsettled account retains its original
+pool, including in a single-pool configuration; a removed pool rejects recovery
+with the pool and CID in the diagnostic.
+
+If R0 dies before publishing its execution-retired marker, recovery proves
+exact producer death and fences that RunID before advancing logical retirement.
+A surviving source can complete pause; a lost source ends that run while keeping
+the previous usable version. Physical account settlement remains independent. Unknown/stale tokens and
+unknown CIDs do not receive successful Release. A reconnect registers the same
+CID/role/process/lease, obtains a fresh session token and replays the original
+Release; it must not Admit a retiring R0 or load its old active StateSync.
+Session tokens authorize a connection and are not persisted in content records.
+
+Drain legacy active runtime leases, retained accounts and source-FD sessions,
+then upgrade SDK, sandbox-ctl and node-ctl together. Remaining legacy active
+responsibilities reject startup; they are not imported as new CID balances.
+Legacy completed content remains ordinary read-only artifact input.
+
 <a id="controller-protocol"></a>
 
 ## Reservation protocol
@@ -1057,7 +1138,7 @@ Shrink uses the same message with RequestedDelta=0. After local balloon inflatio
 
 ### Transport and authentication
 
-Sandboxer `pkg/resource` defines length-prefixed JSON over Unix sockets. Each sandbox uses a persistent connection and token. Controller restart/reconnect rebuilds sessions with lifecycle leases, SO_PEERCRED, managed pidfile/cgroup identity and StateSync.
+Sandboxer `pkg/resource` defines length-prefixed JSON over Unix sockets. Each CID uses its own persistent connection and session token. Controller restart/reconnect registers that same CID using its role, lifecycle lease, SO_PEERCRED and exact process/cgroup identity. Active Runtimes then StateSync; retiring Runtimes and Holders retain their durable phase and balance.
 
 <a id="current-messages"></a>
 
@@ -1065,13 +1146,15 @@ Sandboxer `pkg/resource` defines length-prefixed JSON over Unix sockets. Each sa
 
 | Message | Direction | Node action |
 |---|---|---|
-| Admit | Sandbox → node. | Admit the full initial reservation. |
+| Admit | Runtime → node. | Admit a new CID with its full initial reservation. |
+| Register | Runtime/Holder → node. | Authenticate the same CID and obtain a new session; H registers its expected source R. |
+| Split | Runtime → node. | Atomically transfer its current memory quota to the registered H CID in the same pool. |
 | Settled | Sandbox → node. | Change lifecycle stage only. |
 | RequestBudget | Sandbox → node. | Reconcile absolute baseline and optionally grant growth. |
 | OOMReport | Sandbox → node. | Count diagnostics; no direct reservation change. |
 | Heartbeat | Sandbox → node. | Record liveness/host charge and echo reservation. |
 | StateSync | Sandbox → node. | Replace provisional state with the sandbox's safe absolute baseline. |
-| Release | Sandbox → node. | Delete reservation and aggregate charge. |
+| Release | Runtime/Holder → node. | End the exact authenticated CID; H quota settles only after both H and source R end. |
 | AdminDrain/Status/List | Admin → node. | Admission drain and observation. |
 
 There are no node-to-sandbox balloon/cgroup commands or administrative grant/reclaim operations.

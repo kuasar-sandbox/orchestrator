@@ -14,7 +14,11 @@ import (
 func TestServerCoordinatedCacheWireAndCompletion(t *testing.T) {
 	s := makeState(1<<30, 0)
 	c, _ := newReclaimTestCoordinator(s)
-	r := admitReclaimTest(t, c, "", "wire", 32<<20)
+	cid, err := resource.NewClientID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := admitReclaimTest(t, c, "", "wire", 32<<20, cid)
 	a := NewAdmissionController(AdmissionPolicy{Rate: 100, Burst: 100})
 	a.SetWiring(s, nil, func(*PendingAdmit) (*Message, error) { return nil, nil })
 	server := &Server{State: s, Admission: a, Allocator: allocatorCacheTest(), Logf: t.Logf}
@@ -22,13 +26,14 @@ func TestServerCoordinatedCacheWireAndCompletion(t *testing.T) {
 	clientConn, serverConn := net.Pipe()
 	t.Cleanup(func() { clientConn.Close(); serverConn.Close() })
 	s.mu.Lock()
-	s.bySID[r.spec.SandboxID].Conn = serverConn
+	s.byCID[r.spec.ClientID].Conn = serverConn
 	s.mu.Unlock()
 	done := make(chan struct{})
 	go func() { defer close(done); server.serveConn(context.Background(), serverConn, r.spec.PeerPID) }()
 	roundTrip := func(req *Message) *Message {
 		t.Helper()
 		req.Token = r.token
+		req.ClientID, req.SandboxID = r.spec.ClientID, r.spec.SandboxID
 		if err := clientConn.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
 			t.Fatal(err)
 		}

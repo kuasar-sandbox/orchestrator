@@ -51,7 +51,17 @@ func reservationForTest(t *testing.T, state *State, sid string) Reservation {
 	t.Helper()
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	r := state.bySID[sid]
+	r := state.byCID[sid]
+	if r == nil {
+		for _, candidate := range state.byCID {
+			if candidate.SandboxID == sid {
+				if r != nil {
+					t.Fatalf("ambiguous SID %q; use CID", sid)
+				}
+				r = candidate
+			}
+		}
+	}
 	if r == nil {
 		t.Fatalf("reservation %q not found", sid)
 	}
@@ -73,7 +83,17 @@ func mutateReservationForTest(t *testing.T, state *State, sid string, fn func(*R
 	t.Helper()
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	r := state.bySID[sid]
+	r := state.byCID[sid]
+	if r == nil {
+		for _, candidate := range state.byCID {
+			if candidate.SandboxID == sid {
+				if r != nil {
+					t.Fatalf("ambiguous SID %q; use CID", sid)
+				}
+				r = candidate
+			}
+		}
+	}
 	if r == nil {
 		t.Fatalf("reservation %q not found", sid)
 	}

@@ -63,6 +63,7 @@ execute_state_remove_work() { # expected private ownership record
     execute_state_load || return 1
     [ "$EXECUTE_STATE_RECORD" = "$1" ] \
         || { echo "execute recovery state no longer belongs to this run" >&2; return 1; }
+    python3 -B "$(dirname "${BASH_SOURCE[0]}")/holder_cleanup.py" "$EXECUTE_STATE_WORK" || return 1
     rm -rf -- "$EXECUTE_STATE_WORK" || return 1
     if [ "$EXECUTE_STATE_VERSION" = v2 ] && [ "$EXECUTE_STATE_WORK" != "/tmp/$EXECUTE_STATE_RUN_KEY" ]; then
         rm -rf -- "/tmp/$EXECUTE_STATE_RUN_KEY" || return 1

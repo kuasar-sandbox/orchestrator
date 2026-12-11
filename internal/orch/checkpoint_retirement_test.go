@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kuasar-sandbox/orchestrator/internal/api"
 	"github.com/kuasar-sandbox/orchestrator/internal/configsock"
 	"github.com/kuasar-sandbox/orchestrator/internal/store"
 	"github.com/kuasar-sandbox/orchestrator/internal/types"
@@ -164,7 +163,7 @@ func TestParentAckDoesNotNeedSIDLockOrFenceHolder(t *testing.T) {
 	f := pendingPauseFixture(t)
 	stopRetirementWorkers(t, f.o)
 	m := retiredTestOwnership(t, f)
-	testCaptureRecord(t, f, m)
+	testUnifiedCapture(t, f, m)
 	session, ok, err := f.o.RegisterRunSessionFeatures(context.Background(), runKindSandbox, f.sb.RunID, []string{configsock.FeatureCheckpointHolderRetirementV1})
 	if err != nil || !ok {
 		t.Fatal(err)
@@ -215,7 +214,7 @@ func TestCaptureEOFAfterCommitRecoversSourceAndAtomicRole(t *testing.T) {
 	if err := f.o.st.SaveRunPoolOwnership(context.Background(), m); err != nil {
 		t.Fatal(err)
 	}
-	testCaptureRecord(t, f, m)
+	testUnifiedCapture(t, f, m)
 	f.sb.State = types.StatePausing
 	if changed, err := f.o.st.SetPausing(context.Background(), f.sb.ID, f.sb.RunID, true); err != nil || !changed {
 		t.Fatalf("prepare pause = %v %v", changed, err)
@@ -243,12 +242,12 @@ func TestCaptureUnknownEOFAndDeleteDoNotDiscardFrozenOwner(t *testing.T) {
 	if _, err := f.o.recoverCaptureOutcome(context.Background(), f.sb, permit, types.ResumeSource{}, io.EOF); !errors.Is(err, errCaptureOutcomePending) {
 		t.Fatalf("unknown EOF = %v", err)
 	}
-	testCaptureRecord(t, f, m)
-	if err := f.o.cleanupSandboxTerminalOwnership(context.Background(), f.sb); !errors.Is(err, api.ErrPreviousMemorySavePending) {
+	testUnifiedCapture(t, f, m)
+	if err := f.o.cleanupSandboxTerminalOwnership(context.Background(), f.sb); !errors.Is(err, errRetirementPending) {
 		t.Fatalf("ordinary terminal cleanup while RAM pending = %v", err)
 	}
-	if _, stops := f.lc.stopSnapshot(); stops != 0 {
-		t.Fatal("pending delete killed frozen owner")
+	if _, stops := f.lc.stopSnapshot(); stops != 1 {
+		t.Fatal("terminal cleanup did not fence retired R")
 	}
 	if _, err := os.Stat(f.sb.BaseDir); err != nil {
 		t.Fatal("pending delete removed checkpoint source")
@@ -289,7 +288,7 @@ func TestRetirementRecoveryFinishesPausedTransactionWithoutStoppingHolder(t *tes
 	if err := f.o.saveRunOwnership(context.Background(), m); err != nil {
 		t.Fatal(err)
 	}
-	testCaptureRecord(t, f, m)
+	testUnifiedCapture(t, f, m)
 	if changed, err := f.o.st.SetPausing(context.Background(), f.sb.ID, f.sb.RunID, true); err != nil || !changed {
 		t.Fatalf("prepare = %v %v", changed, err)
 	}
@@ -309,16 +308,16 @@ func TestRetirementRecoveryFinishesPausedTransactionWithoutStoppingHolder(t *tes
 	}
 }
 
-func TestOrdinaryFenceCannotKillPendingHolder(t *testing.T) {
+func TestOrdinaryFenceCanStopRetiredRuntimeWithIndependentHolder(t *testing.T) {
 	f := pendingPauseFixture(t)
 	stopRetirementWorkers(t, f.o)
 	m := retiredTestOwnership(t, f)
-	testCaptureRecord(t, f, m)
-	if err := f.o.fenceSandboxRunner(context.Background(), m.RunID); !errors.Is(err, api.ErrPreviousMemorySavePending) {
+	testUnifiedCapture(t, f, m)
+	if err := f.o.fenceSandboxRunner(context.Background(), m.RunID); err != nil {
 		t.Fatalf("ordinary fence = %v", err)
 	}
-	if _, stops := f.lc.stopSnapshot(); stops != 0 {
-		t.Fatal("ordinary fence stopped holder")
+	if _, stops := f.lc.stopSnapshot(); stops != 1 {
+		t.Fatal("ordinary fence did not stop the old Runtime")
 	}
 }
 
@@ -355,7 +354,9 @@ func TestHardDeleteRequiresReaderProofBeforeDiscardingCapture(t *testing.T) {
 	f := pendingPauseFixture(t)
 	stopRetirementWorkers(t, f.o)
 	m := retiredTestOwnership(t, f)
-	w := testCaptureRecord(t, f, m)
+	w := testCaptureRecord(t, f, m, func(r *memorycheckpoint.CaptureRecord) {
+		r.FileReady, r.RAMReleased, r.PayloadRef = true, true, "payload.memory"
+	})
 	if err := w.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -413,7 +414,7 @@ func TestCommittedCaptureRetirementTimeoutRetainsForwardRecovery(t *testing.T) {
 	if err := f.o.saveRunOwnership(context.Background(), m); err != nil {
 		t.Fatal(err)
 	}
-	w := testCaptureRecord(t, f, m, func(r *memorycheckpoint.CaptureRecord) { r.RuntimeRetired = false })
+	w := testUnifiedCapture(t, f, m, func(r *memorycheckpoint.CaptureRecord) { r.RuntimeRetired = false })
 	if changed, err := f.o.st.SetPausing(context.Background(), f.sb.ID, f.sb.RunID, true); err != nil || !changed {
 		t.Fatalf("prepare = %v %v", changed, err)
 	}

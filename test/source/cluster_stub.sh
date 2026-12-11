@@ -747,7 +747,11 @@ router_port, node_port, group, admin, stable_sid, node_sid = sys.argv[1:]
 def observations():
     commands = json.load(urllib.request.urlopen(admin + "/v1/commands", timeout=2)) or []
     hits = json.load(urllib.request.urlopen(admin + "/v1/data-hits", timeout=2)) or []
-    return len(commands), len(hits)
+    # Registry group reconciliation runs independently of these CONNECTs.
+    # Count every lifecycle command and data hit, excluding only its background
+    # group configuration get/put traffic. Never print credential-bearing rows.
+    lifecycle = [command for command in commands if command.get("kind") not in ("group_get", "group_put")]
+    return len(lifecycle), len(hits)
 
 def rejected_connect(port, sandbox_id, include_cluster):
     headers = [
@@ -775,7 +779,7 @@ before = observations()
 rejected_connect(router_port, stable_sid, True)
 rejected_connect(node_port, node_sid, False)
 after = observations()
-assert after == before, "stub assertion failed: after == before"
+assert after == before, "invalid KAT changed lifecycle/data counts"
 PY
 
 step "checking conditioned service=exec ctl admission and denial"

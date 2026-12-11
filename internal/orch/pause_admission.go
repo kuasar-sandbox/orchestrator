@@ -154,7 +154,9 @@ func (o *Orchestrator) retainedMemoryPending(ctx context.Context, sid string) (b
 		return true, err
 	}
 	if state != nil {
-		if _, ok := state.RetainedMemory(sid); ok {
+		if pending, err := state.UnsettledClients(sid); err != nil {
+			return true, err
+		} else if pending {
 			return true, nil
 		}
 	}

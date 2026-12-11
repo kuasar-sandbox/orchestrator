@@ -2,6 +2,7 @@ package nodectl
 
 import (
 	"fmt"
+	"github.com/kuasar-sandbox/sandboxer/pkg/resource"
 	"net"
 	"strings"
 	"testing"
@@ -218,5 +219,27 @@ func TestHeartbeat_ReturnsAllocatable(t *testing.T) {
 	}
 	if got := reservationForTest(t, srv.State, "sb-hb").ReservationMemory; got != 256<<20 {
 		t.Fatalf("heartbeat rewrote reservation to %d", got)
+	}
+}
+
+func TestAdminListPaginatesMultipleInstancesOfSameSandbox(t *testing.T) {
+	srv, c, cleanup := startTestServer(t, 8<<30)
+	defer cleanup()
+	const count = DefaultAdminListPageSize + 17
+	for n := count; n > 0; n-- {
+		installReservationForTest(t, srv.State, Reservation{ClientID: fmt.Sprintf("%032x", n), SandboxID: "same-sandbox", Role: resource.RoleHolder, Phase: resource.PhaseActive,
+			Capacity: Resources{MemoryBytes: 1 << 20}, ConfiguredAllocatable: Resources{MemoryBytes: 1 << 20}, ReservationMemory: 1 << 20, Stage: StageSettled, RecoverySource: RecoveryAdmit})
+	}
+	list, err := c.AdminList()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != count {
+		t.Fatalf("lost generations: %d, want %d", len(list), count)
+	}
+	for n, item := range list {
+		if item.ClientID != fmt.Sprintf("%032x", n+1) || item.SandboxID != "same-sandbox" || item.Role != resource.RoleHolder {
+			t.Fatalf("item %d: %+v", n, item)
+		}
 	}
 }

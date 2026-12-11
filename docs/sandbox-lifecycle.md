@@ -433,114 +433,64 @@ keeps the existing token shape.
 
 ### Checkpoint memory saving
 
-`checkpoint.mode=local` (tarstream) and `bundle` select saving formats. Both
-support holder handoff and background saving.
+Both `checkpoint.mode=local` (tarstream) and `bundle` support independent
+Holder processes. A managed memory checkpoint commits an immutable content object
+and S/E pair, transfers its confirmed memory quota to a Holder CID, and logically
+retires the original Runtime. The Holder publishes ready only after the durable
+Split and actual separation from the original runner's cleanup scope. Its abstract
+socket has no RunDir file to preserve. Normal cleanup may remove the old RunDir
+while the Holder continues to localize content.
 
-For a runtime started with checkpoint support, a memory capture with an actual
-checkpoint ID can complete Pause after freezing its immutable memory, releasing
-runtime resources and removing the complete ordinary RunDir. The existing
-`sandbox-ctl` remains an owned memory holder while it writes the payload. Its
-temporary socket lives in an exclusively created sibling of the canonical RunDir,
-with a short identity hash and random suffix. The capture record binds the exact
-directory path, device/inode and immutable identity marker; the holder owns that
-directory's lock independently of the ordinary runtime. Cleanup removes only its
-own socket, marker and directory, never the RunDir or an ancestor. A replaced or
-locked directory and unknown contents remain protected. Creating the sibling
-requires write permission on RunDir's parent and must succeed before capture commit.
-Resume and export use the same local Snapshot view while saving, then switch to
-the completed file. Resume allocates its own writable memory. The previous
-holder's memory remains accounted for until all readers have released it.
+Resume and export use the shared content SDK. Pending content is read by READ RPC;
+completed content uses the ordinary local artifact reader. No frozen source FD or
+RAM pin is sent to a consumer. Resume has independent writable memory and a fresh
+Runtime CID. File completion and resource release are separate authorities:
+content records hold completion/deletion facts, while the node's CID account store
+owns balances and settlement outside BaseDir.
 
-After a controller restart, memory retirement and deletion remain pending until
-the complete durable inventory has been recovered. Creating or publishing the
-controller's State does not establish readiness. Cleanup keeps the capture proof
-until the recovered controller has persisted settlement. A settled historical
-receipt has no remaining source-pool memory charge and does not require that old
-pool to remain configured; any successor budget still belongs to its own live
-lease and resource pool.
+R0, H0 and a successor R1 may coexist under one SID. R0's authenticated Split
+atomically changes R0 memory to zero and H0 memory to R0's confirmed quota, in the
+same source pool. H0 consumes no CPU, cache or VM slot. R1 is admitted independently;
+it does not adopt, refund or absorb H0. Each further Pause transfers only its own
+Runtime balance. Old Release/StateSync cannot overwrite R1. See
+[client instances](node-resource.md#client-instances).
 
-Physical RAM release and file availability are separate persistent facts. The
-holder transfers a read-only memfd and its RAM lifetime pin in one SCM_RIGHTS
-message, protecting queued descriptors as well as accepted readers. Readers close
-RAM FDs and mappings before their pin; file-only GC pins and resource ACK retries
-do not retain RAM. Normal completion and crash recovery require an exclusive lock
-on the original, record-bound RAM-pin inode before publishing `RAMReleased`.
-Recovery additionally checks the stable record writer and exact PID/start-time
-death. Publishing `RAMReleased` also requires `Committed` and `RuntimeRetired`.
-For an uncommitted preparation, the same proof can publish only `Aborted`.
-The host retains its exact cleanup owner until the independent holder directory
-is removed, then clears the prepared intent and uses ordinary run-end cleanup.
-Aborting this preparation does not itself release ordinary B or prove VM retirement.
-The host and resource controller share this nonblocking SDK proof. Neither a dead
-process, a missing socket, nor a complete-looking payload is sufficient alone.
-Valid capture records, including aborted intents, and their stable writer/RAM
-lock inodes remain until terminal BaseDir deletion. Advancing the current-memory
-locator cannot hide the exact proof still needed by a retained resource receipt.
-Each retry after an aborted preparation has its own memoryID, increasing epoch,
-JSON and nonce-bound RAM pin; the preparation writer lock is shared across
-attempts of the logical checkpoint.
-This metadata retention does not retain unreferenced payloads: their ordinary
-reference graph continues to determine data-file garbage collection.
+The original Runtime independently joins VMM exit, releases private mappings and
+ends R0. It never waits for H0 localization. H0 ends content service after its I/O
+and readers drain, then waits for source cleanup before its ordinary CID Release
+can remove the fixed quota. If H0 dies first, the account remains charged until R0
+has ended. If the provider dies without committed local output, that source is
+unavailable; no file completion is inferred. Only the exact pausing run may
+converge to dead after confirmed retirement. Already-paused rows and running
+successors preserve their business state, and intact historical sources remain
+usable.
 
-If the producer exits without `FileReady`, existing RAM readers retain their
-charge until they close. After the last pin disappears, recovery records
-`RAMReleased` and settles the exact source-pool R even though that snapshot is lost.
-It does not fabricate `FileReady` or mark the capture explicitly discarded. Only
-the exact old run still in `pausing` converges to `dead`, retaining BaseDir and its
-previous historical source. Already-paused rows and running successors keep their
-business state; selecting the lost source for restore/export fails explicitly.
-Unknown identity, missing/replaced proof or unconfirmed runtime retirement keeps
-the responsibility and diagnostic for existing fenced deletion/reset recovery.
+After controller restart, cleanup waits for complete durable account and process
+inventory. A stale token or unknown CID cannot acknowledge Release. The client
+registers the same identity again and retries the same Release; a retiring R0 is
+never re-admitted or installed as a fresh active budget. Recovery preserves fixed
+H0 and retiring R0 balances, while active Runtime recovery initially charges
+Capacity until its own StateSync. Malformed records and uncertain process or
+cgroup identity retain diagnostics and responsibility.
 
-Terminal cleanup fences the exact current run, clears its network and removes its
-RunDir before waiting for an older run's RAM or directory cleanup. The exact-run
-fence still protects a current holder that owns pending RAM. Hard deletion retains
-its original all-generation fencing and reader-proof requirements before BaseDir
-removal. Once R is durably settled and the old unit fenced, an independent holder
-directory cleanup error retains only retry ownership; it cannot recreate R or
-block controller startup. Capture JSON, original proof and unsettled-resource
-errors keep their existing failure semantics. Startup's accepted-running/dead
-paths defer only the identified retirement/save-pending conditions to existing
-workers; they never hide malformed records under a broad pending category.
-Startup inventories live admitted handoff candidates before the ledger is ready.
-An intent whose capture never started is cleared only after exact fencing, a
-stable preparation lock and a recheck that no capture/R exists; BaseDir and the
-previous ResumeSource remain available.
+Public checkpoint deletion releases the name/quota slot immediately, while open
+views and descendants continue to protect content. Terminal deletion first fences
+exact Runtime instances, then removes only unreferenced Holder tasks under the
+complete source graph. It releases publication locks before waiting for I/O.
+BaseDir removal requires all relevant CID accounts settled and reader guards
+clear. A failed cleanup keeps its durable retry owner and does not recreate a
+resource charge or silently erase a pending obligation.
 
-Multiple holders may coexist for one SID. A new Pause never waits for an older
-RAM release, for either Bundle or tarstream. The removed Pause input
-`noWaitForPreviousMemorySave`, including `NoWaitForPreviousMemorySave`, returns
-HTTP 400 even when its value is false or null. Restore adopts every unsettled SID obligation from the
-authoritative node inventory, independent of the chosen checkpoint or branch:
-Q = B + ΣRi. Each exact capture Ri is charged once in its original SourcePool;
-the target pool admits new B/cache. ReservationMemory, balloon, StateSync, Guest
-Capacity and startup still describe B only. The next freeze converts only B to
-another Ri. Name deletion or FileReady never reduces the ledger; exact durable
-RAMReleased settlement does. Historical loss does not block a successor restored
-from an intact source, but any remaining RAM still requires release proof.
-
-Receipt v2 separates the holding/adopting/active SID account header from its
-prepared/held/settled capture entries. `checkpoint_memory_handoff_v2` sends a
-fixed-size account ID/revision and handoff identity, not the collection in a
-64 KiB frame. First acceptance charges candidate B/cache before persisting its
-intent. Replay keeps that exact contract despite Ri settlement and revision
-changes. Admission failure preserves old R; failed restore releases only its B.
-Final Ri settlement cannot erase a pending candidate. Restart inventories every
-holder's source lease/process/cgroup; settled entries retain zero-charge identity
-while discovery could mistake them for active B. Empty headers retire at the SID
-terminal boundary. Per-generation Abort/Release matches the exact capture and
-operation; only terminal deletion checks all R. CaptureState lifecycle version 2
-and the resource capability must match; old peers cannot partially adopt a set.
-
-This is the existing checkpoint capture behavior, not an additional launch mode.
-All managed Pause captures use checkpoint creation. Memory capture requires
-positive retained-memory support from the current Conductor, node-ctl parent,
-sandboxer runtime and enabled resource controller. Unsupported or unknown
-capabilities reject capture; there is no synchronous fallback. A successor
-runtime adopts existing save obligations before becoming running. Finish every
-outstanding save before rolling back the paired host components. An older reader
-that does not understand local checkpoint descriptors needs an ordinary published
-S/E source; a completed payload alone does not make its descriptor compatible.
+The removed Pause inputs `noWaitForPreviousMemorySave` and
+`NoWaitForPreviousMemorySave` return HTTP 400, including false or null. All managed
+Pause captures still use checkpoint creation. Memory capture requires matching
+SDK, sandbox-ctl and node-ctl with `client_instances_v1` and the matching lifecycle
+contract; unsupported capability is an explicit error, with no synchronous
+fallback. Drain old active runtimes, retained ledgers and source-FD sessions before
+upgrading the components together. Startup rejects remaining legacy active
+responsibilities. Old completed files remain readable without redumping. Before
+downgrading to a reader that lacks the node-local descriptor, publish ordinary
+portable S/E.
 
 `ifIdleSince` optionally adds a continuous-idle threshold to `ifIdle=true`.
 Use an RFC 3339 timestamp with a timezone (subsecond precision is retained).
@@ -659,14 +609,15 @@ and its association. Capture failure never commits a partial pair.
 Pause checks current capture capability and request/quota before entering
 `pausing`, then completes the online Proxy handshake,
 captures the runtime and atomically commits the exact RunID's source and paused
-state. Non-memory checkpoint creation stops/resets the old runner. Memory checkpoint creation
-also commits its holder role and waits for the old parent to stop/join metrics,
-read its final usage into a private value and acknowledge retirement. It keeps the
-holder unit and its generation directory alive. Both paths detach the exact
+state. Non-memory checkpoint creation stops/resets the old runner. Memory capture
+starts an independent H, completes durable Split and actual detach, then waits for
+the old parent to stop/join metrics, read its final usage and acknowledge logical
+retirement. R0 independently cleans its VM, unit, process and generation directory;
+H0 keeps only its own service and frozen content. Both paths detach the exact
 network, attempt selective checkpoint cleanup and clear normal RunDir ownership
-before publishing paused. Memory-reader pins defer only garbage collection; they
-do not delay ordinary runtime cleanup. The holder's payload write and final RAM
-release continue later.
+before publishing paused. Content reader guards defer garbage collection without
+delaying R0 cleanup. H0 localizes content independently, and its quota is settled
+only after both H0 and R0 have ended.
 
 Remaining RunID/port/RunDir means runtime cleanup is pending. Exact CASes clear
 only successfully released ownership; failures block new Resume/Wake/Exec
@@ -793,9 +744,9 @@ the SDK return `artifact.ErrCheckpointMemoryReadersBusy` before modifying aliase
 or deleting anything. For ordinary cleanup, `node-ctl checkpoint-cleanup` maps only
 this result, with successful storage close, to its internal deferred exit code 80.
 The owner defers garbage collection and finishes ordinary paused cleanup without
-waiting for the memory save. After RAM settlement and runner fencing, the holder
-run-end worker releases the old run ownership and schedules the existing SID
-paused-cleanup worker. The current paused row owns the remaining BaseDir GC work,
+waiting for the memory save. After exact R0 cleanup and runner fencing, the
+run-end worker releases old run ownership and schedules the existing SID
+paused-cleanup worker. Holder completion independently permits content collection. The current paused row owns the remaining BaseDir GC work,
 including when RunDir is empty and after restart. Reader/source-fence contention
 and I/O failures keep this worker retrying; they do not retain RAM accounting or
 recreate runtime ownership. Each attempt selects the current source under the SID
