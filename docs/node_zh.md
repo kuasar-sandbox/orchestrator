@@ -842,6 +842,11 @@ controller 只处理它发起的 reservation 请求。
 节点要求 Linux 5.7+ 且 seccomp 允许 `clone3`;不满足时 sandbox 启动 fail closed,
 不回退到启动后迁移或共享 cgroup。
 
+直接子进程 `sandbox-ctl` 以非零状态退出或被信号终止时，runner 立即核对原有 `vmm/` 目录 FD 与当前 RunID。
+若该组仍有进程且没有子组，runner 在上报退出结果前向 `cgroup.kill` 写入 `1`，即使 VMM 已冻结也可终止它。
+收到 holder 退役请求本身不会触发此操作。身份校验失败、内核不支持 `cgroup.kill` 或写入失败时，
+runner 保留子进程原始退出结果，由 systemd 继续清理。
+
 `KillMode=control-group` 递归覆盖 `ctl/` 与 `vmm/`。Conductor 停止、重置 runner 单元并确认已停用后，
 检查该 RunID 的委托子树。单元已被 systemd 回收时也会检查残留目录。只有 `cgroup.events` 报告 `populated=0`
 才删除空目录；有进程、状态未知或删除失败时保留清理归属，供后续重试。任何委托、层次、controller 或 FD 校验失败均在
