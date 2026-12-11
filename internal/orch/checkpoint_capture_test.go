@@ -165,7 +165,13 @@ func splitNamedCheckpointArgs(t testing.TB, args []string) ([]string, uuid.UUID)
 
 func newCaptureCommandFixture(t *testing.T, mode string) (*Orchestrator, *types.Sandbox, string) {
 	t.Helper()
-	argsPath := installCheckpointSandboxCtl(t)
+	trace := installCaptureScript(t, installCheckpointSandboxCtl(t))
+	o := testOrchCfg(t, checkpointOrchestratorConfig(t, mode))
+	return o, &types.Sandbox{ID: "capture-test", BaseDir: t.TempDir()}, trace
+}
+
+func installCaptureScript(t *testing.T, argsPath string) string {
+	t.Helper()
 	trace := filepath.Join(filepath.Dir(argsPath), "capture")
 	t.Setenv("CAPTURE_TRACE", trace)
 	for _, key := range []string{"CAPTURE_FIRST_EXIT", "CAPTURE_FIRST_STDOUT", "CAPTURE_FIRST_STDERR", "CAPTURE_NEXT_EXIT", "CAPTURE_NEXT_STDOUT", "CAPTURE_NEXT_STDERR"} {
@@ -177,6 +183,8 @@ if [ -f "$CAPTURE_TRACE.count" ]; then read -r count < "$CAPTURE_TRACE.count"; f
 count=$((count + 1))
 printf '%s\n' "$count" > "$CAPTURE_TRACE.count"
 printf '%s\n' "$@" > "$CAPTURE_TRACE.$count"
+printf '%s' "$SANDBOX_CAPTURE_ATTEMPT_ID" > "$CAPTURE_TRACE.$count.attempt"
+printf '%s' "$SANDBOX_CHECKPOINT_RETIREMENT" > "$CAPTURE_TRACE.$count.retirement"
 if [ "$count" = 1 ]; then
   printf '%s\n' "$CAPTURE_FIRST_STDOUT"
   printf '%s\n' "$CAPTURE_FIRST_STDERR" >&2
@@ -189,8 +197,7 @@ exit "${CAPTURE_NEXT_EXIT:-0}"
 	if err := os.WriteFile(filepath.Join(filepath.Dir(argsPath), config.BinSandboxCtl), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	o := testOrchCfg(t, checkpointOrchestratorConfig(t, mode))
-	return o, &types.Sandbox{ID: "capture-test", BaseDir: t.TempDir()}, trace
+	return trace
 }
 
 func assertCaptureAttempts(t testing.TB, trace string, want int) {
@@ -206,4 +213,64 @@ func captureTestReport(kind types.CaptureKind) (string, types.ResumeSource) {
 		return fmt.Sprintf(`{"snapshotRef":%q,"sandboxRef":%q,"removedRefs":[]}`, checkpointSnapshotRef, checkpointSandboxRef), types.ResumeSource{Kind: types.ResumeSourceSnapshot, Ref: checkpointSnapshotRef, SandboxRef: checkpointSandboxRef}
 	}
 	return fmt.Sprintf(`{"sandboxRef":%q,"removedRefs":[]}`, checkpointSandboxRef), types.ResumeSource{Kind: types.ResumeSourceSandbox, Ref: checkpointSandboxRef}
+}
+
+func TestPauseCopyAttempt(t *testing.T) {
+	ctx := context.Background()
+	for _, kind := range []types.CaptureKind{types.CaptureSnapshot, types.CaptureSandbox} {
+		for _, failed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/failed=%t", kind, failed), func(t *testing.T) {
+				cfg := checkpointOrchestratorConfig(t, config.CheckpointBundle)
+				o, sb, key, lc, vs, args := newCheckpointPauseFixture(t, cfg, "")
+				confirmTestPauseRecovery(o, sb, lc)
+				trace := installCaptureScript(t, args)
+				t.Setenv("SANDBOX_CAPTURE_ATTEMPT_ID", "ambient")
+				t.Setenv("SANDBOX_CHECKPOINT_RETIREMENT", "ambient")
+				t.Setenv("CAPTURE_FIRST_EXIT", "78")
+				report, want := captureTestReport(kind)
+				if failed {
+					t.Setenv("CAPTURE_NEXT_EXIT", "1")
+				} else {
+					t.Setenv("CAPTURE_NEXT_STDOUT", report)
+				}
+				read := func(path string) string {
+					data, err := os.ReadFile(trace + path)
+					if err != nil {
+						t.Fatal(err)
+					}
+					return string(data)
+				}
+				queried := ""
+				o.pauseOutcomeReader = func(ctx context.Context, pending *types.Sandbox) (string, error) {
+					row, err := o.st.Get(ctx, sb.ID)
+					if err != nil || row.State != types.StatePausing || pending.PauseCheckpointID != row.PauseCheckpointID {
+						t.Fatalf("selector %+v / %+v (%v)", pending, row, err)
+					}
+					queried = pending.PauseCheckpointID
+					return "recovered", nil
+				}
+				name, err := o.Pause(ctx, sb.ID, key, sandboxcfg.CaptureRequest{Kind: kind, Checkpoint: true})
+				if (err != nil) != failed {
+					t.Fatalf("pause %q: %v", name, err)
+				}
+				assertCaptureAttempts(t, trace, 2)
+				_, first := splitNamedCheckpointArgs(t, readCheckpointArgs(t, trace+".1"))
+				id, e := uuid.Parse(read(".2.attempt"))
+				if e != nil || id.Version() != 7 || id == first || read(".1.attempt") != "" || read(".2.retirement") != "" || strings.Contains(read(".2"), "--checkpoint") {
+					t.Fatalf("copy attempt %v / %v env %q / %q err %v", first, id, read(".1.attempt"), read(".2.retirement"), e)
+				}
+				row, e := o.st.Get(ctx, sb.ID)
+				if e != nil || row.PauseCheckpointID != "" {
+					t.Fatalf("stored pause %+v: %v", row, e)
+				}
+				if failed {
+					if queried != id.String() || name != "" || row.State != types.StateRunning || row.RunID != sb.RunID || lc.stops.Load() != 0 || vs.detaches.Load() != 0 {
+						t.Fatalf("recovered copy: %q %q %+v", queried, name, row)
+					}
+				} else if queried != "" || name != first.String() || row.State != types.StatePaused || row.ResumeSource != want {
+					t.Fatalf("successful copy: %q %q %+v", queried, name, row)
+				}
+			})
+		}
+	}
 }

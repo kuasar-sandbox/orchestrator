@@ -139,10 +139,12 @@ const sandboxRunEndConcurrency = 4
 // Failed attempts rejoin the FIFO after their backoff rather than occupying a
 // worker while sleeping, so a failed owner cannot starve unrelated cleanup.
 type sandboxRunEndWork struct {
-	running bool
-	again   bool
-	due     time.Time
-	delay   time.Duration
+	unknownAttempt, unstartedAttempt string
+	unknownSince                     time.Time
+	running                          bool
+	again                            bool
+	due                              time.Time
+	delay                            time.Duration
 	// Only startup lost-unit recovery carries an observed owner. Keep that
 	// path distinct from disconnect reports, which synthesize a run result.
 	missing, nextMissing *types.Sandbox
@@ -320,6 +322,21 @@ func (o *Orchestrator) checkDisconnectedRunOnce(ctx context.Context, kind, runID
 
 	unlock := o.lifecycle.Lock(sid)
 	sb, err := o.st.Get(checkCtx, sid)
+	if err == nil && sb != nil && sb.RunID == runID && sb.State == types.StatePausing && sb.PauseCheckpointID != "" {
+
+		// Retirement can be installed while this worker waits for the SID.
+		m, found, e := o.st.RunPoolOwnership(checkCtx, runID)
+		if e != nil {
+			unlock()
+			return e
+		}
+		if found && m.RetirementOperationID != "" {
+			unlock()
+			return o.reconcileRetiredRun(ctx, m)
+		}
+		defer unlock()
+		return o.reconcilePauseLocked(checkCtx, sb, nil)
+	}
 	unlock()
 	if err != nil {
 		return err

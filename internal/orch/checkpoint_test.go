@@ -271,6 +271,7 @@ func TestPausePolicyValidationHasNoSideEffects(t *testing.T) {
 func TestSnapshotFailureLeavesSandboxRunning(t *testing.T) {
 	cfg := checkpointOrchestratorConfig(t, config.CheckpointLocal)
 	o, sb, apiKey, launcher, vs, _ := newCheckpointPauseFixture(t, cfg, "")
+	confirmTestPauseRecovery(o, sb, launcher)
 	t.Setenv("CHECKPOINT_FAIL", "1")
 	if _, err := o.Pause(context.Background(), sb.ID, apiKey, orchSnapshotCapture(sandboxcfg.SnapshotPolicy{})); err == nil {
 		t.Fatal("Pause succeeded despite snapshot failure")
@@ -290,6 +291,7 @@ func TestSnapshotFailureLeavesSandboxRunning(t *testing.T) {
 func TestSandboxExportFailureLeavesRunningOwnershipUnchanged(t *testing.T) {
 	cfg := checkpointOrchestratorConfig(t, config.CheckpointBundle)
 	o, sb, apiKey, launcher, vs, _ := newCheckpointPauseFixture(t, cfg, "")
+	confirmTestPauseRecovery(o, sb, launcher)
 	t.Setenv("CHECKPOINT_FAIL", "1")
 	request := sandboxcfg.CaptureRequest{Kind: types.CaptureSandbox}
 	if _, err := o.Pause(context.Background(), sb.ID, apiKey, request); err == nil {

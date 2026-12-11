@@ -577,8 +577,27 @@ remains pausing for existing recovery; it must not be advertised as running.
 Restart reconciles a managed retirement against its exact durable capture record.
 A committed, retired and available capture finishes the paused/source transaction;
 a physically released capture without a published file instead finishes the exact
-pausing run as dead. An unknown outcome retains its owner for retry. Without a retirement intent, an interrupted
-pausing row keeps the existing exact-run fencing and terminal cleanup behavior.
+pausing run as dead.
+
+Each transition to `pausing` records the capture CheckpointID, including requests without
+a retained checkpoint. A command that never started permits rollback. On error after
+dispatch, the conductor checks committed sources first. For an uncommitted attempt,
+the active runner must confirm an unchanged or recovered runtime for the same
+SandboxID, InstanceID, RunID and CheckpointID. An exit result or a terminal decision
+prevents rollback. A successful rollback preserves network and compute ownership and
+the prior resume source. It also clears any resource recovery obligation and placement
+created by that attempt in the same database transaction.
+
+Recovery in progress keeps requests parked. After 30 continuous seconds of inconclusive
+observations, the cleanup worker checks source, retirement and retained resources,
+fences the exact run and applies the existing dead and automatic reset policy.
+A terminal run cannot reopen.
+
+For a rolling upgrade, update Guest Runtime, Sandboxer and sandbox-ctl before
+switching the conductor. Drain old runners. They cannot confirm an individual
+attempt. An old Guest can process a delayed quiesce after a successful reattach.
+Replacing host binaries or resuming its memory snapshot leaves that Guest in
+place. Use a fresh boot with the updated Guest to obtain the ordering guarantee.
 
 `checkpoint=true` atomically retains the immutable E or S/E pair with paused/source and returns
 HTTP 200 `{"checkpointID":"<UUID-v7>"}`. Ordinary Pause still returns 204. Create option
@@ -668,9 +687,8 @@ Remaining RunID/port/RunDir means runtime cleanup is pending. Exact CASes clear
 only successfully released ownership; failures block new Resume/Wake/Exec
 ownership and retry at admission or startup. BaseDir/checkpoint remains. A managed
 capture's committed record drives recovery forward even if the command response
-is lost. Only definite precommit rejection/abort permits rollback; an unknown
-outcome preserves the retirement intent. Ordinary synchronous failure keeps its
-existing exact-run rollback/result behavior. No failed capture publishes a partial
+is lost. An aborted or missing capture record still requires a separate runtime check.
+No failed capture publishes a partial
 S/E pair or silently changes a memory snapshot into a disk-only source.
 
 The node forwards mode uniformly to promote, Builder checkpoint publication and Workspace export. Sandboxer preserves existing E/S carriers independently and uses mode only for new file payloads. ImageClass keeps its explicit Store/Bundle policy.
@@ -693,8 +711,10 @@ command. Repeated requests that do not capture again create no new version.
 
 Old running instances are not converted in place. Only sandbox-ctl's explicit
 unsupported result (exit 78) permits one retry without `--checkpoint`, using fresh
-arguments and output buffers and validating that retry's complete report. I/O,
-space, corruption and incomplete-report failures never trigger this fallback.
+arguments and output buffers and validating that retry's complete report.
+Before dispatch, Pause persists a fresh attempt ID for the copy. It keeps the
+requested checkpoint name. Only the copy's own receipt can confirm recovery.
+I/O, space, corruption and incomplete-report failures never trigger this fallback.
 New starts must support the enabled mode. Deploy matching sandboxer source and
 binaries containing [sandboxer #336](https://github.com/kuasar-sandbox/sandboxer/pull/336)
 (`7cd3ed4c5a8807b75b175bdb845867effb1c5018` or a successor); the selected Sandboxer SDK

@@ -382,6 +382,7 @@ func TestPressurePauseUsesExistingCaptureAndConfirmedRelease(t *testing.T) {
 
 func TestPressureCaptureFailureKeepsRunningCharge(t *testing.T) {
 	o, sb, s, lc, vs, _ := pressureCaptureFixture(t)
+	confirmTestPauseRecovery(o, sb, lc)
 	t.Setenv("CHECKPOINT_FAIL", "1")
 	if err := o.pauseForPressure(context.Background(), sb); err == nil {
 		t.Fatal("failed capture succeeded")
