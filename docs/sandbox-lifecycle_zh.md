@@ -436,6 +436,15 @@ checkpoint，也不设置资源恢复责任。running 实例若仍有 `ResourceO
 发布 ready。abstract socket 不需要保留 RunDir 中的文件，普通清理可删除旧 RunDir，
 Holder 继续本地化内容。
 
+活动检查点应使用专用目录。目录属主必须是运行 `sandbox-ctl` 的有效用户，
+组和其他用户均不可写，建议使用 `0700`。含有 `.holder` 或旧版 `.live` 元数据的目录
+需要通过这些检查。独立的本地快照可以从只读目录读取，读取时不会在该目录创建
+Holder 元数据。
+
+受管内存检查点要求 runner 能执行 `busctl` 并访问系统总线。Holder 通过 systemd
+在 `sandbox-holder.slice` 下创建临时 scope。如果暂停在 Split 后长时间未完成，
+请检查 runner 日志，并确认 Holder 进程已迁入该 scope。
+
 Resume 和 export 使用统一内容 SDK：未完成内容通过 READ RPC 读取，完成内容使用
 普通本地 artifact reader。消费者不接收冻结来源 FD 或 RAM pin。Resume 使用独立的
 可写内存和新的 Runtime CID。文件完成与资源释放属于不同权威：内容记录保存完成/

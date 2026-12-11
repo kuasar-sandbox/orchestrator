@@ -441,6 +441,17 @@ Split and actual separation from the original runner's cleanup scope. Its abstra
 socket has no RunDir file to preserve. Normal cleanup may remove the old RunDir
 while the Holder continues to localize content.
 
+Use a dedicated directory for active checkpoints. The effective user running
+`sandbox-ctl` must own it. Disable group and other write access, for example
+with mode `0700`. Directories containing `.holder` or legacy `.live` metadata
+are subject to these checks. A standalone local snapshot can be read from a
+read-only directory without creating Holder metadata there.
+
+For managed memory checkpoints, make sure the runner can execute `busctl`
+and reach the system bus. The Holder uses systemd to create a transient scope
+under `sandbox-holder.slice`. If a pause stalls after Split, check the runner
+journal and verify that the Holder PID has moved into that scope.
+
 Resume and export use the shared content SDK. Pending content is read by READ RPC;
 completed content uses the ordinary local artifact reader. No frozen source FD or
 RAM pin is sent to a consumer. Resume has independent writable memory and a fresh
