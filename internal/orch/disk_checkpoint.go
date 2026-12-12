@@ -83,12 +83,17 @@ func (o *Orchestrator) requestDiskCheckpointRelease(sid string) {
 	}()
 }
 
-// The lifecycle lock orders List/Delete with capture and terminal admission.
+// The lifecycle lock orders source selection and Delete with capture and terminal
+// admission. List may wait for takeover, so it runs without either grant.
 // Runtime owns DiffStore interpretation; conductor only forwards complete,
 // immutable {DiffID, ID} selections, preserving active bases and memory ancestry.
 func (o *Orchestrator) releaseDiskCheckpointsOnce(ctx context.Context, sid string, selected *diskCheckpointSelection) error {
 	unlock := o.lifecycle.Lock(sid)
-	defer unlock()
+	defer func() {
+		if unlock != nil {
+			unlock()
+		}
+	}()
 	sb, err := o.st.Get(ctx, sid)
 	if err != nil {
 		return err
@@ -105,14 +110,24 @@ func (o *Orchestrator) releaseDiskCheckpointsOnce(ctx context.Context, sid strin
 	if selected.listed && (selected.instanceID != sb.InstanceID || selected.runID != sb.RunID || selected.baseDir != sb.BaseDir || selected.createdUnix != sb.CreatedUnix) {
 		return nil // A new launch must supply its own release trigger.
 	}
+	requestCtx := ctx
 	ctx, release, err := o.trySourceOperation(ctx, sb)
 	if err != nil {
 		return err
 	}
-	defer release()
+	defer func() {
+		if release != nil {
+			release()
+		}
+	}()
 	socket := filepath.Join(sb.RunDir, "ctl.sock")
 	if !selected.listed {
-		refs, err := ctl.ListCheckpoints(ctx, socket)
+		// Do not let pending disk replay hold up Pause or a source mutation.
+		release()
+		release = nil
+		unlock()
+		unlock = nil
+		refs, err := ctl.ListCheckpoints(requestCtx, socket)
 		if errors.Is(err, ctl.ErrCheckpointUnsupported) {
 			// Explicitly unsupported runtimes need no online version cleanup.
 			// Finish this check; independent triggers still recheck capability.
@@ -120,6 +135,20 @@ func (o *Orchestrator) releaseDiskCheckpointsOnce(ctx context.Context, sid strin
 		}
 		if err != nil {
 			return fmt.Errorf("list disk checkpoints: %w", err)
+		}
+		unlock = o.lifecycle.Lock(sid)
+		current, err := o.st.Get(requestCtx, sid)
+		if err != nil {
+			return err
+		}
+		if current == nil || current.State != types.StateRunning || current.ExecutionResult != nil || current.DeadRunID == current.RunID ||
+			current.InstanceID != sb.InstanceID || current.RunID != sb.RunID || current.RunDir != sb.RunDir || current.BaseDir != sb.BaseDir || current.CreatedUnix != sb.CreatedUnix {
+			return nil // The list belongs to an obsolete runtime or capture boundary.
+		}
+		sb = current
+		ctx, release, err = o.trySourceOperation(requestCtx, sb)
+		if err != nil {
+			return err
 		}
 		retained, err := o.st.Checkpoints(ctx, sid)
 		if err != nil {

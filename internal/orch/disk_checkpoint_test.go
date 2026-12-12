@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/kuasar-sandbox/orchestrator/internal/nodepath"
+	"github.com/kuasar-sandbox/orchestrator/internal/sandboxcfg"
 	"github.com/kuasar-sandbox/orchestrator/internal/types"
 	"github.com/kuasar-sandbox/sandboxer/pkg/ctl"
 )
@@ -515,6 +516,93 @@ func TestDiskCheckpointReleaseRetryStopsAfterNewPauseOrRun(t *testing.T) {
 			defer p.mu.Unlock()
 			if p.lists != 1 || len(p.deletes) != 1 {
 				t.Fatal("stale retry crossed successor state")
+			}
+		})
+	}
+}
+
+func TestDiskCheckpointReleaseWaitLeavesPauseCancellableAndRechecksRun(t *testing.T) {
+	for _, change := range []string{"new-run", "new-source-owner"} {
+		t.Run(change, func(t *testing.T) {
+			f := newDiskCheckpointFixture(t, "disk-release-takeover")
+			peer := serveDiskCheckpointPeer(t, f.sb)
+			entered, finishList := make(chan struct{}), make(chan struct{})
+			var once sync.Once
+			finish := func() { once.Do(func() { close(finishList) }) }
+			defer finish()
+			peer.mu.Lock()
+			peer.refs = []ctl.DiffCheckpointRef{{DiffID: "root", ID: "old"}}
+			peer.beforeListReply = func() { close(entered); <-finishList }
+			peer.mu.Unlock()
+			releaseDone := make(chan error, 1)
+			go func() {
+				releaseDone <- f.o.releaseDiskCheckpointsOnce(context.Background(), f.sb.ID, &diskCheckpointSelection{})
+			}()
+			select {
+			case <-entered:
+			case <-time.After(3 * time.Second):
+				t.Fatal("cleanup never reached pending List")
+			}
+			waiting := make(chan struct{})
+			f.o.captureStateReader = func(ctx context.Context, _ string, q ctl.CaptureStateQuery) (ctl.CaptureState, error) {
+				if q.NoWaitForPreviousMemorySave {
+					state := captureStateFor(q, true)
+					state.DisksPending = true
+					return state, nil
+				}
+				close(waiting)
+				<-ctx.Done()
+				return ctl.CaptureState{}, ctx.Err()
+			}
+			pauseCtx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			pauseDone := make(chan error, 1)
+			go func() {
+				_, err := f.o.Pause(pauseCtx, f.sb.ID, f.apiKey, sandboxcfg.CaptureRequest{Kind: types.CaptureSnapshot})
+				pauseDone <- err
+			}()
+			select {
+			case <-waiting:
+			case <-time.After(time.Second):
+				t.Fatal("cleanup blocked Pause before cancellable ownership wait")
+			}
+			cancel()
+			select {
+			case err := <-pauseDone:
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("Pause cancellation: %v", err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("Pause did not cancel while cleanup List was pending")
+			}
+			if change == "new-run" {
+				unlock := f.o.lifecycle.Lock(f.sb.ID)
+				current, err := f.o.st.Get(context.Background(), f.sb.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				current.RunID = "sr-00000000-0000-7000-8000-000000000999"
+				if err = f.o.st.Put(context.Background(), current); err != nil {
+					t.Fatal(err)
+				}
+				unlock()
+			} else {
+				release := holdTerminalSource(t, f.o, f.sb)
+				defer release()
+			}
+			finish()
+			select {
+			case err := <-releaseDone:
+				if change == "new-run" && err != nil || change == "new-source-owner" && !errors.Is(err, errSourceOperationBusy) {
+					t.Fatalf("cleanup result: %v", err)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("cleanup did not finish")
+			}
+			peer.mu.Lock()
+			defer peer.mu.Unlock()
+			if len(peer.deletes) != 0 {
+				t.Fatalf("stale list admitted Delete: %+v", peer.deletes)
 			}
 		})
 	}
