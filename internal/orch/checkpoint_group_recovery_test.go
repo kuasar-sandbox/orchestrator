@@ -3,6 +3,7 @@ package orch
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"github.com/kuasar-sandbox/sandboxer/pkg/ctl"
@@ -99,9 +100,12 @@ func TestConfiguredCaptureHelper(t *testing.T) {
 	os.Exit(0)
 }
 
-func TestManagedDiskRecoveryCompletesPauseBeforeConsumerOpen(t *testing.T) {
-	for _, scenario := range []struct{ encrypted, stale, missing, wrongKey bool }{{false, false, false, false}, {false, false, true, false}, {true, false, false, false}, {true, false, true, false}, {true, true, false, false}, {true, false, false, true}} {
-		t.Run(fmt.Sprintf("encrypted=%t/stale=%t/missing=%t/wrongKey=%t", scenario.encrypted, scenario.stale, scenario.missing, scenario.wrongKey), func(t *testing.T) {
+func TestManagedCaptureRecoveryCompletesPauseBeforeConsumerOpen(t *testing.T) {
+	for _, scenario := range []struct{ encrypted, stale, missing, wrongKey, memory bool }{
+		{}, {missing: true}, {encrypted: true}, {encrypted: true, missing: true}, {encrypted: true, stale: true}, {encrypted: true, wrongKey: true},
+		{memory: true}, {memory: true, missing: true}, {memory: true, encrypted: true}, {memory: true, encrypted: true, missing: true}, {memory: true, encrypted: true, wrongKey: true},
+	} {
+		t.Run(fmt.Sprintf("memory=%t/encrypted=%t/stale=%t/missing=%t/wrongKey=%t", scenario.memory, scenario.encrypted, scenario.stale, scenario.missing, scenario.wrongKey), func(t *testing.T) {
 			ctx := context.Background()
 			f := pendingPauseFixture(t)
 			stopRetirementWorkers(t, f.o)
@@ -121,7 +125,7 @@ func TestManagedDiskRecoveryCompletesPauseBeforeConsumerOpen(t *testing.T) {
 				if keyErr != nil {
 					t.Fatal(keyErr)
 				}
-				if scenario.wrongKey {
+				if scenario.wrongKey && !scenario.memory {
 					key = [32]byte{1, 2, 3}
 				}
 				opts.Key = &key
@@ -132,7 +136,7 @@ func TestManagedDiskRecoveryCompletesPauseBeforeConsumerOpen(t *testing.T) {
 			}
 			defer disk.Close()
 			generation := uint64(1)
-			if !scenario.missing {
+			if !scenario.missing || scenario.memory {
 				if err = disk.Checkpoint(ctx, m.RetirementCheckpointID); err != nil {
 					t.Fatal(err)
 				}
@@ -162,6 +166,18 @@ func TestManagedDiskRecoveryCompletesPauseBeforeConsumerOpen(t *testing.T) {
 			g := checkpoint.Manifest{Version: 1, ID: id, CheckpointID: m.RetirementCheckpointID, Generation: sandboxfile.NewFrozenGeneration(), SandboxRef: checkpointSandboxRef, DirectoryIdentity: "directory", Producer: process,
 				Capture: memorycheckpoint.CaptureIdentity{Run: memorycheckpoint.RunIdentity{SandboxID: m.TaskID, InstanceID: m.RetirementInstanceID, RunID: m.RunID}, OperationID: m.RetirementOperationID},
 				Disks:   []checkpoint.Disk{{ID: checkpoint.DiskID(id, "root"), Name: "root", Role: "overlay", Generation: generation, Info: info, Data: checkpoint.FileIdentity{Inode: 1}}}}
+
+			var memoryID string
+			if scenario.memory {
+				memoryID = "memory-" + id
+				frozen := memorycheckpoint.FrozenObject{Descriptor: memorycheckpoint.Descriptor{Version: 1, MemoryID: memoryID, CheckpointID: g.CheckpointID, Size: 4096, MapRef: checkpointSnapshotRef}, Producer: process, Device: 1, Inode: 1, SnapshotRef: checkpointSnapshotRef, SandboxRef: g.SandboxRef, Captured: true, Capture: g.Capture, Versioned: true}
+				description, marshalErr := json.Marshal(frozen)
+				if marshalErr != nil {
+					t.Fatal(marshalErr)
+				}
+				g.SnapshotRef = checkpointSnapshotRef
+				g.Memory = &holder.Record{Version: holder.Version, ID: memoryID, Owner: id, Origin: holder.Origin{Kind: "memfd", Ref: memoryID, Descriptor: description}, Metadata: &holder.Metadata{Role: "memory", Entry: "memory", Size: 4096, PayloadSize: 4096}}
+			}
 			if err = checkpoint.Commit(dir, g); err != nil {
 				t.Fatal(err)
 			}
@@ -169,6 +185,34 @@ func TestManagedDiskRecoveryCompletesPauseBeforeConsumerOpen(t *testing.T) {
 				t.Fatal(err)
 			}
 			records, _ := holder.NewStore(dir)
+			if scenario.memory {
+				output := holder.VersionOutput{Path: filepath.Join("memory", "diffs", memoryID+".diff"), DiffID: memoryID, CheckpointID: g.CheckpointID}
+				if err = records.ReserveVersion(memoryID, id, output); err != nil {
+					t.Fatal(err)
+				}
+				name := filepath.Join(dir, output.Path)
+				if err = os.MkdirAll(filepath.Dir(name), 0700); err != nil {
+					t.Fatal(err)
+				}
+				base := fmt.Sprintf("memory/v1/%x", sha256.Sum256([]byte("{\"refs\":[]}")))
+				memoryOpts := diffstore.Options{DiffID: memoryID, BaseID: base, LogicalSize: 4096, Key: opts.Key}
+				if scenario.wrongKey {
+					wrong := [32]byte{1, 2, 3}
+					memoryOpts.Key = &wrong
+				}
+				backend, openErr := diffstore.Create(name, memoryOpts)
+				if openErr != nil {
+					t.Fatal(openErr)
+				}
+				if !scenario.missing {
+					err = backend.Checkpoint(ctx, g.CheckpointID)
+				}
+				err = errors.Join(err, backend.Close())
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+
 			if err = records.Update(id, id, func(r *holder.Record) error { r.ExecutionRetired = true; return nil }); err != nil {
 				t.Fatal(err)
 			}
@@ -201,7 +245,11 @@ func TestManagedDiskRecoveryCompletesPauseBeforeConsumerOpen(t *testing.T) {
 				if err == nil || current.State != types.StatePausing {
 					t.Fatalf("unverified capture escaped pending: state=%s err=%v", current.State, err)
 				}
-				member, e := records.Read(g.Disks[0].ID)
+				memberID := g.Disks[0].ID
+				if scenario.memory {
+					memberID = memoryID
+				}
+				member, e := records.Read(memberID)
 				if e != nil || member.Complete {
 					t.Fatalf("invalid completion persisted: %v", e)
 				}
@@ -215,15 +263,23 @@ func TestManagedDiskRecoveryCompletesPauseBeforeConsumerOpen(t *testing.T) {
 				t.Fatalf("recovery: state=%s want=%s err=%v", current.State, want, err)
 			}
 			if !scenario.missing {
-				if (err != nil && !errors.Is(err, errRetirementPending)) || current.ResumeSource.Kind != types.ResumeSourceSandbox || current.ResumeSource.Ref != checkpointSandboxRef {
+				wantSource := types.ResumeSource{Kind: types.ResumeSourceSandbox, Ref: checkpointSandboxRef}
+				if scenario.memory {
+					wantSource = types.ResumeSource{Kind: types.ResumeSourceSnapshot, Ref: checkpointSnapshotRef, SandboxRef: checkpointSandboxRef}
+				}
+				if (err != nil && !errors.Is(err, errRetirementPending)) || current.ResumeSource != wantSource {
 					t.Fatalf("recovered source: state=%s err=%v", current.State, err)
 				}
-				member, e := records.Read(g.Disks[0].ID)
+				memberID := g.Disks[0].ID
+				if scenario.memory {
+					memberID = memoryID
+				}
+				member, e := records.Read(memberID)
 				if e != nil || !member.Complete {
 					t.Fatalf("completion not repaired: %v", e)
 				}
 				saved, _, e := f.o.st.RunPoolOwnership(ctx, m.RunID)
-				if e != nil || (saved.RunID != "" && (!saved.ValidCaptureHolder() || saved.GroupID != id || saved.MemoryID != "")) {
+				if e != nil || (saved.RunID != "" && (!saved.ValidCaptureHolder() || saved.GroupID != id || saved.MemoryID != memoryID)) {
 					t.Fatalf("ownership not repaired: %v", e)
 				}
 			}
