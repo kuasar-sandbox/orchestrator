@@ -1817,9 +1817,11 @@ func (o *Orchestrator) cleanupBuildRuntimeProgress(b *types.Build, port string, 
 		persisted = true
 		progress.persisted = true
 	}
-	// Some recovered rows retain only runtime ownership. Keep that final
-	// durable fence through directory removal; PutBuildTerminal releases it in
-	// its transaction after matching the exact cleaned runtime snapshot.
+	// Some recovered rows retain only runtime ownership. Clear only the
+	// network subset (port, IP, MAC) while the fence is held, so new attaches
+	// can proceed during directory removal. The envd access token and
+	// prepare JSON stay as the identity fence for the terminal commit; a
+	// crash before PutBuildTerminal leaves those fields for restart recovery.
 	runtimeLastFence := !current.ExecutionClaimed && current.ExecutionClaimedUnix == 0 && current.RunID == "" &&
 		current.Phase == "" && current.PhaseSandboxID == "" && current.ExecutionResult == nil
 	var cleanupErr error
@@ -1839,6 +1841,24 @@ func (o *Orchestrator) cleanupBuildRuntimeProgress(b *types.Build, port string, 
 			} else {
 				progress.port = ""
 			}
+		}
+		if cleanupErr == nil && persisted && runtimeLastFence && port != "" &&
+			(current.RuntimeEnvdAccessToken != "" || current.RuntimePrepareJSON != "") {
+			// Clear only the network subset so the fence can lift; the token
+			// and prepare JSON remain as the durable identity fence for the
+			// terminal commit and for restart recovery after a crash.
+			// When both non-network runtime fields are already empty, the
+			// network tuple is the last durable cleanup marker: retain the
+			// previous fence-through-directory behavior for that shape.
+			cleared, err := o.st.ClearBuildRuntimeNetwork(cleanupCtx, b.BuildID, b.TemplateID, port)
+			if err != nil {
+				cleanupErr = errors.Join(cleanupErr, err)
+			} else if cleared {
+				delete(o.detachedPortsPending, port)
+				b.RuntimeVswitchPort, b.RuntimeFloatingIP, b.RuntimePortMAC = "", "", ""
+				progress.port = ""
+			}
+			// !cleared: the row changed; the fence stays for the retry to sort out.
 		}
 		if cleanupErr == nil && persisted && !runtimeLastFence {
 			unlockEvent := o.lockBuildEvent(b.BuildID)
