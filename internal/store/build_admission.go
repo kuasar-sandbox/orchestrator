@@ -231,6 +231,30 @@ func (s *Store) SetBuildRuntimePreparation(ctx context.Context, buildID, runID, 
 	return changed == 1, err
 }
 
+// ClearBuildRuntimeNetwork records that the exact port, IP, and MAC of a
+// recovered build's runtime ownership have been released while retaining the
+// envd access token and prepare JSON as the identity fence for the terminal
+// commit. Releasing only the network subset lets the detached-port fence
+// lift before directory removal; a retry that reads the empty port skips
+// Detach and can never tear down a reassigned connector slot.
+func (s *Store) ClearBuildRuntimeNetwork(ctx context.Context, buildID, templateID, vswitchPort string) (bool, error) {
+	if buildID == "" || templateID == "" {
+		return false, fmt.Errorf("store: clear build runtime network: build id and transient identity are required")
+	}
+	if vswitchPort == "" {
+		return false, fmt.Errorf("store: clear build runtime network: empty port")
+	}
+	res, err := s.db.ExecContext(ctx, `UPDATE builds
+		SET runtime_vswitch_port='',runtime_floating_ip='',runtime_port_mac=''
+		WHERE build_id=? AND template_id=? AND runtime_vswitch_port=?`,
+		buildID, templateID, vswitchPort)
+	if err != nil {
+		return false, fmt.Errorf("store: clear build %s runtime network: %w", buildID, err)
+	}
+	changed, err := res.RowsAffected()
+	return changed == 1, err
+}
+
 // ClearBuildRuntimeOwnership records that the exact assigned runner's connector
 // preparation was released while retaining its execution claim until directory
 // cleanup and the terminal Build commit complete.
