@@ -551,6 +551,13 @@ func (o *Orchestrator) awaitCapturedRuntime(ctx context.Context, m store.RunPool
 	return record, nil
 }
 
+func applyCaptureHolderOwnership(m *store.RunPoolOwnership, record *artifact.CaptureRecord) {
+	m.Role, m.MemoryID, m.MemoryEpoch, m.GroupID = store.RunRoleMemoryHolder, record.MemoryID, record.Epoch, record.GroupID
+	if m.GroupID != "" {
+		m.Role = store.RunRoleCheckpointHolder
+	}
+}
+
 func (o *Orchestrator) capturedHolderOwnership(ctx context.Context, sb *types.Sandbox) (*store.RunPoolOwnership, error) {
 	m, found, err := o.st.RunPoolOwnership(ctx, sb.RunID)
 	if err != nil || !found || m.RetirementOperationID == "" {
@@ -563,11 +570,7 @@ func (o *Orchestrator) capturedHolderOwnership(ctx context.Context, sb *types.Sa
 	if _, err := captureSource(record); err != nil {
 		return nil, err
 	}
-	m.Role, m.MemoryID, m.MemoryEpoch = store.RunRoleMemoryHolder, record.MemoryID, record.Epoch
-	m.GroupID = record.GroupID
-	if m.GroupID != "" {
-		m.Role = store.RunRoleCheckpointHolder
-	}
+	applyCaptureHolderOwnership(&m, record)
 	return &m, nil
 }
 
@@ -871,11 +874,7 @@ func (o *Orchestrator) reconcileRetiredRun(ctx context.Context, observed store.R
 			if m.RetirementOperationID != record.HostOperationID {
 				return errors.New("capture operation changed during recovery")
 			}
-			m.Role, m.MemoryID, m.MemoryEpoch = store.RunRoleMemoryHolder, record.MemoryID, record.Epoch
-			m.GroupID = record.GroupID
-			if m.GroupID != "" {
-				m.Role = store.RunRoleCheckpointHolder
-			}
+			applyCaptureHolderOwnership(m, record)
 			return nil
 		})
 		if err != nil {
@@ -897,13 +896,26 @@ func (o *Orchestrator) reconcileRetiredRun(ctx context.Context, observed store.R
 	return nil
 }
 
-// RAM and run ownership are already released. The existing SID worker reloads
-// the current paused row as its BaseDir garbage owner; it never carries a stale
-// source selection or recreates an old run/resource obligation.
+// Completion ends predecessor protection. Refresh the current instance through
+// its existing online or paused cleanup worker, which selects fresh references.
 func (o *Orchestrator) cleanupCheckpointAfterMemorySave(_ context.Context, retired store.RunPoolOwnership) {
 	unlock := o.lifecycle.Lock(retired.TaskID)
 	defer unlock()
-	o.startPausedCleanupRetry(retired.TaskID)
+	ctx, cancel := cleanupContext()
+	defer cancel()
+	current, err := o.st.Get(ctx, retired.TaskID)
+	if err != nil {
+		o.log.Warn("checkpoint completion cleanup lookup failed", "sid", retired.TaskID, "err", err)
+		return
+	}
+	if current == nil || current.InstanceID != retired.RetirementInstanceID || current.BaseDir != retired.RetirementBaseDir {
+		return
+	}
+	if current.State == types.StateRunning && current.RunID != retired.RunID {
+		o.requestDiskCheckpointRelease(retired.TaskID)
+	} else if current.State == types.StatePaused {
+		o.startPausedCleanupRetry(retired.TaskID)
+	}
 }
 
 // An intent can survive a conductor crash before the capture command reaches

@@ -3,6 +3,7 @@ package orch
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/kuasar-sandbox/orchestrator/internal/nodepath"
 	"github.com/kuasar-sandbox/orchestrator/internal/sandboxcfg"
+	"github.com/kuasar-sandbox/orchestrator/internal/store"
 	"github.com/kuasar-sandbox/orchestrator/internal/types"
 	"github.com/kuasar-sandbox/sandboxer/pkg/ctl"
 )
@@ -603,6 +605,33 @@ func TestDiskCheckpointReleaseWaitLeavesPauseCancellableAndRechecksRun(t *testin
 			defer peer.mu.Unlock()
 			if len(peer.deletes) != 0 {
 				t.Fatalf("stale list admitted Delete: %+v", peer.deletes)
+			}
+		})
+	}
+}
+
+func TestCompletedPredecessorTriggersFreshOnlineDiskSelection(t *testing.T) {
+	for _, sameInstance := range []bool{true, false} {
+		t.Run(fmt.Sprint(sameInstance), func(t *testing.T) {
+			f := newDiskCheckpointFixture(t, "completed-predecessor")
+			diskCheckpointReleaseLifecycle(t, f.o)
+			p := serveDiskCheckpointPeer(t, f.sb)
+			p.setup([]ctl.DiffCheckpointRef{{DiffID: "root", ID: "C1"}}, false, false)
+			retired := store.RunPoolOwnership{TaskID: f.sb.ID, RunID: "old-run", RetirementInstanceID: f.sb.InstanceID, RetirementBaseDir: f.sb.BaseDir}
+			if !sameInstance {
+				retired.RetirementInstanceID += "-old"
+			}
+			f.o.cleanupCheckpointAfterMemorySave(context.Background(), retired)
+			if sameInstance {
+				waitDiskCheckpointRelease(t, f.o, f.sb.ID)
+			}
+			p.mu.Lock()
+			defer p.mu.Unlock()
+			if sameInstance && (p.lists != 1 || len(p.deletes) != 1 || len(p.refs) != 0) {
+				t.Fatalf("completed predecessor did not refresh running retention: lists=%d deletes=%v refs=%v", p.lists, p.deletes, p.refs)
+			}
+			if !sameInstance && (p.lists != 0 || len(p.deletes) != 0) {
+				t.Fatal("retired instance triggered successor cleanup")
 			}
 		})
 	}
