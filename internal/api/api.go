@@ -862,7 +862,7 @@ func (a *API) pause(w http.ResponseWriter, r *http.Request) {
 		MergeRef:   req.CheckpointMergeRef,
 		DropCaches: req.CheckpointDropCaches,
 	}
-	snapshotOptionsPresent := presence.checkpointMergeRef || presence.checkpointDropCaches
+	snapshotOptionsPresent := presence.checkpointMergeRef && (req.CheckpointMergeRef == nil || *req.CheckpointMergeRef) || presence.checkpointDropCaches
 	if _, present := r.Header[http.CanonicalHeaderKey(checkpointHeader)]; present {
 		rawHeader := r.Header.Get(checkpointHeader)
 		headerPolicy, parseErr := sandboxcfg.ParseSnapshotPolicyJSON(rawHeader)
@@ -968,7 +968,10 @@ func snapshotPolicyFieldsPresent(raw string) bool {
 	if err := json.Unmarshal([]byte(raw), &fields); err != nil {
 		return false // ParseSnapshotPolicyJSON validates the same input first.
 	}
-	_, mergeRef := fields["merge_ref"]
+	mergeValue, mergeRef := fields["merge_ref"]
+	if strings.TrimSpace(string(mergeValue)) == "false" {
+		mergeRef = false
+	}
 	_, dropCaches := fields["drop_caches"]
 	return mergeRef || dropCaches
 }

@@ -433,13 +433,20 @@ keeps the existing token shape.
 
 ### Checkpoint memory saving
 
-Both `checkpoint.mode=local` (tarstream) and `bundle` support independent
-Holder processes. A managed memory checkpoint commits an immutable content object
-and S/E pair, transfers its confirmed memory quota to a Holder CID, and logically
-retires the original Runtime. The Holder publishes ready only after the durable
-Split and actual separation from the original runner's cleanup scope. Its abstract
-socket has no RunDir file to preserve. Normal cleanup may remove the old RunDir
-while the Holder continues to localize content.
+Both `checkpoint.mode=local` and `bundle` support whole-machine Checkpoint Holders.
+Memory and disk-only Pause commit one immutable group and retire the exact original
+Runtime before returning success. The group must be independently readable; disk
+replay and memory saving may continue in the background. Memory capture also
+transfers its confirmed Guest memory quota through durable Split. A disk-only group
+has no MemoryID or Guest memory charge. The Holder runs outside the old runner's
+cleanup scope, so old RunDir cleanup does not remove its service.
+
+Checkpoint-enabled sandboxes require final memory Capacity at most 32 GiB, including
+disk-only use. A successor may run against frozen disk views and write a private
+cache before acquiring all active writers. A subsequent Pause waits for that disk
+handoff outside lifecycle/source locks, supports cancellation and rechecks RunID;
+it never waits for predecessor memory saving. Deploy matching SDK, node-ctl and
+sandbox-ctl with the group-retirement protocol together.
 
 Use a dedicated directory for active checkpoints. The effective user running
 `sandbox-ctl` must own it. Disable group and other write access, for example
@@ -620,8 +627,9 @@ and its association. Capture failure never commits a partial pair.
 Pause checks current capture capability and request/quota before entering
 `pausing`, then completes the online Proxy handshake,
 captures the runtime and atomically commits the exact RunID's source and paused
-state. Non-memory checkpoint creation stops/resets the old runner. Memory capture
-starts an independent H, completes durable Split and actual detach, then waits for
+state. Both capture kinds start an independent Checkpoint Holder and establish
+whole-group readability. Memory capture additionally completes durable Split.
+Both verify actual detach, then wait for
 the old parent to stop/join metrics, read its final usage and acknowledge logical
 retirement. R0 independently cleans its VM, unit, process and generation directory;
 H0 keeps only its own service and frozen content. Both paths detach the exact
@@ -651,12 +659,12 @@ tenant option. Build stages use single-layer writable disks without this flag ([
 Each actual named capture generates a fresh UUID v7 shared by the root and all
 writable data disks. UUID generation failure stops before starting the capture
 command. Repeated requests that do not capture again create no new version.
-`checkpoint.mode` is fixed at instance startup for new memory carriers and new disk payload carriers at publication; existing carriers are inherited. `memory`, `merge_ref` and `drop_caches` retain their own meanings. E records fixed disk versions in
+`checkpoint.mode` selects the small E/S carriers at startup and newly materialized payload carriers at publication; existing file carriers are inherited. New named memory checkpoints use a shared cumulative DIFF. They accept and ignore merge_ref=false, while drop_caches keeps its meaning. E records fixed disk versions in
 `checkpoint.json`; the ordinary disk payload is not copied during this capture.
 
 All managed Pause/Capture invokes `sandbox-ctl checkpoint create`, with memory selecting `--snapshot=true|false`. The request's `Checkpoint` flag controls long-term registration only. There is no exit-78 retry through ordinary capture or old-binary negotiation: deploy matching SDK, sandbox-ctl and node-ctl together. Running owners, Builders and holders hand over through existing retirement/recovery flows; replacing an executable does not complete that handover.
 
-The node forwards configured mode uniformly for promote, Builder checkpoint publication and Workspace publication; the artifact layer decides whether each payload is new. Memory Holders fix the actual carrier at creation, so later configuration changes do not convert S. An E materialized alongside it independently uses the current mode. E/S can each be tarstream or Bundle. Manifest Store keeps native Manifests/Chunks; `checkpoint.remote.manifest` continues to select the ImageClass Store/Bundle policy.
+The node forwards configured mode uniformly for promote, Builder checkpoint publication and Workspace publication; the artifact layer decides whether each payload is new. Existing memory file carriers keep their creation format; new versioned memory is materialized according to publication policy. An E materialized alongside it independently uses the current mode. E/S can each be tarstream or Bundle. Manifest Store keeps native Manifests/Chunks; `checkpoint.remote.manifest` continues to select the ImageClass Store/Bundle policy.
 
 Task-local Open, Clone and Validate preserve the Checkpoint layout. Its root and
 data disks already contain active data even when the ordinary active-base field
@@ -681,14 +689,14 @@ Background garbage collection can continue after the checkpoint name disappears.
 
 ### Managed checkpoint history and selective cleanup
 
-`merge_ref=false` records the current resident working set separately. Starting with
-`S1 -> S0`, the next capture streams a new immutable historical Snapshot
-`S1′ = S1(memory) over S0(memory)` and writes `S2(current working set) -> S1′`.
-Further local captures repeat this composition: at most one owned local memory
-lower remains beneath the newest S. `merge_ref=true` absorbs the current resident
-memory and the entire eligible local prefix; switching false → true → false has
-the same bound. Restore still accepts old multi-layer inputs. Only the newest S
-supplies execution state and `sandbox_ref`; historical S contributes memory only.
+Named memory checkpoints always merge eligible local history into cumulative DIFF
+versions. Omitted, true and false merge_ref are accepted; false is normalized before
+conflict, reference-budget and working-set checks. Completed versions retain shared
+pages directly, so obsolete names can release overwritten blocks after readers exit.
+A pending successor protects its whole predecessor until all disk and memory members
+complete. Legacy working-set and multi-layer inputs remain readable; ordinary Builder
+snapshots keep their existing merge policy. Only the newest S supplies execution state
+and sandbox_ref.
 
 The prefix belongs to the current sandbox's canonical `BaseDir/checkpoint`.
 Selection uses complete source bindings and physical Bundle membership before

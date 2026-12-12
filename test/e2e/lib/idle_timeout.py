@@ -169,7 +169,7 @@ def run():
         out.write_bytes(b''); err.write_bytes(b'')
         result = subprocess.run(exec_base + ['--stdout-to', str(out), '--stderr-to', str(err), '--', '/bin/sh', '-c', script],
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
-        assert result.returncode == 0, f'Native Exec failed ({result.returncode})'
+        assert result.returncode == 0, f'Native Exec failed ({result.returncode}): {result.stderr.decode(errors="replace")[-8192:]}'
         return out.read_bytes(), err.read_bytes()
 
     def http(path='/', expected=200):

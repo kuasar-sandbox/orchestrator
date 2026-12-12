@@ -145,7 +145,7 @@ func TestResourcePauseAdoptionRejectsUnauthenticatedAndCaptureSpecificRequests(t
 		{"wrong-owner", "wrong", orchSnapshotCapture(sandboxcfg.SnapshotPolicy{}), api.ErrNotFound},
 		{"disk-capture", "", sandboxcfg.CaptureRequest{Kind: types.CaptureSandbox}, api.ErrBadRequest},
 		{"explicit-action", "", orchSnapshotCapture(sandboxcfg.SnapshotPolicy{DropCaches: orchCheckpointBool(true)}), api.ErrBadRequest},
-		{"explicit-false", "", orchSnapshotCapture(sandboxcfg.SnapshotPolicy{MergeRef: orchCheckpointBool(false)}), api.ErrBadRequest},
+		{"explicit-drop-false", "", orchSnapshotCapture(sandboxcfg.SnapshotPolicy{DropCaches: orchCheckpointBool(false)}), api.ErrBadRequest},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			o, sb, key, s, _ := resourcePausedFixture(t)
@@ -710,4 +710,35 @@ func TestPressureBackgroundRecoveryClaimCanSelectDemandOwnerAfterOlderCandidate(
 		t.Fatal("coordinator could not continue to demand-owning candidate B")
 	}
 	s.ReleaseBackgroundRecovery("b")
+}
+
+func TestResourcePauseAdoptionIgnoresFalseMergeRefBeforeAndAfterHook(t *testing.T) {
+	for _, hook := range []bool{false, true} {
+		name := "direct"
+		if hook {
+			name = "extension"
+		}
+		t.Run(name, func(t *testing.T) {
+			o, sb, key, s, args := resourcePausedFixture(t)
+			if hook {
+				o.SetExtensionHooks(sandboxHookFunc(func(_ context.Context, op *conductorextension.SandboxOperation) error {
+					if op.Pause.CheckpointMergeRef != nil {
+						t.Fatal("hook received ignored false option")
+					}
+					op.Pause.CheckpointMergeRef = orchCheckpointBool(false)
+					return nil
+				}), nil)
+			}
+			if _, err := o.Pause(context.Background(), sb.ID, key, orchSnapshotCapture(sandboxcfg.SnapshotPolicy{MergeRef: orchCheckpointBool(false)})); err != nil {
+				t.Fatal(err)
+			}
+			got, err := o.st.Get(context.Background(), sb.ID)
+			if err != nil || got.ResourceObligation || got.ResumeSource != sb.ResumeSource || s.PressureSnapshot().Pending != 0 {
+				t.Fatalf("adoption: %+v %v", got, err)
+			}
+			if _, err := os.Stat(args); !os.IsNotExist(err) {
+				t.Fatalf("adoption recaptured: %v", err)
+			}
+		})
+	}
 }

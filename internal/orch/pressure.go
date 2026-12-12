@@ -230,6 +230,7 @@ func (o *Orchestrator) observeDeletedPressureSandbox(sb *types.Sandbox) {
 }
 
 func (o *Orchestrator) adoptResourcePauseLocked(ctx context.Context, sb *types.Sandbox, request sandboxcfg.CaptureRequest) error {
+	request = normalizeCaptureRequest(request)
 	if !sb.ResourceObligation || sb.PauseReason != types.PauseReasonResource {
 		return api.ErrAlreadyPaused
 	}

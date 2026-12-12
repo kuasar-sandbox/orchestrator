@@ -49,7 +49,7 @@ func TestResolveSnapshotPolicyPrecedence(t *testing.T) {
 			name:     "metadata overrides node",
 			node:     sandboxcfg.SnapshotPolicy{MergeRef: orchCheckpointBool(true), DropCaches: orchCheckpointBool(true)},
 			metadata: `{"merge_ref":false,"drop_caches":false}`,
-			want:     sandboxcfg.SnapshotPolicy{MergeRef: orchCheckpointBool(false), DropCaches: orchCheckpointBool(false)},
+			want:     sandboxcfg.SnapshotPolicy{DropCaches: orchCheckpointBool(false)},
 		},
 		{
 			name:     "action overrides metadata",
@@ -63,7 +63,7 @@ func TestResolveSnapshotPolicyPrecedence(t *testing.T) {
 			node:     sandboxcfg.SnapshotPolicy{MergeRef: orchCheckpointBool(true)},
 			metadata: `{"drop_caches":false}`,
 			action:   sandboxcfg.SnapshotPolicy{MergeRef: orchCheckpointBool(false)},
-			want:     sandboxcfg.SnapshotPolicy{MergeRef: orchCheckpointBool(false), DropCaches: orchCheckpointBool(false)},
+			want:     sandboxcfg.SnapshotPolicy{DropCaches: orchCheckpointBool(false)},
 		},
 		{name: "all unset"},
 	}
@@ -100,11 +100,11 @@ func TestPauseCheckpointModeAndPolicyArgv(t *testing.T) {
 		{name: "local all unset", mode: config.CheckpointLocal},
 		{name: "bundle node values", mode: config.CheckpointBundle,
 			node:     sandboxcfg.SnapshotPolicy{MergeRef: orchCheckpointBool(false), DropCaches: orchCheckpointBool(true)},
-			wantTail: []string{"--merge-ref=false", "--drop-caches=true"}},
+			wantTail: []string{"--drop-caches=true"}},
 		{name: "local metadata and action layered", mode: config.CheckpointLocal,
 			node:     sandboxcfg.SnapshotPolicy{MergeRef: orchCheckpointBool(true), DropCaches: orchCheckpointBool(true)},
 			metadata: `{"merge_ref":false}`, action: sandboxcfg.SnapshotPolicy{DropCaches: orchCheckpointBool(false)},
-			wantTail: []string{"--merge-ref=false", "--drop-caches=false"}},
+			wantTail: []string{"--drop-caches=false"}},
 		{name: "bundle one explicit field", mode: config.CheckpointBundle, action: sandboxcfg.SnapshotPolicy{DropCaches: orchCheckpointBool(false)},
 			wantTail: []string{"--drop-caches=false"}},
 	}
@@ -223,7 +223,7 @@ func TestAutoPauseUsesMetadataOverNodePolicy(t *testing.T) {
 	if err := o.pauseSandbox(context.Background(), sb); err != nil {
 		t.Fatal(err)
 	}
-	wantTail := []string{"--merge-ref=false", "--drop-caches=false"}
+	wantTail := []string{"--drop-caches=false"}
 	args := readCheckpointArgs(t, argsPath)
 	if len(args) < len(wantTail) || !reflect.DeepEqual(args[len(args)-len(wantTail):], wantTail) {
 		t.Fatalf("auto-pause argv = %#v, want tail %#v", args, wantTail)

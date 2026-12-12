@@ -78,6 +78,8 @@ func main() {
 		err = workspaceStorageCmd(os.Stdin, os.Stdout)
 	case "check-snapshot-runtime":
 		err = checkSnapshotRuntimeCmd(os.Stdin, os.Stdout)
+	case "checkpoint-capture":
+		err = checkpointCaptureCmd(os.Stdin, os.Stdout)
 	case "checkpoint-cleanup":
 		err = checkpointCleanupCmd(os.Args[2:])
 		if errors.Is(err, errCheckpointCleanupDeferred) {
