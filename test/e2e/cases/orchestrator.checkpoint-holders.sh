@@ -154,6 +154,7 @@ while True:
     time.sleep(.05)
 ' "$1" >"$CASE_OUT/memory-generation-$1.json" || {
         checkpoint_guest /bin/cat /home/user/holder-memory.log >&2 || true
+        checkpoint_guest /bin/sh -c 'cat /home/user/holder-status /proc/meminfo; ps -eo pid,stat,rss,args; dmesg | tail -n 60' >&2 || true
         fail 'guest memory workload did not advance'
     }
     python3 - "$CASE_OUT/memory-expected.json" "$CASE_OUT/memory-generation-$1.json" <<'PY'

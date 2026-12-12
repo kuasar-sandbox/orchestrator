@@ -29,6 +29,7 @@ type diskCheckpointPeer struct {
 	truncateList, loseDeleteReply bool
 	listError, deleteError        *ctl.Response
 	beforeListReply               func()
+	deleteAction                  func([]ctl.DiffCheckpointRef) error
 }
 
 func newDiskCheckpointFixture(t *testing.T, sid string) sandboxFinalizerFixture {
@@ -106,6 +107,12 @@ func serveDiskCheckpointPeer(t *testing.T, sb *types.Sandbox) *diskCheckpointPee
 					if p.deleteError != nil {
 						_ = ctl.WriteMessage(c, *p.deleteError)
 						return
+					}
+					if p.deleteAction != nil {
+						if err := p.deleteAction(req.CheckpointRefs); err != nil {
+							t.Error(err)
+							return
+						}
 					}
 					var remaining []ctl.DiffCheckpointRef
 					for _, ref := range p.refs {

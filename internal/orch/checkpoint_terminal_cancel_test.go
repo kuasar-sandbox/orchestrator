@@ -125,3 +125,35 @@ func TestTerminalDeleteHonorsCheckpointPublicationFence(t *testing.T) {
 		t.Fatal("fenced publisher's unit was stopped")
 	}
 }
+
+// A pending Holder can pin a completed parent in the same directory. Terminal
+// cleanup must cancel its unreferenced task before waiting for that directory.
+func TestTerminalDeleteCancelsHolderBeforeWaitingForItsParentPin(t *testing.T) {
+	f := pendingPauseFixture(t)
+	stopRetirementWorkers(t, f.o)
+	m := retiredTestOwnership(t, f)
+	p := startCheckpointHolderWithParent(t, f, m, true, filepath.Join(m.RetirementBaseDir, "checkpoint"))
+	beginDeletingForTest(t, f)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = f.o.finalizeSandboxDeleteOnce(ctx, f.sb.ID)
+	r, err := p.accounts.objects.Read(m.MemoryID)
+	if err != nil || !r.Deleted {
+		t.Fatalf("Holder cancellation waited on its own parent pin: deleting=%t deleted=%t err=%v", r.Deleting, r.Deleted, err)
+	}
+	if err := p.wait(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.accounts.state.EndClient(p.accounts.child.ClientID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.accounts.state.EndClient(p.accounts.runtime.ClientID); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.o.finalizeSandboxDeleteOnce(ctx, f.sb.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(f.sb.BaseDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("BaseDir remains: %v", err)
+	}
+}

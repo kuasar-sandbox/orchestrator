@@ -18,6 +18,7 @@ import (
 	"github.com/kuasar-sandbox/sandboxer/pkg/artifact"
 	"github.com/kuasar-sandbox/sandboxer/pkg/checkpoint"
 	"github.com/kuasar-sandbox/sandboxer/pkg/ctl"
+	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
 	"github.com/kuasar-sandbox/sandboxer/pkg/holder"
 	"github.com/kuasar-sandbox/sandboxer/pkg/memorycheckpoint"
 	"github.com/kuasar-sandbox/sandboxer/pkg/resource"
@@ -224,16 +225,18 @@ func (o *Orchestrator) discardRetiredMemoryForDelete(ctx context.Context, sb *ty
 		} else if err != nil {
 			return err
 		}
+		// Unified tasks retain per-object reader protection. Cancel the
+		// unreferenced leaves first: a Holder may itself pin a completed
+		// parent in this directory until its save has joined.
+		if err = access.CleanupHolderTasks(ctx, artifact.Checkpoint{Directory: dir, SandboxID: sb.ID, Retain: []artifact.CheckpointSource{}}); err != nil {
+			return errors.Join(errRetirementPending, err)
+		}
 		legacyGuard, guardErr := memorycheckpoint.ExclusiveDirectory(dir)
 		if guardErr != nil {
 			return errors.Join(errRetirementPending, guardErr)
 		}
-		// Legacy completed readers retain the stable directory pin. Keep their
-		// deletion guard until the shared content cleanup has finished.
+		// Legacy readers still exclude physical directory removal.
 		defer legacyGuard.Close()
-		if err = access.CleanupHolderTasks(ctx, artifact.Checkpoint{Directory: dir, SandboxID: sb.ID, Retain: []artifact.CheckpointSource{}}); err != nil {
-			return errors.Join(errRetirementPending, err)
-		}
 	}
 	for _, m := range retiring {
 		record, err := o.readRunCapture(ctx, m)
@@ -313,6 +316,13 @@ func (o *Orchestrator) readRunCapture(ctx context.Context, m store.RunPoolOwners
 		attempt = []string{m.MemoryID}
 	}
 	record, err := artifact.ReadCheckpointCapture(ctx, filepath.Join(m.RetirementBaseDir, "checkpoint"), run, m.RetirementCheckpointID, attempt...)
+	if errors.Is(err, diffstore.ErrEncryptionRequired) {
+		keylessErr := err
+		record, err = o.readConfiguredCapture(ctx, m, attempt)
+		if err != nil {
+			err = errors.Join(keylessErr, err)
+		}
+	}
 	if err != nil {
 		return nil, errors.Join(errCaptureOutcomePending, err)
 	}

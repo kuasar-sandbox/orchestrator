@@ -11,11 +11,13 @@ import (
 
 	"github.com/kuasar-sandbox/orchestrator/internal/store"
 	"github.com/kuasar-sandbox/orchestrator/internal/types"
+	"github.com/kuasar-sandbox/sandboxer/pkg/artifact"
 	"github.com/kuasar-sandbox/sandboxer/pkg/checkpoint"
 	"github.com/kuasar-sandbox/sandboxer/pkg/ctl"
 	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
 	"github.com/kuasar-sandbox/sandboxer/pkg/holder"
 	"github.com/kuasar-sandbox/sandboxer/pkg/memorycheckpoint"
+	"github.com/kuasar-sandbox/sandboxer/pkg/resource"
 	"github.com/kuasar-sandbox/sandboxer/pkg/sandboxfile"
 )
 
@@ -169,4 +171,110 @@ func testOnlineCleanupAfterRuntimeForgotten(t *testing.T, duringSelection bool) 
 	// No subsequent launch, export, Pause or explicit refresh supplies a trigger.
 	wait(func() bool { peer.mu.Lock(); defer peer.mu.Unlock(); return peer.lists > before && len(peer.refs) == 0 })
 	waitDiskCheckpointRelease(t, f.o, f.sb.ID)
+}
+
+func TestOnlineCleanupContinuesAfterRealMemoryRevocation(t *testing.T) {
+	ctx := context.Background()
+	f := newDiskCheckpointFixture(t, "revoked-memory")
+	stopRetirementWorkers(t, f.o)
+	m := retiredTestOwnership(t, f)
+	p := startCheckpointHolder(t, f, m, true)
+	memory, err := p.accounts.objects.Read(m.MemoryID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var frozen memorycheckpoint.FrozenObject
+	if err = json.Unmarshal(memory.Origin.Descriptor, &frozen); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(f.sb.BaseDir, "checkpoint")
+	gid := memory.Owner
+	g := checkpoint.Manifest{Version: 1, ID: gid, CheckpointID: m.RetirementCheckpointID, Generation: sandboxfile.NewFrozenGeneration(), SandboxRef: checkpointSandboxRef, SnapshotRef: checkpointSnapshotRef, DirectoryIdentity: "directory", Producer: frozen.Producer, Capture: frozen.Capture, Memory: &memory,
+		Disks: []checkpoint.Disk{{ID: checkpoint.DiskID(gid, "root"), Name: "root", Role: "overlay", Generation: 1, Info: diffstore.Info{DiffID: "root", BaseID: "base", LogicalSize: 4096}, Data: checkpoint.FileIdentity{Inode: 1}}}}
+	if err = checkpoint.Commit(dir, g); err != nil {
+		t.Fatal(err)
+	}
+	if err = g.EnsureMembers(dir); err != nil {
+		t.Fatal(err)
+	}
+	version := checkpoint.DiskVersion{Version: 1, GroupID: gid, DiffID: "root", CheckpointID: g.CheckpointID, Generation: 1}
+	proof, _ := json.Marshal(version)
+	if err = p.accounts.objects.Commit(g.Disks[0].ID, gid, holder.Completion{Ref: version.Ref(), Evidence: proof}); err != nil {
+		t.Fatal(err)
+	}
+	fmt.Fprintln(p.in, "save")
+	if err = p.wait(); err != nil {
+		t.Fatal(err)
+	}
+	checkpointCleanupTool(t, f.o, "printf '[]\n'\n")
+	storage, err := artifact.NewProcessStorage(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer storage.Close()
+	refs, err := artifact.MemoryCheckpointRefs(dir)
+	if err != nil || len(refs) != 1 {
+		t.Fatalf("memory list: %v %v", refs, err)
+	}
+	peer := serveDiskCheckpointPeer(t, f.sb)
+	peer.setup(refs, false, false)
+	peer.mu.Lock()
+	peer.deleteAction = func(refs []ctl.DiffCheckpointRef) error {
+		return storage.DeleteCheckpoints(ctx, artifact.Checkpoint{Directory: dir, SandboxID: f.sb.ID, Retain: []artifact.CheckpointSource{}}, refs, func(context.Context, []artifact.DiffCheckpointRef) error { return nil })
+	}
+	peer.mu.Unlock()
+	selected := &diskCheckpointSelection{}
+	if err = f.o.releaseDiskCheckpointsOnce(ctx, f.sb.ID, selected); err != nil {
+		t.Fatalf("acknowledged memory deletion blocked observation: %v", err)
+	}
+	member, err := p.accounts.objects.Read(memory.ID)
+	if err != nil || !member.Deleted {
+		t.Fatalf("memory not revoked: %v", err)
+	}
+	if _, err = g.State(dir); err == nil {
+		t.Fatal("revoked source became readable")
+	}
+	if err = f.o.releaseDiskCheckpointsOnce(ctx, f.sb.ID, &diskCheckpointSelection{}); err != nil {
+		t.Fatalf("next selection blocked: %v", err)
+	}
+	peer.mu.Lock()
+	defer peer.mu.Unlock()
+	if peer.lists != 2 || len(peer.deletes) != 1 {
+		t.Fatalf("lists=%d deletes=%d", peer.lists, len(peer.deletes))
+	}
+}
+
+func TestOnlineCleanupDoesNotRepeatAcknowledgedDeleteAfterObservationError(t *testing.T) {
+	ctx := context.Background()
+	f := newDiskCheckpointFixture(t, "observation-error")
+	stopRetirementWorkers(t, f.o)
+	checkpointCleanupTool(t, f.o, "printf '[]\n'\n")
+	dir := filepath.Join(f.sb.BaseDir, "checkpoint")
+	objects, err := holder.NewStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, _ := resource.NewClientID()
+	peer := serveDiskCheckpointPeer(t, f.sb)
+	peer.setup([]ctl.DiffCheckpointRef{{DiffID: "root", ID: "C1"}}, false, false)
+	peer.mu.Lock()
+	peer.deleteAction = func([]ctl.DiffCheckpointRef) error {
+		return objects.Create(holder.Record{Version: holder.Version, ID: id, Owner: id, Origin: holder.Origin{Kind: "checkpoint", Ref: id, Descriptor: json.RawMessage("{}")}})
+	}
+	peer.mu.Unlock()
+	selected := &diskCheckpointSelection{}
+	if err = f.o.releaseDiskCheckpointsOnce(ctx, f.sb.ID, selected); err == nil {
+		t.Fatal("observation failure hidden")
+	}
+	if err = objects.MarkDeleting(id, false); err != nil {
+		t.Fatal(err)
+	}
+	if err = f.o.releaseDiskCheckpointsOnce(ctx, f.sb.ID, selected); err != nil {
+		t.Fatalf("observation retry: %v", err)
+	}
+	peer.mu.Lock()
+	defer peer.mu.Unlock()
+	if peer.lists != 1 || len(peer.deletes) != 1 {
+		t.Fatalf("acknowledged deletion repeated: lists=%d deletes=%d", peer.lists, len(peer.deletes))
+	}
 }

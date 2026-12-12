@@ -2,19 +2,23 @@ package orch
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"github.com/kuasar-sandbox/sandboxer/pkg/ctl"
 	"golang.org/x/sys/unix"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
-	"github.com/kuasar-sandbox/accelerator/pkg/manifest/crypto"
+	"github.com/kuasar-sandbox/orchestrator/internal/checkpointcapture"
+	"github.com/kuasar-sandbox/orchestrator/internal/configresolve"
+	"github.com/kuasar-sandbox/orchestrator/internal/manifestkey"
 	"github.com/kuasar-sandbox/orchestrator/internal/store"
 	"github.com/kuasar-sandbox/orchestrator/internal/types"
-	"github.com/kuasar-sandbox/sandboxer/pkg/artifact"
 	"github.com/kuasar-sandbox/sandboxer/pkg/checkpoint"
 	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
 	"github.com/kuasar-sandbox/sandboxer/pkg/holder"
@@ -84,10 +88,20 @@ func TestStartupRetainsCommittedGroupBeforeMembersAndReplaysExactIdentity(t *tes
 	}
 }
 
+func TestConfiguredCaptureHelper(t *testing.T) {
+	if os.Getenv("ORCH_CAPTURE_HELPER") == "" {
+		return
+	}
+	if err := checkpointcapture.Serve(context.Background(), os.Stdin, os.Stdout); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	os.Exit(0)
+}
+
 func TestManagedDiskRecoveryCompletesPauseBeforeConsumerOpen(t *testing.T) {
-	for _, scenario := range []struct{ encrypted, stale bool }{{false, false}, {true, false}, {true, true}} {
-		encrypted, stale := scenario.encrypted, scenario.stale
-		t.Run(fmt.Sprintf("encrypted=%t/stale=%t", encrypted, stale), func(t *testing.T) {
+	for _, scenario := range []struct{ encrypted, stale, missing, wrongKey bool }{{false, false, false, false}, {false, false, true, false}, {true, false, false, false}, {true, false, true, false}, {true, true, false, false}, {true, false, false, true}} {
+		t.Run(fmt.Sprintf("encrypted=%t/stale=%t/missing=%t/wrongKey=%t", scenario.encrypted, scenario.stale, scenario.missing, scenario.wrongKey), func(t *testing.T) {
 			ctx := context.Background()
 			f := pendingPauseFixture(t)
 			stopRetirementWorkers(t, f.o)
@@ -102,30 +116,49 @@ func TestManagedDiskRecoveryCompletesPauseBeforeConsumerOpen(t *testing.T) {
 				t.Fatal(err)
 			}
 			opts := diffstore.Options{DiffID: "root", BaseID: "base", LogicalSize: 4096}
-			if encrypted {
-				opts.Key = &[32]byte{1, 2, 3}
+			if scenario.encrypted {
+				key, keyErr := manifestkey.Resolve(ctx, f.sb.ManifestKey)
+				if keyErr != nil {
+					t.Fatal(keyErr)
+				}
+				if scenario.wrongKey {
+					key = [32]byte{1, 2, 3}
+				}
+				opts.Key = &key
 			}
 			disk, err := diffstore.Create(filepath.Join(dir, "diffs", "root.diff"), opts)
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer disk.Close()
-			if err = disk.Checkpoint(ctx, m.RetirementCheckpointID); err != nil {
-				t.Fatal(err)
+			generation := uint64(1)
+			if !scenario.missing {
+				if err = disk.Checkpoint(ctx, m.RetirementCheckpointID); err != nil {
+					t.Fatal(err)
+				}
+				view, err := disk.Export(ctx, m.RetirementCheckpointID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				generation = view.FrozenGeneration()
+				view.Close()
 			}
-			view, err := disk.Export(ctx, m.RetirementCheckpointID)
-			if err != nil {
-				t.Fatal(err)
-			}
-			generation := view.FrozenGeneration()
-			if stale {
+			if scenario.stale {
 				generation++
 			}
-			view.Close()
 			info := disk.Info()
 			disk.Close()
 			id, _ := resource.NewClientID()
-			process, _ := resource.IdentifyProcess(os.Getpid())
+			producer := exec.Command("sleep", "60")
+			if err = producer.Start(); err != nil {
+				t.Fatal(err)
+			}
+			process, identifyErr := resource.IdentifyProcess(producer.Process.Pid)
+			producer.Process.Kill()
+			producer.Wait()
+			if identifyErr != nil {
+				t.Fatal(identifyErr)
+			}
 			g := checkpoint.Manifest{Version: 1, ID: id, CheckpointID: m.RetirementCheckpointID, Generation: sandboxfile.NewFrozenGeneration(), SandboxRef: checkpointSandboxRef, DirectoryIdentity: "directory", Producer: process,
 				Capture: memorycheckpoint.CaptureIdentity{Run: memorycheckpoint.RunIdentity{SandboxID: m.TaskID, InstanceID: m.RetirementInstanceID, RunID: m.RunID}, OperationID: m.RetirementOperationID},
 				Disks:   []checkpoint.Disk{{ID: checkpoint.DiskID(id, "root"), Name: "root", Role: "overlay", Generation: generation, Info: info, Data: checkpoint.FileIdentity{Inode: 1}}}}
@@ -139,74 +172,59 @@ func TestManagedDiskRecoveryCompletesPauseBeforeConsumerOpen(t *testing.T) {
 			if err = records.Update(id, id, func(r *holder.Record) error { r.ExecutionRetired = true; return nil }); err != nil {
 				t.Fatal(err)
 			}
+			if scenario.encrypted {
+				f.o.cfg.ManifestConfig = filepath.Join(t.TempDir(), "manifest.yaml")
+				if err = os.WriteFile(f.o.cfg.ManifestConfig, []byte("crypto:\n  local: required\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				exe, err := os.Executable()
+				if err != nil {
+					t.Fatal(err)
+				}
+				tool := filepath.Join(t.TempDir(), "node-ctl")
+				body := fmt.Sprintf("#!/bin/sh\nset -eu\n[ \"$1\" = checkpoint-capture ]\nexport ORCH_CAPTURE_HELPER=1\nexec %q -test.run=^TestConfiguredCaptureHelper$\n", exe)
+				if err = os.WriteFile(tool, []byte(body), 0700); err != nil {
+					t.Fatal(err)
+				}
+				f.o.executables = configresolve.ExecutablesForNodeCtl(tool)
+			}
 			if changed, err := f.o.st.SetPausing(ctx, f.sb.ID, f.sb.RunID, true); err != nil || !changed {
 				t.Fatalf("prepare: %v %v", changed, err)
 			}
-			if encrypted {
-				// A conductor without the local key must keep this exact attempt pending.
-				if _, err = f.o.readRunCapture(ctx, m); !errors.Is(err, errCaptureOutcomePending) || !errors.Is(err, diffstore.ErrEncryptionRequired) {
-					t.Fatalf("keyless recovery was admitted: %v", err)
-				}
-				key := *opts.Key
-				codec, err := crypto.NewTarStreamCodec(key)
-				if err != nil {
-					t.Fatal(err)
-				}
-				access, err := artifact.NewProcessStorageWithLocalAccess(nil, func() ([32]byte, error) { return key, nil }, codec, true)
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer access.Close()
-				// The configured storage owner verifies via OpenExport, without any consumer open.
-				tasks, cleanup, err := access.HolderCheckpointTasks(ctx, dir, id, id, "local", artifact.CheckpointInputs{})
-				if stale {
-					if cleanup != nil {
-						cleanup()
-					}
-					if !errors.Is(err, holder.ErrConflict) {
-						t.Fatalf("stale encrypted generation accepted: %v", err)
-					}
-					member, err := records.Read(g.Disks[0].ID)
-					if err != nil || member.Complete {
-						t.Fatalf("stale completion persisted: %+v %v", member, err)
-					}
-					current, err := f.o.st.Get(ctx, f.sb.ID)
-					if err != nil || current.State != types.StatePausing {
-						t.Fatalf("stale capture committed: %+v %v", current, err)
-					}
-					return
-				}
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer cleanup()
-				if len(tasks) != 1 || !tasks[0].Record.Complete {
-					t.Fatal("owner did not recover the exact encrypted version")
-				}
+			// Recovery itself must invoke the configured owner. No manual repair or consumer open.
+			err = f.o.reconcileRetiredRun(ctx, m)
+			current, getErr := f.o.st.Get(ctx, f.sb.ID)
+			if getErr != nil {
+				t.Fatal(getErr)
 			}
-			// No consumer opens the group after the Holder's missing completion.
-			if err = f.o.reconcileRetiredRun(ctx, m); !errors.Is(err, errRetirementPending) {
-				t.Fatalf("reconcile: %v", err)
-			}
-			current, err := f.o.st.Get(ctx, f.sb.ID)
-			if err != nil || current.State != types.StatePaused || current.ResumeSource.Kind != types.ResumeSourceSandbox || current.ResumeSource.Ref != checkpointSandboxRef {
-				t.Fatalf("recovered pause: %+v %v", current, err)
-			}
-			member, err := records.Read(g.Disks[0].ID)
-			if err != nil || !member.Complete {
-				t.Fatalf("exact completion not repaired: %+v %v", member, err)
-			}
-			saved, _, err := f.o.st.RunPoolOwnership(ctx, m.RunID)
-			if err != nil || !saved.ValidCaptureHolder() || saved.GroupID != id || saved.MemoryID != "" {
-				t.Fatalf("disk-only ownership: %+v %v", saved, err)
-			}
-			if encrypted {
-				v, err := diffstore.OpenExport(ctx, filepath.Join(dir, "diffs", "root.diff"), m.RetirementCheckpointID, nil)
-				if v != nil {
-					v.Close()
+			if scenario.stale || scenario.wrongKey {
+				if err == nil || current.State != types.StatePausing {
+					t.Fatalf("unverified capture escaped pending: state=%s err=%v", current.State, err)
 				}
-				if !errors.Is(err, diffstore.ErrEncryptionRequired) {
-					t.Fatalf("metadata recovery bypassed payload key: %v", err)
+				member, e := records.Read(g.Disks[0].ID)
+				if e != nil || member.Complete {
+					t.Fatalf("invalid completion persisted: %v", e)
+				}
+				return
+			}
+			want := types.StatePaused
+			if scenario.missing {
+				want = types.StateDead
+			}
+			if current.State != want {
+				t.Fatalf("recovery: state=%s want=%s err=%v", current.State, want, err)
+			}
+			if !scenario.missing {
+				if (err != nil && !errors.Is(err, errRetirementPending)) || current.ResumeSource.Kind != types.ResumeSourceSandbox || current.ResumeSource.Ref != checkpointSandboxRef {
+					t.Fatalf("recovered source: state=%s err=%v", current.State, err)
+				}
+				member, e := records.Read(g.Disks[0].ID)
+				if e != nil || !member.Complete {
+					t.Fatalf("completion not repaired: %v", e)
+				}
+				saved, _, e := f.o.st.RunPoolOwnership(ctx, m.RunID)
+				if e != nil || (saved.RunID != "" && (!saved.ValidCaptureHolder() || saved.GroupID != id || saved.MemoryID != "")) {
+					t.Fatalf("ownership not repaired: %v", e)
 				}
 			}
 		})
@@ -292,12 +310,19 @@ func TestConcurrentManagedRecoveryNeverCommitsUnreadableCapture(t *testing.T) {
 			}()
 			deadline := time.Now().Add(5 * time.Second)
 			for {
-				err = records.RecoverCompletion(g.Disks[0].ID, func(holder.Record) error { return nil })
-				if errors.Is(err, holder.ErrInUse) {
+				// Observe the claim without taking it: a RecoverCompletion probe
+				// can win the lock and make the run-end worker defer its attempt.
+				if checkpointWriterClaimed(t, dir, g.Disks[0].ID) {
 					break
 				}
-				if err != nil || time.Now().After(deadline) {
-					t.Fatalf("run-end did not enter recovery: %v", err)
+				select {
+				case err := <-done:
+					joined = true
+					t.Fatalf("run-end left before the recovery barrier: %v", err)
+				default:
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("run-end did not enter recovery")
 				}
 				time.Sleep(time.Millisecond)
 			}
@@ -333,4 +358,29 @@ func TestConcurrentManagedRecoveryNeverCommitsUnreadableCapture(t *testing.T) {
 			}
 		})
 	}
+}
+
+// checkpointWriterClaimed reads the kernel lock table without competing with
+// recovery. The metadata lock held by the caller keeps this claim stable.
+func checkpointWriterClaimed(t *testing.T, directory, id string) bool {
+	t.Helper()
+	name := filepath.Join(directory, ".holder", fmt.Sprintf("%x.writer", sha256.Sum256([]byte(id))))
+	var st unix.Stat_t
+	if err := unix.Stat(name, &st); errors.Is(err, os.ErrNotExist) {
+		return false
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	locks, err := os.ReadFile("/proc/locks")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fileID := fmt.Sprintf("%02x:%02x:%d", unix.Major(uint64(st.Dev)), unix.Minor(uint64(st.Dev)), st.Ino)
+	for _, line := range strings.Split(string(locks), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 8 && fields[1] == "FLOCK" && fields[3] == "WRITE" && fields[4] == fmt.Sprint(os.Getpid()) && fields[5] == fileID {
+			return true
+		}
+	}
+	return false
 }

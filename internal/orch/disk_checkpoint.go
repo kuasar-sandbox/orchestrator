@@ -23,6 +23,7 @@ type diskCheckpointSelection struct {
 	createdUnix                int64
 	refs                       []ctl.DiffCheckpointRef
 	listed                     bool
+	deleteAcknowledged         bool
 	pendingGroups              map[string]bool
 	waitingCompletion          bool
 }
@@ -156,6 +157,7 @@ func (o *Orchestrator) releaseDiskCheckpointsOnce(ctx context.Context, sid strin
 		// Completion, unlike producer retirement, ends predecessor protection.
 		// Re-evaluate references and runtime identity through the ordinary path.
 		selected.listed = false
+		selected.deleteAcknowledged = false
 		selected.refs = nil
 		selected.pendingGroups = nil
 		selected.waitingCompletion = false
@@ -240,8 +242,12 @@ func (o *Orchestrator) releaseDiskCheckpointsOnce(ctx context.Context, sid strin
 	for _, capture := range retained {
 		sources.Retain = append(sources.Retain, set(capture.Source))
 	}
-	if err := ctl.DeleteCheckpoints(ctx, socket, "", selected.refs, sources); err != nil {
-		return fmt.Errorf("delete selected disk checkpoints: %w", err)
+	if !selected.deleteAcknowledged {
+		if err := ctl.DeleteCheckpoints(ctx, socket, "", selected.refs, sources); err != nil {
+			return fmt.Errorf("delete selected disk checkpoints: %w", err)
+		}
+		// Observation failures cannot turn a confirmed Delete into an uncertain batch.
+		selected.deleteAcknowledged = true
 	}
 	pending, err := pendingCheckpointGroups(sb)
 	if err != nil {
@@ -292,6 +298,10 @@ func pendingCheckpointGroups(sb *types.Sandbox) (map[string]bool, error) {
 			continue
 		}
 		state, err := g.State(dir)
+		if errors.Is(err, holder.ErrDeleted) {
+			// Historical groups retain immutable records after online member revocation.
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
