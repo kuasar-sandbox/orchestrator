@@ -1286,6 +1286,7 @@ func (o *Orchestrator) killSandboxLocked(ctx context.Context, sb *types.Sandbox)
 }
 
 func (o *Orchestrator) Pause(ctx context.Context, id, apiKey string, request sandboxcfg.CaptureRequest) (string, error) {
+	request = normalizeCaptureRequest(request)
 	if err := validateCaptureRequest(request); err != nil {
 		return "", err
 	}
@@ -1419,6 +1420,7 @@ func (o *Orchestrator) pauseWithExtension(ctx context.Context, id, apiKey string
 			MergeRef: cloneBool(candidate.CheckpointMergeRef), DropCaches: cloneBool(candidate.CheckpointDropCaches),
 		},
 	}
+	finalRequest = normalizeCaptureRequest(finalRequest)
 	if err := validateCaptureRequest(finalRequest); err != nil {
 		return "", err
 	}
@@ -1474,10 +1476,15 @@ func (o *Orchestrator) pauseSandbox(ctx context.Context, sb *types.Sandbox) erro
 	return err
 }
 
-func validateCaptureRequest(request sandboxcfg.CaptureRequest) error {
+func normalizeCaptureRequest(request sandboxcfg.CaptureRequest) sandboxcfg.CaptureRequest {
 	if request.SnapshotPolicy.MergeRef != nil && !*request.SnapshotPolicy.MergeRef {
 		request.SnapshotPolicy.MergeRef = nil
 	}
+	return request
+}
+
+func validateCaptureRequest(request sandboxcfg.CaptureRequest) error {
+	request = normalizeCaptureRequest(request)
 	if request.IdleSinceBootNS < 0 {
 		return fmt.Errorf("%w: invalid idle anchor", api.ErrBadRequest)
 	}

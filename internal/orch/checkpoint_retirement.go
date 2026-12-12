@@ -313,9 +313,6 @@ func (o *Orchestrator) readRunCapture(ctx context.Context, m store.RunPoolOwners
 		attempt = []string{m.MemoryID}
 	}
 	record, err := artifact.ReadCheckpointCapture(ctx, filepath.Join(m.RetirementBaseDir, "checkpoint"), run, m.RetirementCheckpointID, attempt...)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	}
 	if err != nil {
 		return nil, errors.Join(errCaptureOutcomePending, err)
 	}

@@ -158,7 +158,7 @@ func (o *Orchestrator) restoreResourcePlacements(ctx context.Context, state *nod
 				o.log.Warn("retaining unresolved checkpoint runner during recovery", "run_id", m.RunID, "err", readErr)
 			}
 			if readErr == nil && record != nil && record.Committed && record.RuntimeRetired {
-				m.Role, m.MemoryID, m.MemoryEpoch = store.RunRoleMemoryHolder, record.MemoryID, record.Epoch
+				m.Role, m.MemoryID, m.MemoryEpoch, m.GroupID = store.RunRoleMemoryHolder, record.MemoryID, record.Epoch, record.GroupID
 				if err := o.st.SaveRunPoolOwnership(ctx, m); err != nil {
 					return err
 				}
