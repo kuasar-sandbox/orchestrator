@@ -1336,6 +1336,28 @@ func (s *Store) ClearPausedRunner(ctx context.Context, id, expectedRunID string)
 	return sandboxUpdateChanged("clear paused runner", id, result)
 }
 
+// ClearStartingNetwork is the exact ownership fence for a successfully
+// detached port on a starting sandbox. Clearing every derived address in the
+// same CAS lets the detached-port fence release before directory cleanup: a
+// later launch-rollback retry reads the empty port fields and skips Detach,
+// so a reassigned connector slot can never be torn down by the stale owner.
+// RunID, directories, and the starting state remain untouched — the terminal
+// transition still runs after local cleanup completes.
+func (s *Store) ClearStartingNetwork(ctx context.Context, id, expectedRunID, expectedPort string) (bool, error) {
+	if expectedPort == "" {
+		return false, fmt.Errorf("store: clear starting network sandbox %s: empty port", id)
+	}
+	result, err := s.db.ExecContext(ctx, `
+		UPDATE sandboxes
+		   SET floatingip='', vswitch_port='', inner_ip='', port_mac=''
+		 WHERE id=? AND state=? AND run_id=? AND vswitch_port=?`,
+		id, string(types.StateStarting), expectedRunID, expectedPort)
+	if err != nil {
+		return false, fmt.Errorf("store: clear starting network sandbox %s: %w", id, err)
+	}
+	return sandboxUpdateChanged("clear starting network", id, result)
+}
+
 // ClearPausedNetwork is the corresponding exact ownership fence for a
 // successfully detached port. Clearing every derived address in the same CAS
 // prevents a later resume from retaining a released/reused network identity.

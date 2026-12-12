@@ -919,10 +919,50 @@ func (p *launchCleanupProgress) step(ctx context.Context, o *Orchestrator, sb *t
 		p.runnerFenced = true
 	}
 	if p.port != "" && !p.portDetached {
-		if err := o.detachSandboxPort(ctx, p.port, sb); err != nil {
-			return err
+		// Detach, record pending, durably clear the starting row's network
+		// ownership, and remove the pending entry — all in one
+		// networkAllocationMu critical section. The fence therefore never
+		// outlives the SQLite update, and a transient update failure retains
+		// it for the retry round. The sandbox lifecycle lock is held by the
+		// caller (rollbackLaunch holds it before stepLaunchCleanup), so Kill
+		// and OnWake cannot interleave their own row reads with this update.
+		o.networkAllocationMu.Lock()
+		detachErr := o.detachObservedSandboxPortLocked(ctx, p.port, sb, sb.RunID)
+		if detachErr != nil && !errors.Is(detachErr, vswitch.ErrPortNotAttached) {
+			o.networkAllocationMu.Unlock()
+			return fmt.Errorf("orch: detach sandbox port %s: %w", p.port, detachErr)
 		}
+		if o.detachedPortsPending == nil {
+			o.detachedPortsPending = make(map[string]struct{})
+		}
+		o.detachedPortsPending[p.port] = struct{}{}
+		var changed bool
+		var clearErr error
+		// The durable clear only applies to a starting row backed by a
+		// store. Reconcile-style callers (deleting rows) and store-less
+		// tests keep the pre-existing behavior: detach fences the port and
+		// local cleanup proceeds below.
+		durableStartingRow := o.st != nil && sb.State == types.StateStarting
+		if durableStartingRow {
+			changed, clearErr = o.st.ClearStartingNetwork(ctx, sb.ID, sb.RunID, p.port)
+		}
+		if clearErr != nil {
+			o.networkAllocationMu.Unlock()
+			return fmt.Errorf("clear starting network %s: %w", p.port, clearErr)
+		}
+		if changed {
+			delete(o.detachedPortsPending, p.port)
+			sb.FloatingIP, sb.VswitchPort, sb.InnerIP, sb.PortMAC = "", "", "", ""
+		}
+		o.networkAllocationMu.Unlock()
 		p.portDetached = true
+		if durableStartingRow && !changed {
+			// The starting row no longer matches this launch (e.g. an
+			// exact-run commit already replaced the port); the fence is
+			// released by the identity check in the rollback retry loop,
+			// which also owns the matching incarnation's directories.
+			return nil
+		}
 	}
 	if includeLocal && p.runDir != "" && !p.runDirRemoved {
 		removeRunDir := o.removeSandboxRunDir
@@ -1016,7 +1056,13 @@ func (o *Orchestrator) rollbackLaunch(attempt *launchAttempt, sb *types.Sandbox)
 	var firstCleanupErr error
 	for {
 		ctx, cancel := cleanupContext()
+		// Hold the per-sandbox lifecycle lock while the cleanup's network
+		// step runs: the Detach + ClearStartingNetwork update must not
+		// interleave with Kill's delete CAS or OnWake's route publication,
+		// both of which read the starting row under this lock.
+		unlockLifecycle := o.lifecycle.Lock(sb.ID)
 		cleanupErr := o.stepLaunchCleanup(ctx, attempt, sb, true)
+		unlockLifecycle()
 		cancel()
 		if cleanupErr == nil {
 			break
