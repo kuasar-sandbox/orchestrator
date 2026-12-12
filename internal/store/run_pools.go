@@ -51,6 +51,7 @@ type RunPoolOwnership struct {
 	RetirementBaseDir      string `json:"retirement_base_dir,omitempty"`
 	RetainCheckpoint       bool   `json:"retain_checkpoint,omitempty"`
 	Role                   string `json:"role,omitempty"`
+	GroupID                string `json:"group_id,omitempty"`
 	MemoryID               string `json:"memory_id,omitempty"`
 	MemoryEpoch            uint64 `json:"memory_epoch,omitempty"`
 	ParentRetired          bool   `json:"parent_retired,omitempty"`
@@ -119,4 +120,13 @@ func (s *Store) RunPoolOwnerships(ctx context.Context) ([]RunPoolOwnership, erro
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+const RunRoleCheckpointHolder = "checkpoint-holder"
+
+func (m RunPoolOwnership) IsCaptureHolder() bool {
+	return m.Role == RunRoleMemoryHolder || m.Role == RunRoleCheckpointHolder
+}
+func (m RunPoolOwnership) ValidCaptureHolder() bool {
+	return m.Role == RunRoleMemoryHolder && m.MemoryID != "" && m.MemoryEpoch != 0 || m.Role == RunRoleCheckpointHolder && m.GroupID != "" && (m.MemoryID == "") == (m.MemoryEpoch == 0)
 }

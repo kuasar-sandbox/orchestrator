@@ -148,7 +148,7 @@ class H(BaseHTTPRequestHandler):
         if (self.path != "/internal/run/session"
                 or req.get("kind") != "sandbox" or req.get("run_id") != run_id
                 or set(req) - {"kind", "run_id", "features"}
-                or req.get("features", []) != ["checkpoint_holder_retirement_v1"]
+                or req.get("features", []) != ["checkpoint_holder_retirement_v1", "checkpoint_group_retirement_v1"]
                 or not self.authenticated()):
             self.reply({"error": "invalid session identity"}, 403)
             return

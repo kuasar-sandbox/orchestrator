@@ -3,6 +3,7 @@ package orch
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -12,6 +13,8 @@ import (
 	"time"
 
 	"github.com/kuasar-sandbox/orchestrator/internal/nodepath"
+	"github.com/kuasar-sandbox/orchestrator/internal/sandboxcfg"
+	"github.com/kuasar-sandbox/orchestrator/internal/store"
 	"github.com/kuasar-sandbox/orchestrator/internal/types"
 	"github.com/kuasar-sandbox/sandboxer/pkg/ctl"
 )
@@ -26,6 +29,7 @@ type diskCheckpointPeer struct {
 	truncateList, loseDeleteReply bool
 	listError, deleteError        *ctl.Response
 	beforeListReply               func()
+	deleteAction                  func([]ctl.DiffCheckpointRef) error
 }
 
 func newDiskCheckpointFixture(t *testing.T, sid string) sandboxFinalizerFixture {
@@ -103,6 +107,12 @@ func serveDiskCheckpointPeer(t *testing.T, sb *types.Sandbox) *diskCheckpointPee
 					if p.deleteError != nil {
 						_ = ctl.WriteMessage(c, *p.deleteError)
 						return
+					}
+					if p.deleteAction != nil {
+						if err := p.deleteAction(req.CheckpointRefs); err != nil {
+							t.Error(err)
+							return
+						}
 					}
 					var remaining []ctl.DiffCheckpointRef
 					for _, ref := range p.refs {
@@ -515,6 +525,120 @@ func TestDiskCheckpointReleaseRetryStopsAfterNewPauseOrRun(t *testing.T) {
 			defer p.mu.Unlock()
 			if p.lists != 1 || len(p.deletes) != 1 {
 				t.Fatal("stale retry crossed successor state")
+			}
+		})
+	}
+}
+
+func TestDiskCheckpointReleaseWaitLeavesPauseCancellableAndRechecksRun(t *testing.T) {
+	for _, change := range []string{"new-run", "new-source-owner"} {
+		t.Run(change, func(t *testing.T) {
+			f := newDiskCheckpointFixture(t, "disk-release-takeover")
+			peer := serveDiskCheckpointPeer(t, f.sb)
+			entered, finishList := make(chan struct{}), make(chan struct{})
+			var once sync.Once
+			finish := func() { once.Do(func() { close(finishList) }) }
+			defer finish()
+			peer.mu.Lock()
+			peer.refs = []ctl.DiffCheckpointRef{{DiffID: "root", ID: "old"}}
+			peer.beforeListReply = func() { close(entered); <-finishList }
+			peer.mu.Unlock()
+			releaseDone := make(chan error, 1)
+			go func() {
+				releaseDone <- f.o.releaseDiskCheckpointsOnce(context.Background(), f.sb.ID, &diskCheckpointSelection{})
+			}()
+			select {
+			case <-entered:
+			case <-time.After(3 * time.Second):
+				t.Fatal("cleanup never reached pending List")
+			}
+			waiting := make(chan struct{})
+			f.o.captureStateReader = func(ctx context.Context, _ string, q ctl.CaptureStateQuery) (ctl.CaptureState, error) {
+				if q.NoWaitForPreviousMemorySave {
+					state := captureStateFor(q, true)
+					state.DisksPending = true
+					return state, nil
+				}
+				close(waiting)
+				<-ctx.Done()
+				return ctl.CaptureState{}, ctx.Err()
+			}
+			pauseCtx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			pauseDone := make(chan error, 1)
+			go func() {
+				_, err := f.o.Pause(pauseCtx, f.sb.ID, f.apiKey, sandboxcfg.CaptureRequest{Kind: types.CaptureSnapshot})
+				pauseDone <- err
+			}()
+			select {
+			case <-waiting:
+			case <-time.After(time.Second):
+				t.Fatal("cleanup blocked Pause before cancellable ownership wait")
+			}
+			cancel()
+			select {
+			case err := <-pauseDone:
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("Pause cancellation: %v", err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("Pause did not cancel while cleanup List was pending")
+			}
+			if change == "new-run" {
+				unlock := f.o.lifecycle.Lock(f.sb.ID)
+				current, err := f.o.st.Get(context.Background(), f.sb.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				current.RunID = "sr-00000000-0000-7000-8000-000000000999"
+				if err = f.o.st.Put(context.Background(), current); err != nil {
+					t.Fatal(err)
+				}
+				unlock()
+			} else {
+				release := holdTerminalSource(t, f.o, f.sb)
+				defer release()
+			}
+			finish()
+			select {
+			case err := <-releaseDone:
+				if change == "new-run" && err != nil || change == "new-source-owner" && !errors.Is(err, errSourceOperationBusy) {
+					t.Fatalf("cleanup result: %v", err)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("cleanup did not finish")
+			}
+			peer.mu.Lock()
+			defer peer.mu.Unlock()
+			if len(peer.deletes) != 0 {
+				t.Fatalf("stale list admitted Delete: %+v", peer.deletes)
+			}
+		})
+	}
+}
+
+func TestCompletedPredecessorTriggersFreshOnlineDiskSelection(t *testing.T) {
+	for _, sameInstance := range []bool{true, false} {
+		t.Run(fmt.Sprint(sameInstance), func(t *testing.T) {
+			f := newDiskCheckpointFixture(t, "completed-predecessor")
+			diskCheckpointReleaseLifecycle(t, f.o)
+			p := serveDiskCheckpointPeer(t, f.sb)
+			p.setup([]ctl.DiffCheckpointRef{{DiffID: "root", ID: "C1"}}, false, false)
+			retired := store.RunPoolOwnership{TaskID: f.sb.ID, RunID: "old-run", RetirementInstanceID: f.sb.InstanceID, RetirementBaseDir: f.sb.BaseDir}
+			if !sameInstance {
+				retired.RetirementInstanceID += "-old"
+			}
+			f.o.cleanupCheckpointAfterMemorySave(context.Background(), retired)
+			if sameInstance {
+				waitDiskCheckpointRelease(t, f.o, f.sb.ID)
+			}
+			p.mu.Lock()
+			defer p.mu.Unlock()
+			if sameInstance && (p.lists != 1 || len(p.deletes) != 1 || len(p.refs) != 0) {
+				t.Fatalf("completed predecessor did not refresh running retention: lists=%d deletes=%v refs=%v", p.lists, p.deletes, p.refs)
+			}
+			if !sameInstance && (p.lists != 0 || len(p.deletes) != 0) {
+				t.Fatal("retired instance triggered successor cleanup")
 			}
 		})
 	}

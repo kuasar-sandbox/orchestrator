@@ -61,6 +61,7 @@ grep -q "$PERSIST" "$WORK/wr.out" || { sed 's/^/  guest| /' "$WORK/wr.out"; fail
 echo "==> wrote /home/user/persist.txt in the guest (as user)"
 freeze_service_probe || fail "envd freeze service disappeared before local pause"
 FREEZE_COUNTER_BEFORE_B=$FREEZE_COUNTER
+FREEZE_OBSERVATION_START_B=$(freeze_service_clock)
 
 UNSET_CALL=$(snapshot_argv_count)
 echo "==> local pause with all policy fields unset; deterministically disconnect accepted caller: $SID"
@@ -125,6 +126,7 @@ wait_proxy_traffic_stats "$SID" paused || fail "paused traffic stats were not st
 wait_resource_status "$SID" 409 || fail "paused resource stats did not converge to 409"
 wait_paused_cleanup "$SID" || fail "paused runtime ownership did not durably clear"
 assert_native_usage "$SID" paused
+FREEZE_PAUSED_B=$(freeze_service_clock)
 # Keep the sandbox durably paused for longer than several service counter ticks.
 # On restore the counter must resume from the frozen snapshot rather than track
 # this host wall-clock interval.
@@ -142,6 +144,7 @@ B_SNAPSHOT_BASENAME="$(basename "$B_ARTIFACT")"
 echo "==> PASS: caller canceled at accepted barrier; all-unset Pause still committed B and passed no policy flags"
 
 echo "==> accept paused -> starting through POST /connect, then activate native exec immediately"
+FREEZE_RESUME_B=$(freeze_service_clock)
 code=$(req POST "/sandboxes/$SID/connect" "$AK" '{"timeout":113}')
 [ "$code" = "200" ] || { cat "$WORK/resp.body"; fail "Connect paused=$code (want 200)"; }
 CONNECT_RETURN_STATE="$(sandbox_state "$SID")"
@@ -165,8 +168,9 @@ grep -q "$PERSIST" "$WORK/exec2.out" || fail "pre-pause state LOST after local r
 freeze_service_probe || fail "envd freeze service/listener missing after local B restore"
 FREEZE_COUNTER_AFTER_B=$FREEZE_COUNTER
 FREEZE_DELTA_B=$((FREEZE_COUNTER_AFTER_B - FREEZE_COUNTER_BEFORE_B))
-[ "$FREEZE_DELTA_B" -ge 0 ] && [ "$FREEZE_DELTA_B" -lt 100 ] \
-    || fail "envd service counter advanced across frozen local B window: before=$FREEZE_COUNTER_BEFORE_B after=$FREEZE_COUNTER_AFTER_B"
+freeze_service_assert_window "$FREEZE_COUNTER_BEFORE_B" "$FREEZE_COUNTER_AFTER_B" \
+    "$FREEZE_OBSERVATION_START_B" "$FREEZE_PAUSED_B" "$FREEZE_RESUME_B" \
+    || fail "envd service counter advanced while paused"
 sleep 1
 freeze_service_probe || fail "envd freeze service stopped after local B restore"
 [ "$FREEZE_COUNTER" -gt "$FREEZE_COUNTER_AFTER_B" ] \
@@ -276,7 +280,8 @@ grep -q 'EXIT_CODE 0' "$WORK/policy-write.out" || { sed 's/^/  guest| /' "$WORK/
 
 POLICY_CALL=$(snapshot_argv_count)
 # Body overrides stored metadata; the header then overrides only merge_ref.
-# Its null drop_caches must preserve the body's false.
+# Its null drop_caches must preserve the body's false. Named memory capture
+# normalizes the resulting merge_ref=false to a cumulative version.
 REQ_CHECKPOINT_HEADER='{"merge_ref":false,"drop_caches":null}'
 code=$(req POST "/sandboxes/$SID/pause" "$AK" \
     '{"memory":true,"checkpoint_merge_ref":true,"checkpoint_drop_caches":false}')
@@ -284,7 +289,7 @@ unset REQ_CHECKPOINT_HEADER
 [ "$code" = "204" ] || { cat "$WORK/resp.body"; sed 's/^/  orch| /' "$WORK/orch-node-policy.log"; fail "policy pause=$code (want 204)"; }
 assert_snapshot_argv "$POLICY_CALL" \
     checkpoint create --json --path-id "$SID" --run-root "$EXECUTE_RUN_ROOT/sandboxes" --snapshot=true \
-    --merge-ref=false --drop-caches=false \
+    --drop-caches=false \
     || fail "Pause body/header policy did not reach sandbox-ctl exactly"
 W_POLICY="$CHECKPOINT_ROOT/$SID/checkpoint/$SID.snapshot"
 [ -f "$W_POLICY" ] || fail "policy Pause did not create $W_POLICY"
@@ -295,14 +300,14 @@ with open(sys.argv[1], encoding="utf-8") as source:
     info = json.load(source)
 refs = info.get("FromRefs") or []
 if not refs:
-    raise SystemExit("working-set W has no memory lower reference")
+    raise SystemExit("cumulative checkpoint lost its external memory baseline")
 if "kuasar-sandbox.checkpoint" in (info.get("Metadata") or {}):
     raise SystemExit("host-only checkpoint policy leaked into snapshot.cfg metadata")
 PY
-echo "==> PASS: Pause header null inherited body, explicit false flags reached local capture, W self remains separate from its memory lower"
+echo "==> PASS: Pause preserved drop_caches=false and normalized merge_ref=false to cumulative capture"
 
-# Reuse this managed sandbox to exercise repeated working-set capture and
-# false -> true -> false, restoring only after old files have disappeared.
+# Reuse this managed sandbox to prove false -> true -> false requests all
+# create cumulative versions, restoring only after obsolete S/E files disappear.
 CHECKPOINT_DIR="$CHECKPOINT_ROOT/$SID/checkpoint"
 python3 - "$CHECKPOINT_DIR" "$SID" <<'PY_PROTECT'
 import os, sys
@@ -313,6 +318,11 @@ os.mkdir(os.path.join(root, "unfamiliar"))
 os.symlink("../outside-user-file", os.path.join(root, "f"*64+".image"))
 PY_PROTECT
 for merge in false false false true false; do
+    PYTHONPATH="$SCRIPT_DIR" python3 - "$CHECKPOINT_DIR/$SID.snapshot" >"$WORK/history-previous.json" <<'PY_PREVIOUS'
+import json, sys
+from disk_checkpoint import memory_version
+print(json.dumps(memory_version(sys.argv[1])))
+PY_PREVIOUS
     previous_pair=$(checkpoint_pair "$SID" snapshot "$CHECKPOINT_DIR/$SID.snapshot") || fail "invalid previous history S/E pair"
     code=$(req POST "/sandboxes/$SID/connect" "$AK" '{"timeout":120}')
     [ "$code" = 200 ] || fail "history restore=$code"
@@ -331,31 +341,33 @@ for merge in false false false true false; do
     wait_paused_cleanup "$SID" || fail "history checkpoint cleanup did not finish"
     "$BIN/sandbox-ctl" info --json "$CHECKPOINT_DIR/$SID.snapshot" >"$WORK/history-current.json"
     current_pair=$(checkpoint_pair "$SID" snapshot "$CHECKPOINT_DIR/$SID.snapshot") || fail "invalid current history S/E pair"
-    PYTHONPATH="$SCRIPT_DIR" python3 - "$WORK/history-current.json" "$WORK/w-policy.json" "$merge" "$CHECKPOINT_DIR" "$SID" "$previous_pair" "$current_pair" <<'PY_HISTORY'
+    PYTHONPATH="$SCRIPT_DIR" python3 - "$WORK/history-current.json" "$WORK/w-policy.json" "$merge" "$CHECKPOINT_DIR" "$SID" "$previous_pair" "$current_pair" "$WORK/history-previous.json" <<'PY_HISTORY'
 import json, os, sys
-from disk_checkpoint import memory_details, wait_memory_collected
+from disk_checkpoint import memory_version, wait_memory_collected
 current, original = (json.load(open(path)) for path in sys.argv[1:3])
 refs, external = current.get("FromRefs") or [], original.get("FromRefs") or []
 if refs != external:
     raise SystemExit(f"external memory suffix changed: {refs!r}, want {external!r}")
-root, sid, before, after = sys.argv[4:]
+root, sid, before, after = sys.argv[4:8]
 # checkpoint_pair validated actual stored S/E identities and both physical files
 # while each source was current. Snapshot capture creates only the S alias.
 old_e, current_e = (json.loads(pair)[3] for pair in (before, after))
 def checkpoint_path(ref):
     return os.path.join(root, ref.removeprefix("file://").split("@", 1)[0])
-# Local history stays behind the descriptor boundary until publication.
-# Require the exact previous immutable S, one direct parent, and this round's
-# C/W selection. The following restores still verify the actual guest state.
+# Parent identity describes the frozen input; after localization the cumulative
+# version must stand on its own in the same DIFF.
 previous_s, current_s = (json.loads(pair)[2] for pair in (before, after))
-descriptor = memory_details(checkpoint_path(current_s))
-previous_descriptor = memory_details(checkpoint_path(previous_s))
+evidence = memory_version(checkpoint_path(current_s))
+previous = json.load(open(sys.argv[8]))
+descriptor, previous_descriptor = evidence["descriptor"], previous["descriptor"]
+assert evidence["version"]["diff_id"] == previous["version"]["diff_id"], (evidence, previous)
+assert evidence["version"]["generation"] > previous["version"]["generation"], (evidence, previous)
 expected_parent = "file://" + os.path.join(root, previous_s.split("@runtime:", 1)[0].removeprefix("file://"))
 assert descriptor.get("parents") == [expected_parent], (descriptor, expected_parent)
-assert descriptor.get("working_set", False) == (sys.argv[3] == "false"), descriptor
+assert not descriptor.get("working_set", False), descriptor
 assert descriptor["memory_id"] != previous_descriptor["memory_id"], (descriptor, previous_descriptor)
 old_path, current_path = checkpoint_path(old_e), checkpoint_path(current_e)
-garbage = [os.path.join(root, name) for name in (sid+".snapshot.4294967295.partial", "8".zfill(64)+".snapshot")]
+garbage = [checkpoint_path(previous_s)] + [os.path.join(root, name) for name in (sid+".snapshot.4294967295.partial", "8".zfill(64)+".snapshot")]
 if old_path != current_path:
     garbage.append(old_path)
 print("checkpoint GC:", json.dumps(wait_memory_collected(root, descriptor["memory_id"], garbage)), file=sys.stderr)
@@ -368,7 +380,7 @@ for name in (sid+".snapshot.4294967295.partial", "8".zfill(64)+".snapshot"):
     if os.path.lexists(os.path.join(root, name)):
         raise SystemExit(f"owned failed-attempt garbage remains: {name}")
 # Runtime disk lower lists may retain external/image layers, but local writable
-# E/overlay ancestry must not grow with memory working-set capture.
+# E/overlay ancestry must not grow with cumulative memory capture.
 for node in [current["Boot"]["Root"], *(current["Boot"]["Disks"] or [])]:
     writable = node["Overlay"] if node["Overlay"] is not None else node
     for raw in writable["BaseFromRefs"] or []:
@@ -481,10 +493,10 @@ done
 wait_paused_cleanup "$SID" || fail "auto-paused runtime ownership did not durably clear"
 assert_snapshot_argv "$AUTO_CALL" \
     checkpoint create --json --path-id "$SID" --run-root "$EXECUTE_RUN_ROOT/sandboxes" --snapshot=true \
-    --merge-ref=false --drop-caches=false \
+    --drop-caches=false \
     || fail "auto-pause did not resolve metadata > node fieldwise"
 [ -f "$CHECKPOINT_ROOT/$SID/checkpoint/$SID.snapshot" ] || fail "auto-pause did not create local W"
-echo "==> PASS: reaper auto-pause used metadata merge_ref=false and node drop_caches=false"
+echo "==> PASS: reaper auto-pause normalized metadata merge_ref=false and preserved node drop_caches=false"
 
 code=$(req DELETE "/sandboxes/$SID" "$AK"); [ "$code" = "204" ] || fail "kill auto-paused sandbox=$code (want 204)"
 

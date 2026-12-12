@@ -63,3 +63,26 @@ done
 [ -n "$service_ready" ] || { cat "$WORK/dp.body" 2>/dev/null || true; fail "envd freeze service did not listen"; }
 
 }
+
+# Measure only the intervals in which the guest is allowed to run. The service
+# sleeps 50 ms per tick; host scheduling and post-resume diagnostics must not be
+# mistaken for execution while the checkpoint is paused.
+freeze_service_clock() {
+    python3 -c 'import time; print(time.monotonic_ns())'
+}
+
+freeze_service_assert_window() {
+    local before=$1 after=$2 start=$3 paused=$4 resume=$5 end
+    end=$(freeze_service_clock)
+    python3 - "$before" "$after" "$start" "$paused" "$resume" "$end" <<'PY'
+import sys
+before, after, start, paused, resume, end = map(int, sys.argv[1:])
+assert start <= paused <= resume <= end, "invalid freeze observation interval"
+# One tick may already be in flight when the initial probe returns.
+allowed = (paused - start + end - resume) // 50_000_000 + 2
+assert 0 <= after - before <= allowed, (
+    f"service counter advanced during pause: before={before} after={after} "
+    f"allowed_live_ticks={allowed} paused_ns={resume - paused}"
+)
+PY
+}

@@ -3,9 +3,11 @@ package orch
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	conductorextension "github.com/kuasar-sandbox/orchestrator/app/conductor/extension"
 	"github.com/kuasar-sandbox/orchestrator/internal/api"
@@ -165,8 +167,8 @@ func TestCaptureMemoryWaitTracksNewRetentionNotCheckpointRetentionOption(t *test
 		}
 		called = false
 		pending, err = f.o.captureMemorySavePending(context.Background(), f.sb, sandboxcfg.CaptureRequest{Kind: types.CaptureSandbox, Checkpoint: retained}, true)
-		if err != nil || pending || called {
-			t.Fatalf("disk retention=%t entered memory wait: %t %v", retained, pending, err)
+		if err != nil || pending || !called {
+			t.Fatalf("disk retention=%t bypassed group capability check: %t %v", retained, pending, err)
 		}
 	}
 }
@@ -249,5 +251,94 @@ func TestRejectedMemoryCheckpointPreservesPreviousMemoryWithoutFallback(t *testi
 	}
 	if _, err := os.Stat(filepath.Join(f.sb.BaseDir, "owned")); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestPauseAdmissionWaitsForDisksOutsideLifecycleLock(t *testing.T) {
+	for _, mode := range []string{"ready", "cancel", "run-changed"} {
+		t.Run(mode, func(t *testing.T) {
+			f := pendingPauseFixture(t)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			ready := false
+			waits := 0
+			f.o.captureStateReader = func(qctx context.Context, _ string, q ctl.CaptureStateQuery) (ctl.CaptureState, error) {
+				state := captureStateFor(q, true) // old memory holders never gate admission
+				if q.NoWaitForPreviousMemorySave {
+					state.DisksPending = !ready
+					return state, nil
+				}
+				waits++
+				lockCtx, stop := context.WithTimeout(qctx, time.Second)
+				defer stop()
+				_, unlock, err := f.o.lockLifecycleMutation(lockCtx, f.sb.ID)
+				if err != nil {
+					return state, fmt.Errorf("wait retained lifecycle lock: %w", err)
+				}
+				if mode == "run-changed" {
+					current, err := f.o.st.Get(qctx, f.sb.ID)
+					if err != nil {
+						unlock()
+						return state, err
+					}
+					current.RunID = "successor-run"
+					err = f.o.st.Put(qctx, current)
+					if err != nil {
+						unlock()
+						return state, err
+					}
+				}
+				unlock()
+				if mode == "cancel" {
+					cancel()
+					return state, qctx.Err()
+				}
+				ready = true
+				return state, nil
+			}
+			_, unlock, _, err := f.o.lockPauseAdmission(ctx, f.sb.ID, sandboxcfg.CaptureRequest{Kind: types.CaptureSandbox}, nil)
+			if unlock != nil {
+				unlock()
+			}
+			if waits != 1 {
+				t.Fatalf("waits=%d", waits)
+			}
+			switch mode {
+			case "ready":
+				if err != nil {
+					t.Fatal(err)
+				}
+			case "cancel":
+				if !errors.Is(err, context.Canceled) {
+					t.Fatal(err)
+				}
+			case "run-changed":
+				if !errors.Is(err, api.ErrPauseRunChanged) {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func TestPauseDiskAdmissionDoesNotRequireMemoryRetention(t *testing.T) {
+	f := pendingPauseFixture(t)
+	f.o.captureStateReader = func(_ context.Context, _ string, q ctl.CaptureStateQuery) (ctl.CaptureState, error) {
+		state := captureStateFor(q, false)
+		memorySupported, diskSupported := false, true
+		state.RetentionSupported = &memorySupported
+		state.DiskRetentionSupported = &diskSupported
+		return state, nil
+	}
+	for _, kind := range []types.CaptureKind{types.CaptureSnapshot, types.CaptureSandbox} {
+		ctx := withCaptureAdmission(context.Background())
+		pending, err := f.o.captureMemorySavePending(ctx, f.sb, sandboxcfg.CaptureRequest{Kind: kind}, true)
+		if err != nil || pending {
+			t.Fatal(err)
+		}
+		plan := captureAdmissionFor(ctx, f.sb)
+		if plan.retentionSupported == nil || *plan.retentionSupported != (kind == types.CaptureSandbox) {
+			t.Fatal("disk retirement inherited RAM capability")
+		}
 	}
 }

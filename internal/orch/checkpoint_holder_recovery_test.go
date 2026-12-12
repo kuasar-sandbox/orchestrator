@@ -23,7 +23,7 @@ import (
 	"time"
 )
 
-type holderProcessSpec struct{ Directory, ID, Owner string }
+type holderProcessSpec struct{ Directory, ID, Owner, ParentDirectory string }
 type holderTestStream struct{ sparse.Source }
 
 func (*holderTestStream) Close() error { return nil }
@@ -42,6 +42,13 @@ func TestCheckpointHolderProcessHelper(t *testing.T) {
 	var spec holderProcessSpec
 	if err := json.Unmarshal([]byte(raw), &spec); err != nil {
 		t.Fatal(err)
+	}
+	if spec.ParentDirectory != "" {
+		pin, err := memorycheckpoint.PinDirectory(spec.ParentDirectory)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pin.Close()
 	}
 	objects, err := holder.NewStore(spec.Directory)
 	if err != nil {
@@ -123,11 +130,16 @@ type checkpointHolderProcess struct {
 
 func startCheckpointHolder(t *testing.T, f sandboxFinalizerFixture, m store.RunPoolOwnership, retired bool) *checkpointHolderProcess {
 	t.Helper()
+	return startCheckpointHolderWithParent(t, f, m, retired, "")
+}
+
+func startCheckpointHolderWithParent(t *testing.T, f sandboxFinalizerFixture, m store.RunPoolOwnership, retired bool, parentDirectory string) *checkpointHolderProcess {
+	t.Helper()
 	a := newRetirementAccounts(t, f, m)
 	if retired {
 		a.split(t, m)
 	}
-	spec := holderProcessSpec{Directory: filepath.Join(m.RetirementBaseDir, "checkpoint"), ID: m.MemoryID, Owner: a.child.ClientID}
+	spec := holderProcessSpec{Directory: filepath.Join(m.RetirementBaseDir, "checkpoint"), ID: m.MemoryID, Owner: a.child.ClientID, ParentDirectory: parentDirectory}
 	raw, err := json.Marshal(spec)
 	if err != nil {
 		t.Fatal(err)

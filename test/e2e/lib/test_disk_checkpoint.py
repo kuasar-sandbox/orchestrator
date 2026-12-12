@@ -330,6 +330,89 @@ class DiskCheckpoint(unittest.TestCase):
             with self.subTest(field=field, value=value), self.assertRaises(AssertionError):
                 disk_checkpoint.memory_record(self.checkpoint, {**locator, field: value})
 
+
+    def test_group_metadata_requires_generation_and_holder(self):
+        valid = {"version": 3, "checkpoint_id": IDENTITY, "generation": "a" * 32,
+                 "holder": "b" * 32, "root": {"diff_id": "root"}, "disks": []}
+        self.artifact_payload(valid)
+        self.assertEqual(disk_checkpoint.local_metadata(self.database, "sandbox"),
+                         {**valid, "artifact": str(self.artifact)})
+        for field, value in (("version", 4), ("generation", ""), ("generation", "A" * 32),
+                             ("generation", "a" * 31), ("holder", ""), ("holder", "../escape"),
+                             ("holder", "x" * 129)):
+            with self.subTest(field=field, value=value):
+                self.artifact_payload({**valid, field: value})
+                with self.assertRaises(AssertionError):
+                    disk_checkpoint.local_metadata(self.database, "sandbox")
+        for version in (1, 2):
+            with self.subTest(version=version):
+                self.artifact_payload({**valid, "version": version})
+                with self.assertRaises(AssertionError):
+                    disk_checkpoint.local_metadata(self.database, "sandbox")
+                legacy = {key: value for key, value in valid.items() if key not in ("generation", "holder")}
+                legacy["version"] = version
+                self.artifact_payload(legacy)
+                self.assertEqual(disk_checkpoint.local_metadata(self.database, "sandbox")["version"], version)
+
+    def cumulative_attempt(self):
+        record, record_path = self.unified_attempt()
+        descriptor = record["origin"]["descriptor"]["descriptor"]
+        descriptor["size"] = 8192
+        record["origin"]["descriptor"]["versioned"] = True
+        record["evidence"] = {"version": 1, "memory_id": record["id"], "checkpoint_id": IDENTITY,
+                              "diff_id": "memory-diff", "generation": 2, "size": 8192, "base_id": "baseline"}
+        record["local_ref"] = "@kuasar.memory." + record["id"]
+        relative = "memory/diffs/memory-diff.diff"
+        record["versions"] = [{"path": relative, "diff_id": "memory-diff", "checkpoint_id": IDENTITY}]
+        (self.checkpoint / relative).parent.mkdir(parents=True)
+        (self.checkpoint / relative).touch()
+        _, entries = self.memory_entries()
+        self.artifact_payload(entries=entries[:-1] + [
+            ("memory.checkpoint.json", json.dumps({"version": 2, "memory_id": record["id"]}))])
+        record_path.write_text(json.dumps(record))
+        return record, record_path
+
+    def test_cumulative_version_waits_for_exact_local_evidence(self):
+        record, record_path = self.cumulative_attempt()
+        def complete(_):
+            record_path.write_text(json.dumps({**record, "complete": True}))
+        with mock.patch.object(disk_checkpoint.time, "sleep", side_effect=complete) as sleep:
+            result = disk_checkpoint.memory_version(self.artifact)
+        sleep.assert_called_once()
+        self.assertEqual(result["version"], record["evidence"])
+        self.assertEqual(result["descriptor"], record["origin"]["descriptor"]["descriptor"])
+        # Bundle observations bind to the exact physical selector, including
+        # when the database carries additional runtime scheduling metadata.
+        bundle = self.checkpoint / ("c" * 64 + ".bundle")
+        bundle.touch()
+        record["origin"]["descriptor"]["snapshot_ref"] = "file://" + bundle.name + "@manifest:" + bundle.stem + "@runtime:runtime"
+        record_path.write_text(json.dumps({**record, "complete": True}))
+        self.assertEqual(disk_checkpoint.memory_version(bundle), result)
+        record["origin"]["descriptor"]["snapshot_ref"] = "file://other.bundle@manifest:" + bundle.stem
+        record_path.write_text(json.dumps(record))
+        with self.assertRaises(AssertionError):
+            disk_checkpoint.memory_version(bundle)
+
+    def test_cumulative_version_rejects_mismatched_evidence(self):
+        record, record_path = self.cumulative_attempt()
+        record["complete"] = True
+        for field, value in (("version", 2), ("memory_id", "other"), ("checkpoint_id", "other"),
+                             ("generation", 0), ("size", 4096), ("base_id", ""), ("diff_id", "../escape")):
+            with self.subTest(field=field):
+                changed = {**record, "evidence": {**record["evidence"], field: value}}
+                record_path.write_text(json.dumps(changed))
+                with self.assertRaises(AssertionError):
+                    disk_checkpoint.memory_version(self.artifact)
+        for field, value in (("versions", []), ("local_ref", "file://other"), ("deleted", True)):
+            with self.subTest(field=field):
+                record_path.write_text(json.dumps({**record, field: value}))
+                with self.assertRaises(AssertionError):
+                    disk_checkpoint.memory_version(self.artifact)
+        record_path.write_text(json.dumps(record))
+        (self.checkpoint / "memory/diffs/memory-diff.diff").unlink()
+        with self.assertRaises(AssertionError):
+            disk_checkpoint.memory_version(self.artifact)
+
     def test_artifact_payload_is_stable_across_zip_clock_boundary(self):
         with mock.patch("zipfile.time.localtime", return_value=(2026, 1, 1, 0, 0, 0, 3, 1, -1)):
             self.artifact_payload()

@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"os/exec"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -356,4 +358,132 @@ func TestPauseOutcomeRejectionWithoutProof(t *testing.T) {
 		t.Fatalf("rejection permitted rollback %v", err)
 	}
 	assertUnstartedCapturePending(t, f, m)
+}
+
+// The paired Sandboxer regression holds the real maintenance source fence and
+// verifies the wire transition. Keep the conductor's unknown-outcome deadline
+// intact while testing both sides of it through the ctl socket and test store.
+func TestPauseOutcomeMaintenanceBeyondUnknownDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		age         time.Duration
+		maintenance bool
+	}{
+		{"short-maintenance", time.Second, true},
+		{"long-maintenance", 31 * time.Second, true},
+		{"genuinely-unknown", 31 * time.Second, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			f, m := unstartedCaptureFixture(t)
+			setSandboxFinalizerUnitState(t, f, "active")
+			f.sb.PauseCheckpointID = m.RetirementCheckpointID
+			f.o.cfg.Paths.RunRoot = shortOrchestratorTestDir(t)
+			f.sb.RunDir = filepath.Join(f.o.cfg.Paths.RunRoot, "sandboxes", f.sb.ID)
+			if err := os.MkdirAll(f.sb.RunDir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.o.st.Put(ctx, f.sb); err != nil {
+				t.Fatal(err)
+			}
+			f.o.pauseOutcomeReader = nil
+			f.o.runEndActive = map[string]*sandboxRunEndWork{f.sb.RunID: {}}
+			socket, err := net.Listen("unix", filepath.Join(f.sb.RunDir, "ctl.sock"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var outcome atomic.Value
+			outcome.Store("unknown")
+			served := make(chan error, 1)
+			go func() {
+				for {
+					c, err := socket.Accept()
+					if errors.Is(err, net.ErrClosed) {
+						served <- nil
+						return
+					}
+					if err != nil {
+						served <- err
+						return
+					}
+					err = func() error {
+						defer c.Close()
+						if err := c.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+							return err
+						}
+						var req struct {
+							Type  string         `json:"type"`
+							Query map[string]any `json:"capture_state_query"`
+						}
+						if err := ctl.ReadMessage(c, &req); err != nil {
+							return err
+						}
+						q := req.Query
+						if req.Type != ctl.TypeCaptureStateRequest || q["sandbox_id"] != f.sb.ID || q["instance_id"] != f.sb.InstanceID || q["run_id"] != f.sb.RunID || q["checkpoint_id"] != m.RetirementCheckpointID {
+							return fmt.Errorf("wrong attempt: %+v", req)
+						}
+						q["lifecycle_version"] = ctl.CheckpointLifecycleVersion
+						q["runtime_outcome"] = outcome.Load().(string)
+						return ctl.WriteMessage(c, map[string]any{"type": ctl.TypeCaptureStateResponse, "capture_state": q})
+					}()
+					if err != nil {
+						served <- err
+						return
+					}
+				}
+			}()
+			defer func() {
+				socket.Close()
+				select {
+				case err := <-served:
+					if err != nil {
+						t.Error(err)
+					}
+				case <-time.After(3 * time.Second):
+					t.Error("outcome socket did not stop")
+				}
+			}()
+			if err := f.o.reconcileRetiredRun(ctx, m); !errors.Is(err, errCaptureOutcomePending) {
+				t.Fatalf("initial unknown: %v", err)
+			}
+			assertUnstartedCapturePending(t, f, m)
+			f.o.runEndMu.Lock()
+			work := f.o.runEndActive[f.sb.RunID]
+			if work.unknownAttempt != m.RetirementCheckpointID {
+				f.o.runEndMu.Unlock()
+				t.Fatal("unknown window did not start for exact attempt")
+			}
+			work.unknownSince = time.Now().Add(-tc.age)
+			f.o.runEndMu.Unlock()
+			if tc.maintenance {
+				outcome.Store("recovering")
+			}
+			err = f.o.reconcileRetiredRun(ctx, m)
+			if !tc.maintenance {
+				if err != nil {
+					t.Fatal(err)
+				}
+				assertUnstartedCaptureDead(t, f, m)
+				if _, stops := f.lc.stopSnapshot(); stops == 0 {
+					t.Fatal("genuinely unknown outcome did not retain fencing policy")
+				}
+				return
+			}
+			if !errors.Is(err, errCaptureOutcomePending) {
+				t.Fatalf("maintenance beyond unknown window: %v", err)
+			}
+			assertUnstartedCapturePending(t, f, m)
+			outcome.Store("unchanged")
+			if err := f.o.reconcileRetiredRun(ctx, m); err != nil {
+				t.Fatal(err)
+			}
+			row, err := f.o.st.Get(ctx, f.sb.ID)
+			if err != nil || row.State != types.StateRunning || row.RunID != f.sb.RunID || row.PauseCheckpointID != "" || row.DeadRunID != "" {
+				t.Fatalf("did not restore original run: %+v %v", row, err)
+			}
+			if _, stops := f.lc.stopSnapshot(); stops != 0 {
+				t.Fatalf("stopped runtime rejected before capture: %d", stops)
+			}
+		})
+	}
 }

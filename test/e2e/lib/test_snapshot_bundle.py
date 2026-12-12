@@ -28,14 +28,14 @@ def located(key):
 
 
 class SnapshotBundleGraph(unittest.TestCase):
-    def validate(self, refs=None, suffix=None, members=None, extra_cfg=None,
-                 root_members=None, missing_history=False, parser=PARSER, annotation=""):
+    def validate(self, refs=None, suffix=None, extra_cfg=None, root_ref=None,
+                 root_members=None, missing_root=False, parser=PARSER, annotation=""):
         if refs is None:
-            refs = [located(H), ref(BASE), ref(LOWER)]
+            refs = [ref(BASE), ref(LOWER)]
         if suffix is None:
             suffix = [ref(BASE), ref(LOWER)]
-        if members is None:
-            members = ["manifest/" + H]
+        if root_ref is None:
+            root_ref = located(PUBLIC)
         if root_members is None:
             root_members = ["manifest/" + PUBLIC]
         cfg = {"FromRefs": refs, **(extra_cfg or {})}
@@ -44,15 +44,15 @@ class SnapshotBundleGraph(unittest.TestCase):
             current, parent = (root / name for name in ("b.json", "a.json"))
             current.write_text(json.dumps(cfg))
             parent.write_text(json.dumps({"FromRefs": suffix}))
-            carriers = [(PUBLIC, root_members)]
-            if not missing_history:
-                carriers.append((H, members))
+            carriers = [(A, ["manifest/" + A])]
+            if not missing_root:
+                carriers.append((PUBLIC, root_members))
             for key, names in carriers:
                 with zipfile.ZipFile(root / (key + ".bundle"), "w") as archive:
                     for name in names:
                         archive.writestr(name, b"fixture")
             return subprocess.run(
-                [sys.executable, "-", str(current), str(parent), str(root), located(PUBLIC) + annotation, A, B],
+                [sys.executable, "-", str(current), str(parent), str(root), root_ref + annotation, A, B],
                 input=parser, text=True, capture_output=True, timeout=5)
 
     def assert_rejected(self, diagnostic, **kwargs):
@@ -60,7 +60,7 @@ class SnapshotBundleGraph(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn(diagnostic, result.stderr)
 
-    def test_materialized_history_has_its_own_exact_carrier(self):
+    def test_cumulative_memory_has_its_own_exact_carrier(self):
         result = self.validate()
         self.assertEqual(result.returncode, 0, result.stderr)
 
@@ -100,7 +100,7 @@ class SnapshotBundleGraph(unittest.TestCase):
                     before[2] = "file://" + B + ".bundle@manifest:" + B
                     self.assertNotEqual(run().returncode, 0)
 
-    def test_runtime_declaration_does_not_change_root_or_history_identity(self):
+    def test_runtime_declaration_does_not_change_root_identity(self):
         annotation = "@runtime:sandbox-runtime.bundle:digest:" + "1" * 64
         for parser in (PARSER, shipped_assertion("PY_BUNDLE")):
             with self.subTest(parser=parser[:50]):
@@ -109,49 +109,48 @@ class SnapshotBundleGraph(unittest.TestCase):
                 result = self.validate(parser=parser, annotation=annotation,
                                        refs=[located(PUBLIC), ref(BASE), ref(LOWER)])
                 self.assertNotEqual(result.returncode, 0)
-                self.assertTrue("own root" in result.stderr or "new immutable identity" in result.stderr,
-                                result.stderr)
+                self.assertIn("want inherited baseline", result.stderr)
 
-    def test_full_local_snapshot_cannot_impersonate_materialized_history(self):
+    def test_full_local_snapshot_cannot_impersonate_portable_root(self):
         for key in (A, B):
             with self.subTest(key=key):
-                self.assert_rejected("reused a full local Snapshot", refs=[located(key), ref(BASE), ref(LOWER)])
+                self.assert_rejected("reused a full local Snapshot", root_ref=located(key))
 
-    def test_one_local_history_without_external_suffix(self):
-        result = self.validate(refs=[located(H)], suffix=[])
+    def test_cumulative_root_without_external_baseline(self):
+        result = self.validate(refs=[], suffix=[])
         self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_missing_actual_history_cannot_be_masked_by_original_a(self):
-        self.assert_rejected("exact single-root carrier", members=["manifest/" + A])
-        self.assert_rejected("FileNotFoundError", missing_history=True)
+    def test_missing_portable_root_cannot_be_masked_by_original_a(self):
+        self.assert_rejected("exact single-root carrier", root_members=["manifest/" + A])
+        self.assert_rejected("FileNotFoundError", missing_root=True)
 
     def test_named_publication_keeps_single_root_carriers(self):
-        self.assert_rejected("exact single-root carrier", members=["manifest/" + H, "manifest/" + A])
+        self.assert_rejected("exact single-root carrier", root_members=["manifest/" + PUBLIC, "manifest/" + A])
         self.assert_rejected("exact single-root carrier", root_members=["manifest/" + PUBLIC, "manifest/" + H])
 
     def test_external_refs_entry_is_rejected_even_when_all_manifests_exist(self):
-        self.assert_rejected("unexpectedly retained external Bundle locations", members=[
-            "manifest/" + H, "bundle/refs"])
+        self.assert_rejected("unexpectedly retained external Bundle locations", root_members=[
+            "manifest/" + PUBLIC, "bundle/refs"])
 
-    def test_missing_and_extra_history_are_rejected(self):
-        for refs in ([], [ref(BASE), ref(LOWER)], [located(H), located(A), ref(BASE), ref(LOWER)]):
+    def test_missing_baseline_and_extra_local_history_are_rejected(self):
+        for refs in ([], [ref(BASE)], [located(H), ref(BASE), ref(LOWER)]):
             with self.subTest(refs=refs):
-                self.assert_rejected("want one history plus inherited", refs=refs)
+                self.assert_rejected("want inherited baseline", refs=refs)
 
     def test_inherited_suffix_cannot_change_or_reorder(self):
-        for refs in ([located(H), ref(LOWER), ref(BASE)], [located(H), ref(A), ref(LOWER)]):
+        for refs in ([ref(LOWER), ref(BASE)], [ref(A), ref(LOWER)]):
             with self.subTest(refs=refs):
-                self.assert_rejected("want one history plus inherited", refs=refs)
+                self.assert_rejected("want inherited baseline", refs=refs)
 
-    def test_history_must_be_a_canonical_selector_at_the_published_location(self):
-        for history in ("file:///old.bundle@manifest:" + H, "manifest://" + "g" * 64,
+    def test_root_must_be_a_canonical_selector_at_the_published_location(self):
+        for root_ref in ("file:///old.bundle@manifest:" + H, "manifest://" + "g" * 64,
                         ref(H), located(H).replace("location:bundle", "location:other"),
-                        located(H).replace(H + ".bundle", A + ".bundle"), None):
-            with self.subTest(history=history):
-                self.assert_rejected("not a canonical published Bundle selector", refs=[history, ref(BASE), ref(LOWER)])
+                        located(H).replace(H + ".bundle", A + ".bundle"), ""):
+            with self.subTest(root_ref=root_ref):
+                self.assert_rejected("not a canonical published Bundle selector", root_ref=root_ref)
 
     def test_self_reference_is_rejected_even_with_a_matching_member(self):
-        self.assert_rejected("references its own root", refs=[located(PUBLIC), ref(BASE), ref(LOWER)])
+        self.assert_rejected("references its own root", root_ref=located(BASE))
 
     def test_physical_selectors_cannot_hide_in_nested_configuration(self):
         self.assert_rejected("physical Bundle selectors leaked", extra_cfg={
@@ -165,11 +164,11 @@ class SnapshotBundleGraph(unittest.TestCase):
         result = self.validate(extra_cfg={"Boot": {"RuntimeRef": "file://sandbox-runtime.bundle@digest:" + A}})
         self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_c_composition_requires_new_history_and_separate_carriers(self):
+    def test_c_composition_requires_new_root_and_single_root_carrier(self):
         parser = shipped_assertion("PY_BUNDLE")
         result = self.validate(parser=parser)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assert_rejected("new immutable identity", parser=parser, refs=[located(A), ref(BASE), ref(LOWER)])
+        self.assert_rejected("portable identity", parser=parser, root_ref=located(A))
         self.assert_rejected("separate single-root", parser=parser, root_members=["manifest/" + PUBLIC, "manifest/" + A])
 
 

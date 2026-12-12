@@ -158,7 +158,7 @@ func (o *Orchestrator) restoreResourcePlacements(ctx context.Context, state *nod
 				o.log.Warn("retaining unresolved checkpoint runner during recovery", "run_id", m.RunID, "err", readErr)
 			}
 			if readErr == nil && record != nil && record.Committed && record.RuntimeRetired {
-				m.Role, m.MemoryID, m.MemoryEpoch = store.RunRoleMemoryHolder, record.MemoryID, record.Epoch
+				applyCaptureHolderOwnership(&m, record)
 				if err := o.st.SaveRunPoolOwnership(ctx, m); err != nil {
 					return err
 				}
@@ -189,7 +189,7 @@ func (o *Orchestrator) restoreResourcePlacements(ctx context.Context, state *nod
 		}
 		recorded[m.RunID] = true
 		pool := byName[m.Kind+":"+m.Pool]
-		if m.Role != store.RunRoleMemoryHolder && (pool == nil || pool.resourcePool != m.ResourcePool || pool.unitName(m.RunID) != m.Unit) {
+		if !m.IsCaptureHolder() && (pool == nil || pool.resourcePool != m.ResourcePool || pool.unitName(m.RunID) != m.Unit) {
 			return fmt.Errorf("persisted run %s no longer matches its pool/template", m.RunID)
 		}
 		if state != nil {
@@ -212,12 +212,12 @@ func (o *Orchestrator) restoreResourcePlacements(ctx context.Context, state *nod
 			o.runs.metadata = map[string]store.RunPoolOwnership{}
 		}
 		o.runs.metadata[m.RunID] = m
-		if m.Role != store.RunRoleMemoryHolder {
+		if !m.IsCaptureHolder() {
 			o.runs.owners[m.RunID] = pool
 		}
 		o.runs.mu.Unlock()
 		o.runs.restore(m.RunID, m.Unit)
-		if state != nil && m.Role != store.RunRoleMemoryHolder && m.TaskID != "" && m.CapacityMemory > 0 {
+		if state != nil && !m.IsCaptureHolder() && m.TaskID != "" && m.CapacityMemory > 0 {
 			if err := state.RestorePlacement(nodectl.Placement{SandboxID: m.TaskID, Identity: m.RunID, Pool: m.ResourcePool, Capacity: nodectl.Resources{MemoryBytes: m.CapacityMemory, CPUMilli: m.CapacityCPU}}); err != nil {
 				return err
 			}

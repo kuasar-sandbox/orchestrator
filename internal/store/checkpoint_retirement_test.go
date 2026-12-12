@@ -8,6 +8,10 @@ import (
 )
 
 func TestPausedHolderRoleAndSourceCommitAtomically(t *testing.T) {
+	t.Run("memory", func(t *testing.T) { testPausedHolderRoleAndSourceCommitAtomically(t, false) })
+	t.Run("disk-group", func(t *testing.T) { testPausedHolderRoleAndSourceCommitAtomically(t, true) })
+}
+func testPausedHolderRoleAndSourceCommitAtomically(t *testing.T, group bool) {
 	ctx := context.Background()
 	st := testStore(t)
 	sb := sandboxInsertFixture("holder-commit", 0)
@@ -22,6 +26,10 @@ func TestPausedHolderRoleAndSourceCommitAtomically(t *testing.T) {
 	holder := prepared
 	holder.Role, holder.MemoryID, holder.MemoryEpoch = RunRoleMemoryHolder, "memory-1", 1
 	source := types.ResumeSource{Kind: types.ResumeSourceSnapshot, Ref: "snapshot-current", SandboxRef: "manifest://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+	if group {
+		holder.Role, holder.GroupID, holder.MemoryID, holder.MemoryEpoch = RunRoleCheckpointHolder, "group-1", "", 0
+		source = types.ResumeSource{Kind: types.ResumeSourceSandbox, Ref: "manifest://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+	}
 	if _, err := st.db.Exec(`CREATE TRIGGER fail_holder_update BEFORE UPDATE ON run_pool_ownership BEGIN SELECT RAISE(ABORT,'injected holder failure'); END`); err != nil {
 		t.Fatal(err)
 	}
