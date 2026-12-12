@@ -4,12 +4,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"time"
 
 	"github.com/kuasar-sandbox/orchestrator/internal/types"
+	"github.com/kuasar-sandbox/sandboxer/pkg/checkpoint"
 	"github.com/kuasar-sandbox/sandboxer/pkg/ctl"
+	"github.com/kuasar-sandbox/sandboxer/pkg/holder"
 )
+
+var errCheckpointCompletionPending = errors.New("checkpoint group completion is pending")
 
 type diskCheckpointReleaseWork struct{ revision uint64 }
 
@@ -18,6 +23,8 @@ type diskCheckpointSelection struct {
 	createdUnix                int64
 	refs                       []ctl.DiffCheckpointRef
 	listed                     bool
+	pendingGroups              map[string]bool
+	waitingCompletion          bool
 }
 
 // requestDiskCheckpointRelease is triggered by successful launch, actual export
@@ -59,7 +66,18 @@ func (o *Orchestrator) requestDiskCheckpointRelease(sid string) {
 			err := o.releaseDiskCheckpointsOnce(ctx, sid, selection)
 			cancel()
 			if err != nil {
-				o.log.Warn("disk checkpoint release incomplete; retrying", "sid", sid, "retry_in", delay, "err", err)
+				if errors.Is(err, errCheckpointCompletionPending) {
+					// An independent trigger must still get a fresh source selection
+					// while an older completion is being watched.
+					o.diskReleaseMu.Lock()
+					if work.revision != revision {
+						revision = work.revision
+						selection = &diskCheckpointSelection{}
+					}
+					o.diskReleaseMu.Unlock()
+				} else {
+					o.log.Warn("disk checkpoint release incomplete; retrying", "sid", sid, "retry_in", delay, "err", err)
+				}
 				if !waitSandboxCleanupRetry(lifecycleCtx, delay) {
 					return
 				}
@@ -120,8 +138,36 @@ func (o *Orchestrator) releaseDiskCheckpointsOnce(ctx context.Context, sid strin
 			release()
 		}
 	}()
+	if selected.waitingCompletion {
+		pending, err := pendingCheckpointGroups(sb)
+		if err != nil {
+			return err
+		}
+		changed := false
+		for id := range selected.pendingGroups {
+			if !pending[id] {
+				changed = true
+				break
+			}
+		}
+		if !changed {
+			return errCheckpointCompletionPending
+		}
+		// Completion, unlike producer retirement, ends predecessor protection.
+		// Re-evaluate references and runtime identity through the ordinary path.
+		selected.listed = false
+		selected.refs = nil
+		selected.pendingGroups = nil
+		selected.waitingCompletion = false
+	}
 	socket := filepath.Join(sb.RunDir, "ctl.sock")
 	if !selected.listed {
+		// Observe pending groups before selection too: completion can race
+		// the tool reply and must still cause one fresh selection.
+		selected.pendingGroups, err = pendingCheckpointGroups(sb)
+		if err != nil {
+			return err
+		}
 		// Do not let pending disk replay hold up Pause or a source mutation.
 		release()
 		release = nil
@@ -197,5 +243,61 @@ func (o *Orchestrator) releaseDiskCheckpointsOnce(ctx context.Context, sid strin
 	if err := ctl.DeleteCheckpoints(ctx, socket, "", selected.refs, sources); err != nil {
 		return fmt.Errorf("delete selected disk checkpoints: %w", err)
 	}
+	pending, err := pendingCheckpointGroups(sb)
+	if err != nil {
+		return err
+	}
+	if pending == nil {
+		pending = map[string]bool{}
+	}
+	for id := range selected.pendingGroups {
+		pending[id] = true
+	}
+	if len(pending) > 0 {
+		selected.pendingGroups = pending
+		selected.waitingCompletion = true
+		return errCheckpointCompletionPending
+	}
 	return nil
+}
+
+// Observe content facts independently of the retired execution row. The existing
+// per-SID worker polls with its existing retry backoff; no Holder process or RunDir is kept
+// alive for collection. Storage interpretation and deletion stay in the tool.
+func pendingCheckpointGroups(sb *types.Sandbox) (map[string]bool, error) {
+	dir := filepath.Join(sb.BaseDir, "checkpoint")
+	if _, err := os.Stat(filepath.Join(dir, ".holder")); errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	} else if err != nil {
+		return nil, err
+	}
+	store, err := holder.NewStore(dir)
+	if err != nil {
+		return nil, err
+	}
+	records, err := store.Records()
+	if err != nil {
+		return nil, err
+	}
+	pending := map[string]bool{}
+	for _, record := range records {
+		if record.Origin.Kind != "checkpoint" || record.Deleted || record.Deleting {
+			continue
+		}
+		g, _, err := checkpoint.ReadRecord(dir, record.ID)
+		if err != nil {
+			return nil, err
+		}
+		if g.Capture.Run.SandboxID != sb.ID || g.Capture.Run.InstanceID != sb.InstanceID {
+			continue
+		}
+		state, err := g.State(dir)
+		if err != nil {
+			return nil, err
+		}
+		if !state.AllLocal {
+			pending[g.ID] = true
+		}
+	}
+	return pending, nil
 }
