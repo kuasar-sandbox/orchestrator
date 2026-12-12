@@ -150,6 +150,13 @@ def memory_descriptor(path):
 
 def memory_details(path):
     """Resolve capture semantics from the exact descriptor identity."""
+    path = Path(path).resolve()
+    if path.suffix == ".bundle":
+        expected = "file://" + path.name + "@manifest:" + path.stem
+        records = [r for r in object_captures(path.parent)
+                   if r["snapshot_ref"].split("@runtime:", 1)[0] == expected]
+        assert len(records) == 1, (expected, records)
+        return records[0]["origin"]["descriptor"]["descriptor"]
     descriptor = memory_descriptor(path)
     if descriptor["version"] == 1:
         return descriptor
@@ -157,6 +164,31 @@ def memory_details(path):
     details = record["origin"]["descriptor"]["descriptor"]
     assert details["version"] == 1 and details["memory_id"] == descriptor["memory_id"], details
     return details
+
+
+def memory_version(path, timeout=60):
+    """Observe one exact cumulative memory version and its persistent DIFF."""
+    directory = Path(path).parent
+    descriptor = memory_details(path)
+    assert not descriptor.get("working_set", False), descriptor
+    deadline = time.monotonic() + timeout
+    while True:
+        record = object_capture(directory, memory_id=descriptor["memory_id"])
+        assert record["committed"] and record["runtime_retired"] and not record["deleted"], record
+        if record["file_ready"]:
+            break
+        assert time.monotonic() < deadline, ("memory version did not become local", record)
+        time.sleep(.05)
+    version = record["memory_version"]
+    assert version and version["version"] == 1, record
+    assert version["memory_id"] == descriptor["memory_id"] and version["checkpoint_id"] == descriptor["checkpoint_id"], record
+    assert version["generation"] > 0 and version["size"] == descriptor["size"] and version["base_id"], record
+    assert re.fullmatch(r"[A-Za-z0-9_-]{1,128}", version["diff_id"]), version
+    relative = "memory/diffs/" + version["diff_id"] + ".diff"
+    assert record["versions"] == [{"path": relative, "diff_id": version["diff_id"], "checkpoint_id": version["checkpoint_id"]}], record
+    assert record["payload_ref"] == "@kuasar.memory." + version["memory_id"], record
+    assert (directory / relative).is_file() and not (directory / relative).is_symlink(), relative
+    return {"descriptor": descriptor, "version": version}
 
 
 def local_artifact(database, sid):
@@ -174,11 +206,17 @@ def local_artifact(database, sid):
 def local_metadata(database, sid):
     path, names, result = local_artifact(database, sid)
     assert set(names) == {"sandbox.runtime.cfg", "checkpoint.json"}, names
-    assert result["version"] == 1, result
+    assert result["version"] in (1, 2, 3), result
+    if result.get("generation") or result["version"] == 3:
+        assert re.fullmatch(r"[0-9a-f]{32}", result.get("generation", "")), result
+    if result["version"] == 3:
+        assert re.fullmatch(r"[A-Za-z0-9_-]{1,128}", result.get("holder", "")), result
+    else:
+        assert not result.get("holder"), result
     checkpoint_id(result["checkpoint_id"])
     disks = [result["root"], *(result.get("disks") or [])]
     ids = [disk["diff_id"] for disk in disks]
-    assert len(ids) == len(set(ids)) and all(value and value not in (".", "..") and "/" not in value and "\\" not in value for value in ids), result
+    assert len(ids) == len(set(ids)) and all(re.fullmatch(r"[A-Za-z0-9_-]{1,128}", value) for value in ids), result
     result["artifact"] = str(path)
     return result
 
@@ -289,7 +327,8 @@ def managed_memory(database, sid, node_ctl, control_socket, resource_socket, log
     assert parent_ack, 'exact logical retirement ACK missing'
     old_owner = owners.get(producer['run_id'])
     if old_owner:
-        assert old_owner.get('role') == 'memory-holder' and old_owner.get('parent_retired'), old_owner
+        assert old_owner.get('role') == 'checkpoint-holder' and old_owner.get('parent_retired'), old_owner
+        assert old_owner['group_id'] == record['holder_cid'], (old_owner, record)
         assert old_owner['memory_id'] == record['memory_id'], old_owner
     deadline = time.monotonic() + 10
     while True:

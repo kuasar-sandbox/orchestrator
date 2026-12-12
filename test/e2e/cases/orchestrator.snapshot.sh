@@ -36,9 +36,14 @@ B_ARTIFACT="$(readlink -f "$B_LOCAL")"
 B_LOCAL_PAIR=$(checkpoint_pair "$SID" snapshot "$B_LOCAL") || fail "invalid B capture pair"
 "$BIN/sandbox-ctl" info --json "$B_LOCAL" >"$WORK/b-local.json"
 checkpoint_local_metadata "$SID" "$WORK/b-checkpoint.json"
+PYTHONPATH="$SCRIPT_DIR" python3 - "$B_ARTIFACT" >"$WORK/b-memory.json" <<'PY_B_MEMORY'
+import json, sys
+from disk_checkpoint import memory_version
+print(json.dumps(memory_version(sys.argv[1])))
+PY_B_MEMORY
 exec_through_connect "$SID" "$EXEC_TOKEN" "BASELINE_RESTORE_$RANDOM"
 EXACT_EXEC_TOKEN="$(issue_exec_session "$SID" "$AK" '{"conditions":[{"expr":"request.argv == [\"/bin/true\"]"}]}')"
-# ---- local B -> working-set W -> independent portable publication --------
+# ---- local B -> cumulative W -> independent portable publication --------
 # The second local Pause keeps memory self separate and creates a fresh version
 # in the same DIFF. The W-only marker proves the new version captures its writes.
 W_DISK_PERSIST="W_DISK_PERSIST_$RANDOM"
@@ -46,11 +51,12 @@ python3 "$WORK/envd_exec.py" "$ENVD_SOCK" "$ENVD_TOKEN" \
     "echo $W_DISK_PERSIST > /home/user/working-set-disk.txt" >"$WORK/w-disk-write.out" 2>&1 || true
 grep -q 'EXIT_CODE 0' "$WORK/w-disk-write.out" \
     || { sed 's/^/  guest| /' "$WORK/w-disk-write.out"; fail "write W-only disk marker"; }
-# Retiring B's old E metadata before promotion proves publish treats B.snapshot
-# as an opaque memory lower rather than following its obsolete disk version.
+# Retire B's S/E carriers before promotion: W owns a cumulative version and
+# must publish without reopening obsolete local history.
 PORTABLE_W_CALL=$(snapshot_argv_count)
 freeze_service_probe || fail "envd freeze service disappeared before portable W pause"
 FREEZE_COUNTER_BEFORE_W=$FREEZE_COUNTER
+FREEZE_OBSERVATION_START_W=$(freeze_service_clock)
 PORTABLE_W_RUN_ID=$(sandbox_run_id "$SID")
 [ -n "$PORTABLE_W_RUN_ID" ] || fail "working-set source runner id is empty"
 code=$(req POST "/sandboxes/$SID/pause" "$AK" \
@@ -58,7 +64,7 @@ code=$(req POST "/sandboxes/$SID/pause" "$AK" \
 [ "$code" = "204" ] || { cat "$WORK/resp.body"; fail "portable W pause=$code (want 204)"; }
 assert_snapshot_argv "$PORTABLE_W_CALL" \
     checkpoint create --json --path-id "$SID" --run-root "$EXECUTE_RUN_ROOT/sandboxes" --snapshot=true \
-    --merge-ref=false --drop-caches=false \
+    --drop-caches=false \
     || fail "portable W Pause policy did not reach sandbox-ctl exactly"
 W_PORTABLE_LOCAL="$CHECKPOINT_ROOT/$SID/checkpoint/$SID.snapshot"
 [ -f "$W_PORTABLE_LOCAL" ] || fail "working-set Pause did not create $W_PORTABLE_LOCAL"
@@ -71,10 +77,11 @@ wait_unit_journal_contains "$PORTABLE_W_UNIT" \
     'quiesce: guest acked (drop_caches=skipped' "$WORK/w-portable-local.journal" \
     || { tail -40 "$WORK/w-portable-local.journal" | sed 's/^/  unit| /'; fail "working-set Pause did not preserve guest page cache"; }
 wait_paused_cleanup "$SID" || fail "W checkpoint cleanup did not finish"
+FREEZE_PAUSED_W=$(freeze_service_clock)
 checkpoint_local_metadata "$SID" "$WORK/w-checkpoint.json"
-B_RUNTIME_ARTIFACT=$(PYTHONPATH="$SCRIPT_DIR" python3 - "$WORK/b-local.json" "$WORK/w-portable-local.json" "$B_LOCAL_PAIR" "$WORK/b-checkpoint.json" "$WORK/w-checkpoint.json" "$W_PORTABLE_ARTIFACT" <<'PY'
+B_RUNTIME_ARTIFACT=$(PYTHONPATH="$SCRIPT_DIR" python3 - "$WORK/b-local.json" "$WORK/w-portable-local.json" "$B_LOCAL_PAIR" "$WORK/b-checkpoint.json" "$WORK/w-checkpoint.json" "$W_PORTABLE_ARTIFACT" "$WORK/b-memory.json" <<'PY'
 import json, os, sys
-from disk_checkpoint import memory_details, wait_memory_collected
+from disk_checkpoint import memory_version, wait_memory_collected
 
 with open(sys.argv[1], encoding="utf-8") as source:
     parent = json.load(source)
@@ -83,18 +90,21 @@ with open(sys.argv[2], encoding="utf-8") as source:
 
 parent_refs = parent.get("FromRefs") or []
 memory_refs = working.get("FromRefs") or []
-# Fast local capture stores its exact local parent in the descriptor; only
-# the opaque external suffix belongs to snapshot.cfg. Publication below must
-# still materialize one historical H before that unchanged external suffix.
+# The frozen descriptor retains its input identity; both the local cumulative
+# version and publication preserve only the external baseline in snapshot.cfg.
 if memory_refs != parent_refs:
     raise SystemExit(f"working-set external suffix={memory_refs!r}, want {parent_refs!r}")
-descriptor = memory_details(sys.argv[6])
+evidence = memory_version(sys.argv[6])
+descriptor = evidence["descriptor"]
 parent_ref = json.loads(sys.argv[3])[2]
 expected_parent = "file://" + os.path.join(os.path.dirname(sys.argv[6]), parent_ref.split("@runtime:", 1)[0].removeprefix("file://"))
 assert descriptor.get("parents") == [expected_parent], (descriptor, expected_parent)
-assert descriptor.get("working_set") is True, descriptor
+assert not descriptor.get("working_set", False), descriptor
 parent_path = expected_parent.removeprefix("file://").split("@", 1)[0]
-parent_descriptor = memory_details(parent_path)
+previous = json.load(open(sys.argv[7]))
+parent_descriptor = previous["descriptor"]
+assert evidence["version"]["diff_id"] == previous["version"]["diff_id"], (evidence, previous)
+assert evidence["version"]["generation"] > previous["version"]["generation"], (evidence, previous)
 assert descriptor["memory_id"] != parent_descriptor["memory_id"], (descriptor, parent_descriptor)
 
 with open(sys.argv[4], encoding="utf-8") as source:
@@ -110,13 +120,13 @@ assert before["artifact"] != after["artifact"], (before, after)
 # wait_paused_cleanup already proved RunDir is gone. Holder-protected BaseDir
 # garbage is collected asynchronously after saving, without delaying Pause.
 print("checkpoint GC:", json.dumps(wait_memory_collected(os.path.dirname(sys.argv[6]),
-      descriptor["memory_id"], [before["artifact"]])), file=sys.stderr)
+      descriptor["memory_id"], [before["artifact"], parent_path])), file=sys.stderr)
 print(before["artifact"])
 PY
 ) || fail "local B/W graph validation failed"
 [ ! -e "$B_RUNTIME_ARTIFACT" ] || fail "obsolete B runtime metadata remains after managed checkpoint cleanup: $B_RUNTIME_ARTIFACT"
-[ -e "$B_ARTIFACT" ] || fail "W still needs B's memory lower"
-echo "==> PASS: W retains B memory, reuses its DIFF with a new version and retires obsolete B runtime metadata"
+[ ! -e "$B_ARTIFACT" ] || fail "obsolete B memory carrier remains after cumulative W localized"
+echo "==> PASS: W preserves memory in the same DIFF with a new version and retires obsolete B S/E carriers"
 
 W_LOCAL_PAIR=$(checkpoint_pair "$SID" snapshot "$W_PORTABLE_LOCAL") || fail "invalid W capture pair"
 W_RUNTIME_REF=$(checkpoint_runtime_ref "$W_LOCAL_PAIR" "$CHECKPOINT_ROOT/$SID/checkpoint")
@@ -159,22 +169,19 @@ with open(sys.argv[2], encoding="utf-8") as source:
     parent = json.load(source)
 refs = working.get("FromRefs") or []
 parent_refs = parent.get("FromRefs") or []
-if len(refs) != len(parent_refs) + 1:
+if refs != parent_refs:
     raise SystemExit(
-        f"portable W from_refs={refs!r}, want {len(parent_refs) + 1} published memory layers"
+        f"portable W from_refs={refs!r}, want the unchanged external baseline {parent_refs!r}"
     )
 invalid_refs = [ref for ref in refs if re.fullmatch(r"manifest://[0-9a-f]{64}", ref) is None]
 if invalid_refs:
     raise SystemExit(f"portable W has non-manifest memory refs: {invalid_refs!r}")
-if refs[0] == sys.argv[3].split("@runtime:", 1)[0]:
-    raise SystemExit("portable W self and B memory lower collapsed to one ref")
-if refs[1:] != parent_refs:
-    raise SystemExit(f"portable W changed the external suffix: {refs[1:]!r}, want {parent_refs!r}")
+assert refs and sys.argv[3].split("@runtime:", 1)[0] not in refs, refs
 print(refs[0][len("manifest://"):], len(refs))
 PY
 ) || fail "portable W/B layer validation failed"
-read -r PORTABLE_B_KEY PORTABLE_PARENT_LAYERS <<<"$PORTABLE_LAYER_SUMMARY"
-echo "==> PASS: independent keep-source export published distinct W self and opaque B memory layer"
+read -r PORTABLE_BASELINE_KEY PORTABLE_PARENT_LAYERS <<<"$PORTABLE_LAYER_SUMMARY"
+echo "==> PASS: independent keep-source export published cumulative W with its external baseline"
 
 exec_argv_denied_through_connect "$SID" "$EXACT_EXEC_TOKEN"
 wait_sandbox_state "$SID" paused 20 \
@@ -183,6 +190,7 @@ wait_proxy_traffic_stats "$SID" paused \
     || fail "condition-denied direct exec changed paused traffic accounting"
 RESUME_MARK="PORTABLE_W_RESUME_$RANDOM"
 W_RESUME_RUN_CALL=$(run_argv_count)
+FREEZE_RESUME_W=$(freeze_service_clock)
 exec_through_connect "$SID" "$EXEC_TOKEN" "$RESUME_MARK"
 resumed=""
 for _ in $(seq 1 90); do
@@ -195,8 +203,9 @@ done
 freeze_service_probe || fail "envd freeze service/listener missing after retained W resume"
 FREEZE_COUNTER_AFTER_W=$FREEZE_COUNTER
 FREEZE_DELTA_W=$((FREEZE_COUNTER_AFTER_W - FREEZE_COUNTER_BEFORE_W))
-[ "$FREEZE_DELTA_W" -ge 0 ] && [ "$FREEZE_DELTA_W" -lt 100 ] \
-    || fail "envd service counter advanced across frozen W resume window: before=$FREEZE_COUNTER_BEFORE_W after=$FREEZE_COUNTER_AFTER_W"
+freeze_service_assert_window "$FREEZE_COUNTER_BEFORE_W" "$FREEZE_COUNTER_AFTER_W" \
+    "$FREEZE_OBSERVATION_START_W" "$FREEZE_PAUSED_W" "$FREEZE_RESUME_W" \
+    || fail "envd service counter advanced while paused"
 sleep 1
 freeze_service_probe || fail "envd freeze service stopped after retained W resume"
 [ "$FREEZE_COUNTER" -gt "$FREEZE_COUNTER_AFTER_W" ] \
@@ -204,7 +213,7 @@ freeze_service_probe || fail "envd freeze service stopped after retained W resum
 python3 "$WORK/envd_exec.py" "$ENVD_SOCK" "$ENVD_TOKEN" "cat /home/user/persist.txt" \
     >"$WORK/portable-read.out" 2>&1 || true
 grep -q "$PERSIST" "$WORK/portable-read.out" || { sed 's/^/  guest| /' "$WORK/portable-read.out"; fail "retained W lost guest state"; }
-# The working-set memory intentionally retained guest cache, so evict it before
+# The cumulative memory intentionally retained guest cache, so evict it before
 # reading the W-only file. This makes the assertion prove the retained local
 # checkpoint's disk artifact, independently of the restored memory self/lower chain.
 "$BIN/sandbox-ctl" exec --path-id "$SID" --run-root "$EXECUTE_RUN_ROOT/sandboxes" -- /bin/sh -c \
@@ -272,8 +281,8 @@ wait_unit_journal_contains "$KMT_RESTORE_UNIT" \
     "$WORK/kmt-w.journal" || { tail -40 "$WORK/kmt-w.journal" | sed 's/^/  unit| /'; fail "KMT restore did not prefetch W self from the manifest store"; }
 KMT_MANIFEST_PREFETCH_COUNT=$(grep -Fc 'memory prefetch started backend=manifest' "$WORK/kmt-w.journal" || true)
 [ "$KMT_MANIFEST_PREFETCH_COUNT" = "1" ] || fail "KMT restore started $KMT_MANIFEST_PREFETCH_COUNT manifest prefetches, want W self only"
-grep -Fq "memory prefetch started backend=manifest parent_layers=$PORTABLE_PARENT_LAYERS key=$PORTABLE_B_KEY" \
-    "$WORK/kmt-w.journal" && fail "KMT restore prefetched B memory lower"
+grep -Fq "memory prefetch started backend=manifest parent_layers=$PORTABLE_PARENT_LAYERS key=$PORTABLE_BASELINE_KEY" \
+    "$WORK/kmt-w.journal" && fail "KMT restore prefetched the external memory baseline"
 echo "==> PASS: KMT Connect returned at $KMT_RETURN_STATE; immediate native exec parked, portable state restored, prefetch targeted W self only"
 code=$(req DELETE "/sandboxes/$SID" "$AK"); [ "$code" = "204" ] || fail "kill KMT-imported sandbox=$code (want 204)"
 wait_sandbox_state "$SID" missing 120 || fail "KMT sandbox delete finalizer retained durable row"
@@ -310,7 +319,6 @@ code=$(req POST "/sandboxes/$SID/pause" "$AK" '{}')
 [ "$code" = "204" ] || { cat "$WORK/resp.body"; fail "bundle pause=$code"; }
 assert_snapshot_argv "$BUNDLE_CALL" \
     checkpoint create --json --path-id "$SID" --run-root "$EXECUTE_RUN_ROOT/sandboxes" --snapshot=true \
-    --merge-ref=false \
     || fail "bundle Pause capture arguments changed"
 BUNDLE_LOCAL="$CHECKPOINT_ROOT/$SID/checkpoint/$SID.snapshot"
 [ -L "$BUNDLE_LOCAL" ] || fail "bundle Pause did not retain $BUNDLE_LOCAL symlink"
@@ -336,7 +344,6 @@ code=$(req POST "/sandboxes/$SID/pause" "$AK" '{}')
 [ "$code" = "204" ] || { cat "$WORK/resp.body"; fail "bundle B pause=$code"; }
 assert_snapshot_argv "$BUNDLE_B_CALL" \
     checkpoint create --json --path-id "$SID" --run-root "$EXECUTE_RUN_ROOT/sandboxes" --snapshot=true \
-    --merge-ref=false \
     || fail "bundle B Pause capture arguments changed"
 BUNDLE_B_TARGET=$(readlink -f "$BUNDLE_LOCAL")
 BUNDLE_B_KEY=$(basename "$BUNDLE_B_TARGET" .bundle)
@@ -345,9 +352,8 @@ BUNDLE_B_KEY=$(basename "$BUNDLE_B_TARGET" .bundle)
 MANIFEST_KEY="$MK" "$BIN/sandbox-ctl" info --json --manifest-config "$WORK/manifest.yaml" \
     "$BUNDLE_B_TARGET" >"$WORK/bundle-b.json" || fail "bundle B snapshot.cfg is unreadable"
 BUNDLE_B_PAIR=$(checkpoint_pair "$SID" snapshot "$BUNDLE_LOCAL") || fail "invalid Bundle B capture pair"
-# Local capture keeps its history behind the memory descriptor, just like
-# tarstream. Its public snapshot.cfg retains only the external suffix. A is
-# still a necessary carrier; the actual B restore below must consume it.
+# Bundle capture also creates cumulative memory. Its public snapshot.cfg
+# retains only the external suffix, and B can retire the obsolete A carriers.
 python3 - "$WORK/bundle-b.json" "$WORK/bundle-local.json" "$BUNDLE_A_PAIR" "$BUNDLE_B_PAIR" "$BUNDLE_B_KEY" <<'PY_BUNDLE_LOCAL_B' \
     || fail "local Bundle B changed its external suffix or capture identity"
 import json, sys
@@ -357,11 +363,16 @@ before, after = (json.loads(raw) for raw in sys.argv[3:5])
 assert after[2].split("@runtime:", 1)[0] == "file://" + sys.argv[5] + ".bundle@manifest:" + sys.argv[5], after
 assert before[2].split("@runtime:", 1)[0] != after[2].split("@runtime:", 1)[0] and before[3] != after[3], (before, after)
 PY_BUNDLE_LOCAL_B
-[ -e "$BUNDLE_TARGET" ] || fail "local Bundle B lost necessary A memory carrier"
+PYTHONPATH="$SCRIPT_DIR" python3 - "$BUNDLE_B_TARGET" "$BUNDLE_TARGET" <<'PY_BUNDLE_GC'
+import json, pathlib, sys
+from disk_checkpoint import memory_version, wait_memory_collected
+evidence = memory_version(sys.argv[1])
+print(json.dumps(wait_memory_collected(pathlib.Path(sys.argv[1]).parent,
+      evidence["descriptor"]["memory_id"], [sys.argv[2]])))
+PY_BUNDLE_GC
 
-# Ordinary publication materializes one portable H. A named location stores
-# each logical object in its own Bundle; it does not embed full local A/B into
-# the new root. Validate that existing format through the public CLI.
+# Publication materializes the cumulative memory in one portable root. A named
+# location stores each logical object in its own Bundle; obsolete A is absent.
 BUNDLE_PUBLISH_DIR="$WORK/bundle-portable"
 BUNDLE_B_PORTABLE_REF=$(MANIFEST_KEY="$MK" "$BIN/sandbox-ctl" publish --quiet \
     --manifest-config "$WORK/manifest.yaml" --to-ref-location "bundle=file://$BUNDLE_PUBLISH_DIR" "$BUNDLE_B_TARGET") \
@@ -372,27 +383,27 @@ MANIFEST_KEY="$MK" "$BIN/sandbox-ctl" info --json --manifest-config "$WORK/manif
 [ "$(checkpoint_pair "$SID" snapshot "$BUNDLE_LOCAL")" = "$BUNDLE_B_PAIR" ] \
     || fail "portable Bundle B publication changed the retained local pair"
 python3 - "$WORK/bundle-b-portable.json" "$WORK/bundle-local.json" "$BUNDLE_PUBLISH_DIR" "$BUNDLE_B_PORTABLE_REF" "$BUNDLE_A_KEY" "$BUNDLE_B_KEY" <<'PY_BUNDLE_B' \
-    || fail "portable Bundle B does not own one historical memory layer"
+    || fail "portable Bundle B did not preserve the external baseline"
 import json, pathlib, re, sys, zipfile
 with open(sys.argv[1], encoding="utf-8") as stream:
     cfg = json.load(stream)
 with open(sys.argv[2], encoding="utf-8") as stream:
     parent = json.load(stream)
 refs, suffix = cfg.get("FromRefs") or [], parent.get("FromRefs") or []
-if len(refs) != 1 + len(suffix) or refs[1:] != suffix:
-    raise SystemExit(f"B memory refs={refs!r}, want one history plus inherited {suffix!r}")
+if refs != suffix:
+    raise SystemExit(f"B memory refs={refs!r}, want inherited baseline {suffix!r}")
 def located_key(ref):
     match = re.fullmatch(r"file://([0-9a-f]{64})\.bundle@manifest:\1@location:bundle", ref) if isinstance(ref, str) else None
     if not match:
         raise SystemExit(f"not a canonical published Bundle selector: {ref!r}")
     return match[1]
 # The full root has already been opened by sandbox-ctl info above.
-root, history = located_key(sys.argv[4].split("@runtime:", 1)[0]), located_key(refs[0])
-if root == history:
-    raise SystemExit("B memory graph references its own root")
-if root in sys.argv[5:] or history in sys.argv[5:]:
-    raise SystemExit("portable B reused a full local Snapshot as root/history")
-for key in (root, history):
+root = located_key(sys.argv[4].split("@runtime:", 1)[0])
+if "manifest://" + root in refs:
+    raise SystemExit("memory graph references its own root")
+if root in sys.argv[5:]:
+    raise SystemExit("portable B reused a full local Snapshot as root")
+for key in (root,):
     with zipfile.ZipFile(pathlib.Path(sys.argv[3]) / (key + ".bundle")) as archive:
         names = set(archive.namelist())
     if "bundle/refs" in names:
@@ -426,7 +437,6 @@ code=$(req POST "/sandboxes/$SID/pause" "$AK" '{}')
 [ "$code" = "204" ] || { cat "$WORK/resp.body"; fail "bundle C promote pause=$code"; }
 assert_snapshot_argv "$BUNDLE_PROMOTE_CALL" \
     checkpoint create --json --path-id "$SID" --run-root "$EXECUTE_RUN_ROOT/sandboxes" --snapshot=true \
-    --merge-ref=false \
     || fail "bundle C Pause capture arguments changed"
 BUNDLE_PROMOTE_TARGET=$(readlink -f "$BUNDLE_LOCAL")
 BUNDLE_ROOT_KEY=$(basename "$BUNDLE_PROMOTE_TARGET" .bundle)
@@ -445,8 +455,13 @@ before, after = (json.loads(raw) for raw in sys.argv[3:5])
 assert after[2].split("@runtime:", 1)[0] == "file://" + sys.argv[5] + ".bundle@manifest:" + sys.argv[5], after
 assert before[2].split("@runtime:", 1)[0] != after[2].split("@runtime:", 1)[0] and before[3] != after[3], (before, after)
 PY_BUNDLE_LOCAL_C
-[ -e "$BUNDLE_B_TARGET" ] && [ -e "$BUNDLE_TARGET" ] \
-    || fail "local Bundle C lost necessary A/B memory carriers"
+PYTHONPATH="$SCRIPT_DIR" python3 - "$BUNDLE_PROMOTE_TARGET" "$BUNDLE_B_TARGET" "$BUNDLE_TARGET" <<'PY_BUNDLE_GC'
+import json, pathlib, sys
+from disk_checkpoint import memory_version, wait_memory_collected
+evidence = memory_version(sys.argv[1])
+print(json.dumps(wait_memory_collected(pathlib.Path(sys.argv[1]).parent,
+      evidence["descriptor"]["memory_id"], sys.argv[2:])))
+PY_BUNDLE_GC
 BUNDLE_C_PORTABLE_REF=$(MANIFEST_KEY="$MK" "$BIN/sandbox-ctl" publish --quiet \
     --manifest-config "$WORK/manifest.yaml" --to-ref-location "bundle=file://$BUNDLE_PUBLISH_DIR" "$BUNDLE_PROMOTE_TARGET") \
     || fail "publish local Bundle C to portable Bundle graph"
@@ -458,18 +473,20 @@ python3 - "$WORK/bundle-c-portable.json" "$WORK/bundle-local.json" "$BUNDLE_PUBL
 import json, pathlib, re, sys, zipfile
 current, first = (json.load(open(path)) for path in sys.argv[1:3])
 refs, suffix = current.get("FromRefs") or [], first.get("FromRefs") or []
-if len(refs) != 1 + len(suffix) or refs[1:] != suffix:
-    raise SystemExit(f"C memory refs={refs!r}, want one new history plus {suffix!r}")
+if refs != suffix:
+    raise SystemExit(f"C memory refs={refs!r}, want inherited baseline {suffix!r}")
 def located_key(ref):
     match = re.fullmatch(r"file://([0-9a-f]{64})\.bundle@manifest:\1@location:bundle", ref) if isinstance(ref, str) else None
     if not match:
         raise SystemExit(f"not a canonical published Bundle selector: {ref!r}")
     return match[1]
 # The full root has already been opened by sandbox-ctl info above.
-root, history = located_key(sys.argv[4].split("@runtime:", 1)[0]), located_key(refs[0])
-if history == root or history in sys.argv[5:] or root in sys.argv[5:]:
-    raise SystemExit(f"history did not receive a new immutable identity: {refs[0]}")
-for key in (root, history):
+root = located_key(sys.argv[4].split("@runtime:", 1)[0])
+if "manifest://" + root in refs:
+    raise SystemExit("memory graph references its own root")
+if root in sys.argv[5:]:
+    raise SystemExit(f"cumulative root did not receive a portable identity: {root}")
+for key in (root,):
     with zipfile.ZipFile(pathlib.Path(sys.argv[3]) / (key + ".bundle")) as archive:
         names = set(archive.namelist())
     if "bundle/refs" in names or {name for name in names if name.startswith("manifest/")} != {"manifest/" + key}:
@@ -477,8 +494,7 @@ for key in (root, history):
 PY_BUNDLE
 [ "$(checkpoint_pair "$SID" snapshot "$BUNDLE_LOCAL")" = "$BUNDLE_LOCAL_PAIR" ] \
     || fail "portable Bundle C publication changed the retained local pair"
-[ -e "$BUNDLE_B_TARGET" ] && [ -e "$BUNDLE_TARGET" ] \
-    || fail "portable publication removed still-required local A/B carriers"
+[ -e "$BUNDLE_PROMOTE_TARGET" ] || fail "portable publication removed retained local C"
 E2B_API_KEY="$AK" "$ORCH_BIN_DIR/node-ctl" export-sandbox "$SID" \
     --keep-source --json --socket "$WORK/node-ctl.socket" >"$WORK/bundle-publish.json" \
     || fail "bundle keep-source export failed"
@@ -501,9 +517,10 @@ python3 - "$WORK/bundle-remote.json" "$WORK/bundle-local.json" "$BUNDLE_REMOTE_R
 import json, re, sys
 current, first = (json.load(open(path)) for path in sys.argv[1:3])
 refs, suffix = current.get("FromRefs") or [], first.get("FromRefs") or []
-assert len(refs) == 1 + len(suffix) and refs[1:] == suffix, (refs, suffix)
+assert refs == suffix, (refs, suffix)
 assert all(isinstance(ref, str) and re.fullmatch(r"manifest://[0-9a-f]{64}", ref) for ref in refs), refs
-assert refs[0] != sys.argv[3].split("@runtime:", 1)[0] and refs[0].removeprefix("manifest://") not in sys.argv[4:], refs
+assert sys.argv[3].split("@runtime:", 1)[0] not in refs, refs
+assert sys.argv[3].split("@runtime:", 1)[0].removeprefix("manifest://") not in sys.argv[4:], sys.argv[3]
 PY_BUNDLE_STORE
 exec_through_connect "$SID" "$EXEC_TOKEN" "BUNDLE_LOCAL_RESUME_$RANDOM"
 wait_sandbox_state "$SID" running 20 || fail "retained Bundle C did not resume from its local checkpoint"

@@ -43,6 +43,35 @@ holder_cleanup() {
             rm -f -- "$FILLER"
             stop_orchestrator
             stop_owned_units "$RUNNER_PREFIX" "$BUILDER_PREFIX"
+            # Detached group holders survive ordinary unit teardown. On failure,
+            # retire only this private fixture's exact PID/start-time/boot peers;
+            # pidfds prevent signaling a reused PID during cleanup.
+            if ! python3 - "$CHECKPOINT_ROOT" "${SID:-}" <<'PY_HOLDER_CLEANUP'
+import os, pathlib, signal, sys, time
+from holder_records import alive, captures
+root,sid=pathlib.Path(sys.argv[1]),sys.argv[2]
+peers=[]
+if sid:
+    for r in captures(root/sid/'checkpoint'):
+        peer=r['holder']
+        assert r['producer']['sandbox_id']==sid,r
+        if not peer or not alive(peer):continue
+        try:
+            fd=os.pidfd_open(peer['pid'])
+        except ProcessLookupError:
+            continue
+        try:
+            if alive(peer):
+                signal.pidfd_send_signal(fd,signal.SIGKILL)
+                peers.append(peer)
+        finally:
+            os.close(fd)
+    deadline=time.monotonic()+10
+    while any(alive(peer) for peer in peers):
+        assert time.monotonic()<deadline,'owned holder did not exit'
+        time.sleep(.05)
+PY_HOLDER_CLEANUP
+            then E2E_KEEP=1; status=1; fi
             if ! umount -- "$CHECKPOINT_ROOT"; then E2E_KEEP=1; status=1; fi
         else
             echo 'mount identity changed; preserving owned recovery state' >&2
@@ -63,6 +92,8 @@ printf '%s\t%s\n' "$MOUNT_ID" "$CHECKPOINT_ROOT" >"$CASE_OUT/mount-identity.txt"
 REQ_CHECKPOINT_HEADER='{"max_checkpoints":0}'
 code=$(req POST /sandboxes "$AK" "{\"templateID\":\"$TEMPLATE\"}")
 [ "$code" = 400 ] || fail "zero quota accepted: $code"
+create_memory_guest() {
+    local label=$1
 REQ_RESOURCE_HEADER='{"capacity":{"cpu":1,"memory":"512MiB"},"allocatable":{"cpu":1,"memory":"512MiB"}}'
 REQ_CHECKPOINT_HEADER='{"max_checkpoints":2}'
 create_guest "{\"templateID\":\"$TEMPLATE\",\"timeout\":1200}"
@@ -90,14 +121,16 @@ while True:
 PY
 nohup python3 /home/user/holder-memory.py >/home/user/holder-memory.log 2>&1 </dev/null &'
 for _ in $(seq 1 100); do
-    if checkpoint_guest /bin/cat /home/user/holder-status >"$CASE_OUT/memory-before.json" 2>/dev/null; then break; fi
+    if checkpoint_guest /bin/cat /home/user/holder-status >"$CASE_OUT/memory-$label-before.json" 2>/dev/null; then break; fi
     sleep .2
 done
-python3 - "$CASE_OUT/memory-before.json" <<'PY'
+python3 - "$CASE_OUT/memory-$label-before.json" <<'PY'
 import json,sys
 assert json.load(open(sys.argv[1]))['counter']>0
 PY
-cp "$CASE_OUT/memory-before.json" "$CASE_OUT/memory-expected.json"
+cp "$CASE_OUT/memory-$label-before.json" "$CASE_OUT/memory-expected.json"
+}
+create_memory_guest initial
 check_memory() {
     checkpoint_guest /bin/cat /home/user/holder-status >"$CASE_OUT/memory-$1.json"
     python3 - "$CASE_OUT/memory-expected.json" "$CASE_OUT/memory-$1.json" <<'PY'
@@ -110,15 +143,19 @@ PY
 # the same bytes can deduplicate the payload and accidentally settle a holder.
 advance_memory() {
     checkpoint_guest python3 -c '
-import json,pathlib,sys,time
-wanted=int(sys.argv[1]);pathlib.Path("/home/user/holder-generation").write_text(str(wanted))
+import json,os,pathlib,sys,time
+wanted=int(sys.argv[1]);command=pathlib.Path("/home/user/holder-generation")
+temporary=command.with_suffix(".tmp");temporary.write_text(str(wanted));os.replace(temporary,command)
 deadline=time.monotonic()+30
 while True:
     status=json.loads(pathlib.Path("/home/user/holder-status").read_text())
     if status["generation"]==wanted:print(json.dumps(status));break
     assert time.monotonic()<deadline,"guest did not publish the requested generation"
     time.sleep(.05)
-' "$1" >"$CASE_OUT/memory-generation-$1.json"
+' "$1" >"$CASE_OUT/memory-generation-$1.json" || {
+        checkpoint_guest /bin/cat /home/user/holder-memory.log >&2 || true
+        fail 'guest memory workload did not advance'
+    }
     python3 - "$CASE_OUT/memory-expected.json" "$CASE_OUT/memory-generation-$1.json" <<'PY'
 import json,sys
 a,b=(json.load(open(p)) for p in sys.argv[1:])
@@ -128,8 +165,9 @@ PY
 }
 
 hold_payload_failure() {
+    [ "$(findmnt -rn -M "$CHECKPOINT_ROOT" -o ID)" = "$MOUNT_ID" ] || fail 'mount identity changed before fault bound'
     python3 - "$CHECKPOINT_ROOT/$SID/checkpoint" "$CASE_OUT" "$1" <<'PY'
-import json,os,pathlib,resource,sys,time
+import json,os,pathlib,resource,subprocess,sys,time
 from holder_records import captures,read_capture
 root,out,label=pathlib.Path(sys.argv[1]),pathlib.Path(sys.argv[2]),sys.argv[3]
 known={json.loads(p.read_text())['capture_path'] for p in out.glob('*-file-limit.json')}
@@ -144,7 +182,7 @@ while True:
     r=read_capture(path)
     assert r['committed'] and r['runtime_retired'] and not r['file_ready'],'capture did not retain the new RAM obligation'
     identity()
-    if 'no space left on device' in r.get('save_error',''):break
+    if label not in ('a', 'terminal-a') or 'no space left on device' in r.get('save_error',''):break
     assert time.monotonic()<deadline,'holder did not encounter the injected ENOSPC'
     time.sleep(.02)
 # Bound only this exact, retired writer after observing the intended fault.
@@ -154,12 +192,19 @@ old=resource.prlimit(holder['pid'],resource.RLIMIT_FSIZE);limit=1024*1024
 assert old[0]==resource.RLIM_INFINITY or old[0]>limit,old
 resource.prlimit(holder['pid'],resource.RLIMIT_FSIZE,(limit,old[1]))
 (out/(label+'-file-limit.json')).write_text(json.dumps({'holder':holder,'previous':old,'soft_limit':limit,
-    'capture_path':str(path),'checkpoint_id':r['checkpoint_id'],'memory_id':r['memory_id'],'observed_error':r['save_error']}))
-while os.statvfs(root).f_bavail*os.statvfs(root).f_frsize<32*1024*1024:
-    identity()
-    assert time.monotonic()<deadline,'holder did not free the failed partial payload'
-    time.sleep(.02)
-print('retired holder payload bounded after real ENOSPC:',label,flush=True)
+    'capture_path':str(path),'checkpoint_id':r['checkpoint_id'],'memory_id':r['memory_id'],'observed_error':r.get('save_error','')}))
+# Cumulative DIFF writes retain partial progress. The first writer in each
+# fault phase must hit real ENOSPC; successors wait for that writer. Keep every
+# exact holder bounded and add only metadata headroom, without discarding data.
+if label in ('a', 'terminal-a'):
+    volume=root.parent.parent
+    v=os.statvfs(volume)
+    subprocess.run(['mount','-o',f'remount,size={v.f_blocks*v.f_frsize+128*1024*1024}',str(volume)],check=True)
+identity()
+r=read_capture(path)
+assert not r['file_ready'],r
+assert os.statvfs(root).f_bavail*os.statvfs(root).f_frsize>=32*1024*1024
+print('retired holder payload bounded:',label,flush=True)
 PY
 }
 release_payload_failures() {
@@ -303,6 +348,29 @@ PY
 resume_checkpoint_guest 0
 check_memory d
 ledger 3 1 d-running
+# The same-directory memory restore must carry the complete predecessor group,
+# even after A loses its named retention and later disks are already local.
+python3 - "$CHECKPOINT_ROOT/$SID/checkpoint" "$A" "$B" "$CASE_OUT/parent-retention.json" <<'PY'
+import json,pathlib,sys
+records={r["id"]:r for p in pathlib.Path(sys.argv[1],".holder").glob("*.json") for r in [json.loads(p.read_text())]}
+groups={r["origin"]["descriptor"]["checkpoint_id"]:(r,r["origin"]["descriptor"]) for r in records.values() if r["origin"]["kind"]=="checkpoint"}
+ar,a=groups[sys.argv[2]];br,b=groups[sys.argv[3]]
+assert not ar.get("deleting") and not ar.get("deleted"),"pending successor lost predecessor group"
+# Runtime refs are resolved absolute locators; manifest refs are relative and
+# may carry runtime attributes. Compare the actual protected S/E files.
+def local_path(ref):
+ assert ref.startswith("file://"),ref
+ path=pathlib.Path(ref[7:].split("@",1)[0])
+ return path if path.is_absolute() else pathlib.Path(sys.argv[1],path)
+parents=b.get("parents",[])
+pathlib.Path(sys.argv[4]).write_text(json.dumps({"predecessor":a,"successor":b},indent=2))
+assert any(all(local_path(p[k]).samefile(local_path(a[k])) for k in ["sandbox_ref","snapshot_ref"]) for p in parents),("memory restore lost whole-capture parent",parents,a["sandbox_ref"],a["snapshot_ref"])
+assert not records[b["memory"]["id"]].get("complete"),"memory fault ended before retention check"
+for g in [a,b]:
+ for disk in g["disks"]:
+  r=records[disk["id"]]
+  assert r.get("complete") and not r.get("deleting") and not r.get("deleted"),"pending memory lost predecessor disk"
+PY
 advance_memory 3
 named_pause d
 hold_payload_failure d
@@ -318,22 +386,36 @@ mount -o remount,size=3g "$CHECKPOINT_ROOT"
 [ "$(findmnt -rn -M "$CHECKPOINT_ROOT" -o ID)" = "$MOUNT_ID" ] || fail 'fault release replaced the mount'
 rm -f -- "$FILLER"
 release_payload_failures
+settled=0
 for _ in $(seq 1 300); do
-    if python3 - "$CHECKPOINT_ROOT/$SID/checkpoint" <<'PY'
+    if python3 - "$CHECKPOINT_ROOT/$SID/checkpoint" "$NAMED_ID" <<'PY'
 import json,pathlib,sys
 from holder_records import captures
 records=captures(sys.argv[1])
 assert len(records)==4
-raise SystemExit(0 if all(r['file_ready'] and not r['deleted'] for r in records) else 1)
+# Obsolete versions may already be collected after their successors become
+# local. A complete newest version proves the predecessor save chain finished;
+# collection intentionally clears completion on the older tombstones.
+latest=next(r for r in records if r['checkpoint_id']==sys.argv[2])
+raise SystemExit(0 if latest['file_ready'] and not latest['deleted'] and
+                all(r['file_ready'] or r['deleted'] for r in records) else 1)
 PY
-    then break; fi
+    then settled=1; break; fi
     sleep 1
 done
+[ "$settled" = 1 ] || fail 'pending captures did not finish localization'
 ledger 0 0 all-settled
 resume_checkpoint_guest 0
 check_memory final
 ledger 0 1 final-running
-# Reintroduce the same private storage fault after verifying ordinary recovery.
+# Start terminal cancellation in a fresh instance. GC of the first instance's
+# superseded cumulative versions can otherwise free blocks after filling the
+# volume, allowing a supposed blocked save to finish. Wait for its full deletion
+# before creating the new guest and measuring the storage fault budget.
+code=$(req DELETE "/sandboxes/$SID" "$AK")
+[ "$code" = 204 ] || fail "settled-holder delete=$code"
+wait_sandbox_state "$SID" missing 120 || fail 'settled sandbox deletion did not finish'
+create_memory_guest terminal
 # Terminal deletion must cancel every pending save before waiting for its unit;
 # serial SIGTERM waits would consume 20 seconds per detached holder.
 python3 - "$CHECKPOINT_ROOT" "$FILLER" <<'PY'
@@ -342,13 +424,13 @@ v=os.statvfs(sys.argv[1]);amount=v.f_bavail*v.f_frsize-64*1024*1024
 assert amount>0
 with open(sys.argv[2],'wb') as f:os.posix_fallocate(f.fileno(),0,amount);os.fsync(f.fileno())
 PY
-advance_memory 4
+advance_memory 1
 pause_checkpoint_guest snapshot 0
 hold_payload_failure terminal-a
 ledger 1 0 terminal-a-paused
 resume_checkpoint_guest 0
 check_memory terminal-b
-advance_memory 5
+advance_memory 2
 pause_checkpoint_guest snapshot 0
 hold_payload_failure terminal-b
 ledger 2 0 terminal-b-paused
