@@ -13,9 +13,8 @@ Documentation changes follow the shared [documentation contribution policy](http
 ## Contribution workflow
 
 Use a public Fork and a topic branch. Contributors can open issues, review changes
-and propose PRs without upstream write access. Maintainers review changes, arrange
-trusted validation and squash merge; direct pushes to upstream `main` are not the
-contribution path.
+and propose PRs without upstream write access. Maintainers review changes, verify
+the CI results and squash merge the PR. Do not push directly to upstream `main`.
 
 <a id="prepare-a-fork"></a>
 
@@ -423,9 +422,11 @@ Material directories remain component-scoped.
 
 ## CI and merge policy
 
-The trusted default-branch wrapper handles PR events; candidate workflows do not decide admission or obtain control-plane secrets. Every contributor may submit public Fork PRs. Privileged execution trust is separate from the right to contribute; maintainers arrange reviewed trusted candidates when required, preserving authorship and discussion.
+CI starts automatically on ready PRs from any public fork or the upstream repository. You need neither organization membership nor maintainer approval to start CI. Push updates to the same branch to run CI again on the original PR. Drafts wait until you mark them ready for review. Companion PRs may also come from public forks. CI verifies each companion's current base, head and integration commit.
 
-The [central CI contract](https://github.com/kuasar-sandbox/kuasar-sandbox/blob/main/docs/ci.md) is the sole authority for admission, exact integration evidence, companion declarations, reruns, credential boundaries and squash merge. Validate the current base/head and companion set; skipped or cancelled execution is not success, and admission or branch protection must not be bypassed. The public Fork/PR contribution workflow remains unchanged.
+The default-branch workflow handles admission. Candidate code receives no control-plane or release credentials.
+
+The [central CI contract](https://github.com/kuasar-sandbox/kuasar-sandbox/blob/main/docs/ci.md) is the sole authority for admission, exact integration evidence, companion declarations, reruns, credential boundaries and squash merge. Validate the current base, head and companion set. Require every mandatory check to pass and respect admission and branch protection rules.
 
 <a id="licensing-of-contributions"></a>
 

@@ -10,7 +10,7 @@
 
 ## 贡献流程
 
-使用公开 Fork 和主题分支。任何贡献者均可提 issue、review 或 PR，无须上游写权限。维护者负责审查、可信验证和 squash merge；不直接向上游 `main` 推送。
+使用公开 Fork 和主题分支。贡献者无需上游写权限即可提交 Issue、参与评审和提出 PR。维护者评审修改、核对 CI 结果并执行 squash merge。请勿直接推送至上游 `main`。
 
 <a id="prepare-a-fork"></a>
 
@@ -328,9 +328,11 @@ GOMAXPROCS=1 go test ./internal/cluster/metastore -run '^$' \
 
 ## CI 与合入规则
 
-可信默认分支 wrapper 处理 PR 事件；candidate workflow 不决定准入，也不取得控制面秘密。任何贡献者均可提交公开 Fork PR；受限 runner 的执行信任与提交权分开。维护者在需要时准备经审查的可信候选，保留原作者与讨论出处。
+来自任意公开 Fork 或上游仓库的 PR 进入 Ready 状态后，CI 都会自动运行，无需加入组织或等待维护者批准。向同一分支推送更新即可在原 PR 上重新验证。Draft PR 在转为 Ready 后开始验证。跨仓配套 PR（companion）也可以来自公开 Fork。CI 会逐一核对各 PR 当前的 base、head 和合并提交。
 
-[主项目 CI 契约](https://github.com/kuasar-sandbox/kuasar-sandbox/blob/main/docs/ci_zh.md)是准入条件、exact integration evidence、companion 声明、重新运行、凭据边界及 squash merge 的唯一权威。按当前 base/head 和 companion 集合重新验证；跳过/取消不等于成功，不绕过准入或分支保护。公开 Fork/PR 流程保持不变。
+默认分支的工作流负责准入。候选代码无法取得控制面或发行凭据。
+
+[主项目 CI 契约](https://github.com/kuasar-sandbox/kuasar-sandbox/blob/main/docs/ci_zh.md)是准入条件、exact integration evidence、companion 声明、重新运行、凭据边界及 squash merge 的唯一权威。按当前 base/head 和 companion 集合重新验证。必须完成所有必需检查，遵守准入规则和分支保护要求。
 
 <a id="licensing-of-contributions"></a>
 
