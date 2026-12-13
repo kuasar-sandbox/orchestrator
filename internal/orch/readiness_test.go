@@ -657,7 +657,8 @@ func TestFailedCreateEnvdInitTransitionsStartingToDead(t *testing.T) {
 	if lc.stops.Load() == 0 {
 		t.Fatal("failed create did not stop its runner")
 	}
-	for _, want := range []string{routesync.StateStarting, routesync.TypeRouteBarrier, routesync.StateStarting, routesync.StateStarting, routesync.StateDead} {
+	// Rollback withdraws the assigned IP before it can report dead.
+	for _, want := range []string{routesync.StateStarting, routesync.TypeRouteBarrier, routesync.StateStarting, routesync.StateStarting, routesync.StateStarting, routesync.StateDead} {
 		select {
 		case event := <-events:
 			switch want {
@@ -787,7 +788,8 @@ func TestResumeEnvdInitFailurePublishesStartingThenPaused(t *testing.T) {
 	if got := attempts.Load(); got != 1 {
 		t.Fatalf("non-204 envd /init attempts = %d, want 1", got)
 	}
-	for _, want := range []string{routesync.StateStarting, routesync.StateStarting, routesync.StateStarting, routesync.StatePaused} {
+	// Accept, bind, publish the network, withdraw it, then finish rollback.
+	for _, want := range []string{routesync.StateStarting, routesync.StateStarting, routesync.StateStarting, routesync.StateStarting, routesync.StatePaused} {
 		select {
 		case event := <-events:
 			if event.Kind != routesync.TypeUpsert || event.Route.State != want {

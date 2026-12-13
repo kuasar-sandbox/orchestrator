@@ -313,14 +313,9 @@ func (o *Orchestrator) clearRunningSandboxNetwork(ctx context.Context, sb *types
 	o.networkAllocationMu.Lock()
 	defer o.networkAllocationMu.Unlock()
 
-	if err := o.detachObservedSandboxPortLocked(ctx, port, sb, sb.RunID); err != nil && !errors.Is(err, vswitch.ErrPortNotAttached) {
+	if err := o.detachPortLocked(ctx, port, sb, sb.RunID); err != nil {
 		return fmt.Errorf("detach sandbox port %s: %w", port, err)
 	}
-	if o.detachedPortsPending == nil {
-		o.detachedPortsPending = make(map[string]struct{})
-	}
-	o.detachedPortsPending[port] = struct{}{}
-
 	cleared, err := o.st.ClearRunningNetwork(ctx, sb)
 	if err != nil {
 		return err
@@ -648,14 +643,9 @@ func (o *Orchestrator) clearDeletingSandboxNetwork(ctx context.Context, sb *type
 	o.networkAllocationMu.Lock()
 	defer o.networkAllocationMu.Unlock()
 
-	if err := o.detachObservedSandboxPortLocked(ctx, port, sb, sb.RunID); err != nil && !errors.Is(err, vswitch.ErrPortNotAttached) {
+	if err := o.detachPortLocked(ctx, port, sb, sb.RunID); err != nil {
 		return fmt.Errorf("detach sandbox port %s: %w", port, err)
 	}
-	if o.detachedPortsPending == nil {
-		o.detachedPortsPending = make(map[string]struct{})
-	}
-	o.detachedPortsPending[port] = struct{}{}
-
 	cleared, err := o.st.ClearDeletingNetwork(ctx, sb)
 	if err != nil {
 		return err
@@ -790,20 +780,19 @@ func (o *Orchestrator) sandboxUnitActive(ctx context.Context, unit string) (bool
 	return false, nil
 }
 
-// detachSandboxPort keeps allocation excluded until its caller durably clears
-// the corresponding owner. Without this fence, a later retry could detach a
-// connector slot that had already been reassigned to another owner.
-func (o *Orchestrator) detachSandboxPort(ctx context.Context, port string, sb *types.Sandbox) error {
-	o.networkAllocationMu.Lock()
-	defer o.networkAllocationMu.Unlock()
-	if err := o.detachObservedSandboxPortLocked(ctx, port, sb, sb.RunID); err != nil && !errors.Is(err, vswitch.ErrPortNotAttached) {
-		return fmt.Errorf("detach sandbox port %s: %w", port, err)
-	}
+// The caller holds networkAllocationMu until it also clears any durable
+// ownership. A lost RELEASE response can mean the slot is already available.
+// Keep it fenced on error too, so the retry cannot detach its next owner.
+func (o *Orchestrator) detachPortLocked(ctx context.Context, port string, sb *types.Sandbox, runID string) error {
+	err := o.detachObservedSandboxPortLocked(ctx, port, sb, runID)
 	if o.detachedPortsPending == nil {
 		o.detachedPortsPending = make(map[string]struct{})
 	}
 	o.detachedPortsPending[port] = struct{}{}
-	return nil
+	if errors.Is(err, vswitch.ErrPortNotAttached) {
+		return nil
+	}
+	return err
 }
 
 func (o *Orchestrator) releaseDetachedPortFence(port string) {

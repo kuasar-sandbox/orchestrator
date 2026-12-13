@@ -139,8 +139,11 @@ func TestHostFinalNetworkBeforeDetach(t *testing.T) {
 			case "pending":
 				o.detachedPortsPending[sb.VswitchPort] = struct{}{}
 			}
-			if err := o.detachSandboxPort(t.Context(), sb.VswitchPort, sb); err != nil {
-				t.Fatal(err)
+			o.networkAllocationMu.Lock()
+			detachErr := o.detachPortLocked(t.Context(), sb.VswitchPort, sb, sb.RunID)
+			o.networkAllocationMu.Unlock()
+			if detachErr != nil {
+				t.Fatal(detachErr)
 			}
 			if detach != 1 {
 				t.Fatal("telemetry prevented detach")

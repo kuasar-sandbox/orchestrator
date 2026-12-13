@@ -176,6 +176,7 @@ CREATE TABLE IF NOT EXISTS builds (
   runtime_port_mac TEXT NOT NULL DEFAULT '',
   runtime_envd_access_token_enc TEXT NOT NULL DEFAULT '',
   runtime_prepare_json TEXT NOT NULL DEFAULT '',
+  runtime_cleanup_pending INTEGER NOT NULL DEFAULT 0,
   execution_result_json TEXT NOT NULL DEFAULT '',
   cancel_requested_unix INTEGER NOT NULL DEFAULT 0,
   delete_requested_unix INTEGER NOT NULL DEFAULT 0,
@@ -302,6 +303,10 @@ func Open(path string, box *secretbox.Box) (*Store, error) {
 		}
 	}
 	if err := ensureColumn(ctx, db, "builds", "runtime_prepare_json", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err := ensureColumn(ctx, db, "builds", "runtime_cleanup_pending", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		db.Close()
 		return nil, err
 	}

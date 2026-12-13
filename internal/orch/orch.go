@@ -461,7 +461,7 @@ func (o *Orchestrator) rollbackPreLaunchAdmissionWith(sid string, newCleanupCont
 			return errors.Join(firstErr, fmt.Errorf("orch: pre-launch rollback lost exact fresh starting ownership for %s", sid))
 		}
 		if err == nil {
-			err = o.teardownPersistedOwnership(ctx, sb, false)
+			err = o.teardownPersistedOwnershipLocked(ctx, sb)
 		}
 		if err == nil {
 			var changed bool
@@ -636,19 +636,7 @@ func (o *Orchestrator) launchSandbox(ctx context.Context, attempt *launchAttempt
 		if ownershipErr == nil {
 			ownershipErr = errLaunchOwnershipLost
 		}
-		detachCtx, cancelDetach := cleanupContext()
-		detachErr := o.vs.Detach(detachCtx, port.Port)
-		cancelDetach()
-		if detachErr == nil {
-			sb.VswitchPort, sb.FloatingIP, sb.PortMAC, sb.InnerIP = "", "", "", ""
-		} else {
-			// Retain the exact local ownership until rollback cleanup has had a
-			// second chance to detach it. Clearing it here would permanently leak
-			// an unpersisted port when the immediate detach failed.
-			ownershipErr = errors.Join(ownershipErr,
-				fmt.Errorf("orch: detach uncommitted port %s: %w", port.Port, detachErr))
-		}
-		return launchFailed("resources", ownershipErr)
+		return launchFailed("resources", o.detachUncommittedLaunchPort(sb, port.Port, ownershipErr))
 	}
 	p := o.sandboxParams(sb, tmpl, spec, network, preparation.Resources)
 	if err := p.WriteYAML(o.sandboxConfigPath(sb)); err != nil {
@@ -847,6 +835,8 @@ const (
 // turning an already released resource into a permanent retry error when a
 // different cleanup operation failed in the same pass.
 type launchCleanupProgress struct {
+	// Admission rollback and accepted-result recovery already own lifecycle.
+	lifecycleHeld  bool
 	runID          string
 	unit           string
 	runnerStopped  bool
@@ -919,48 +909,14 @@ func (p *launchCleanupProgress) step(ctx context.Context, o *Orchestrator, sb *t
 		p.runnerFenced = true
 	}
 	if p.port != "" && !p.portDetached {
-		// Detach, record pending, durably clear the starting row's network
-		// ownership, and remove the pending entry — all in one
-		// networkAllocationMu critical section. The fence therefore never
-		// outlives the SQLite update, and a transient update failure retains
-		// it for the retry round. The sandbox lifecycle lock is held by the
-		// caller (rollbackLaunch holds it before stepLaunchCleanup), so Kill
-		// and OnWake cannot interleave their own row reads with this update.
-		o.networkAllocationMu.Lock()
-		detachErr := o.detachObservedSandboxPortLocked(ctx, p.port, sb, sb.RunID)
-		if detachErr != nil && !errors.Is(detachErr, vswitch.ErrPortNotAttached) {
-			o.networkAllocationMu.Unlock()
-			return fmt.Errorf("orch: detach sandbox port %s: %w", p.port, detachErr)
+		cleared, err := p.clearNetwork(ctx, o, sb)
+		if err != nil {
+			return err
 		}
-		if o.detachedPortsPending == nil {
-			o.detachedPortsPending = make(map[string]struct{})
-		}
-		o.detachedPortsPending[p.port] = struct{}{}
-		var changed bool
-		var clearErr error
-		// The durable clear only applies to a starting row backed by a
-		// store. Reconcile-style callers (deleting rows) and store-less
-		// tests keep the pre-existing behavior: detach fences the port and
-		// local cleanup proceeds below.
-		durableStartingRow := o.st != nil && sb.State == types.StateStarting
-		if durableStartingRow {
-			changed, clearErr = o.st.ClearStartingNetwork(ctx, sb.ID, sb.RunID, p.port)
-		}
-		if clearErr != nil {
-			o.networkAllocationMu.Unlock()
-			return fmt.Errorf("clear starting network %s: %w", p.port, clearErr)
-		}
-		if changed {
-			delete(o.detachedPortsPending, p.port)
-			sb.FloatingIP, sb.VswitchPort, sb.InnerIP, sb.PortMAC = "", "", "", ""
-		}
-		o.networkAllocationMu.Unlock()
 		p.portDetached = true
-		if durableStartingRow && !changed {
-			// The starting row no longer matches this launch (e.g. an
-			// exact-run commit already replaced the port); the fence is
-			// released by the identity check in the rollback retry loop,
-			// which also owns the matching incarnation's directories.
+		if !cleared {
+			// Delete or a competing exact-run assignment won. The terminal CAS
+			// reloads the authoritative row before touching its directories.
 			return nil
 		}
 	}
@@ -988,6 +944,47 @@ func (p *launchCleanupProgress) step(ctx context.Context, o *Orchestrator, sb *t
 		p.baseDirRemoved = true
 	}
 	return nil
+}
+
+// Serialize both live rollback paths with Kill and OnWake, but let them
+// proceed during runner shutdown and filesystem cleanup.
+func (p *launchCleanupProgress) clearNetwork(ctx context.Context, o *Orchestrator, sb *types.Sandbox) (bool, error) {
+	if !p.lifecycleHeld {
+		unlock := o.lifecycle.Lock(sb.ID)
+		defer unlock()
+	}
+	cleared, err := o.clearStartingNetwork(ctx, sb, p.port)
+	if err != nil || !cleared {
+		return false, err
+	}
+	// Publish under lifecycle, outside the allocation lock. Route projection
+	// can do I/O, and directory cleanup can be retried indefinitely.
+	sb.FloatingIP, sb.VswitchPort, sb.InnerIP, sb.PortMAC = "", "", "", ""
+	var matched bool
+	updated := o.mutateCached(sb.ID, func(cached *types.Sandbox) {
+		if cached.State == types.StateStarting && cached.RunID == sb.RunID && cached.VswitchPort == p.port {
+			cached.FloatingIP, cached.VswitchPort, cached.InnerIP, cached.PortMAC = "", "", "", ""
+			matched = true
+		}
+	})
+	if matched {
+		o.publishUpsert(updated)
+		o.observeSandboxUpsert(updated)
+	}
+	return true, nil
+}
+
+func (o *Orchestrator) clearStartingNetwork(ctx context.Context, sb *types.Sandbox, port string) (bool, error) {
+	o.networkAllocationMu.Lock()
+	defer o.networkAllocationMu.Unlock()
+	if err := o.detachPortLocked(ctx, port, sb, sb.RunID); err != nil {
+		return false, fmt.Errorf("detach sandbox port %s: %w", port, err)
+	}
+	cleared, err := o.st.ClearStartingNetwork(ctx, sb.ID, sb.RunID, port)
+	if err == nil && cleared {
+		delete(o.detachedPortsPending, port)
+	}
+	return cleared, err
 }
 
 func (o *Orchestrator) stepLaunchCleanup(ctx context.Context, attempt *launchAttempt, sb *types.Sandbox, includeLocal bool) error {
@@ -1056,13 +1053,7 @@ func (o *Orchestrator) rollbackLaunch(attempt *launchAttempt, sb *types.Sandbox)
 	var firstCleanupErr error
 	for {
 		ctx, cancel := cleanupContext()
-		// Hold the per-sandbox lifecycle lock while the cleanup's network
-		// step runs: the Detach + ClearStartingNetwork update must not
-		// interleave with Kill's delete CAS or OnWake's route publication,
-		// both of which read the starting row under this lock.
-		unlockLifecycle := o.lifecycle.Lock(sb.ID)
 		cleanupErr := o.stepLaunchCleanup(ctx, attempt, sb, true)
-		unlockLifecycle()
 		cancel()
 		if cleanupErr == nil {
 			break
@@ -1070,7 +1061,7 @@ func (o *Orchestrator) rollbackLaunch(attempt *launchAttempt, sb *types.Sandbox)
 		if firstCleanupErr == nil {
 			firstCleanupErr = cleanupErr
 		}
-		// Durable runner/network ownership and the process-local claim remain
+		// The runner identity, directory paths and process-local claim remain
 		// starting until every local cleanup operation succeeds. This retry is
 		// deliberately independent of the canceled attempt context; conductor
 		// shutdown drains launchGroup before closing the store/launcher.
@@ -1686,15 +1677,10 @@ func (o *Orchestrator) cleanupPausedOwnership(ctx context.Context, sb *types.San
 	}
 	if port := sb.VswitchPort; port != "" {
 		o.networkAllocationMu.Lock()
-		detachErr := o.detachObservedSandboxPortLocked(ctx, port, sb, runID)
-		if detachErr != nil && !errors.Is(detachErr, vswitch.ErrPortNotAttached) {
+		if err := o.detachPortLocked(ctx, port, sb, runID); err != nil {
 			o.networkAllocationMu.Unlock()
-			return fmt.Errorf("orch: detach paused port %s: %w", port, detachErr)
+			return fmt.Errorf("orch: detach paused port %s: %w", port, err)
 		}
-		if o.detachedPortsPending == nil {
-			o.detachedPortsPending = make(map[string]struct{})
-		}
-		o.detachedPortsPending[port] = struct{}{}
 		changed, err := o.st.ClearPausedNetwork(ctx, sb.ID, port)
 		if err == nil && changed {
 			delete(o.detachedPortsPending, port)
@@ -3103,7 +3089,7 @@ func (o *Orchestrator) recoverAcceptedStartingResult(ctx context.Context, observ
 		return nil
 	}
 	resume := current.ResumeSource.Valid()
-	if err := o.teardownPersistedOwnership(ctx, current, false); err != nil {
+	if err := o.teardownPersistedOwnershipLocked(ctx, current); err != nil {
 		return err
 	}
 	var changed bool
@@ -3314,19 +3300,22 @@ func (o *Orchestrator) mutateCached(id string, fn func(*types.Sandbox)) *types.S
 	return nb
 }
 
-// teardownPersistedOwnership releases resources in dependency order without
-// mutating the durable row. On failure it leaves later resources and the cache
-// untouched so the caller can preserve the row and retry. On success the caller
-// must immediately commit its terminal state or restore the cache if that write
-// fails.
+// teardownPersistedOwnership may release the starting network before the
+// terminal transition. Runner and directory ownership survive for recovery.
 func (o *Orchestrator) teardownPersistedOwnership(ctx context.Context, sb *types.Sandbox, includeBase bool) error {
+	return o.teardownLaunch(ctx, sb, includeBase, launchCleanupProgress{})
+}
+
+// Callers already holding lifecycle must not acquire it again during Detach.
+func (o *Orchestrator) teardownPersistedOwnershipLocked(ctx context.Context, sb *types.Sandbox) error {
+	return o.teardownLaunch(ctx, sb, false, launchCleanupProgress{lifecycleHeld: true})
+}
+
+func (o *Orchestrator) teardownLaunch(ctx context.Context, sb *types.Sandbox, includeBase bool, progress launchCleanupProgress) error {
 	if err := o.validateSandboxCleanupPaths(sb); err != nil {
 		return err
 	}
-	progress := launchCleanupProgress{
-		port:   sb.VswitchPort,
-		runDir: sb.RunDir,
-	}
+	progress.port, progress.runDir = sb.VswitchPort, sb.RunDir
 	if includeBase {
 		progress.baseDir = sb.BaseDir
 	}

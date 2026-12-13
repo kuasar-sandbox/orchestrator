@@ -231,25 +231,26 @@ func (s *Store) SetBuildRuntimePreparation(ctx context.Context, buildID, runID, 
 	return changed == 1, err
 }
 
-// ClearBuildRuntimeNetwork records that the exact port, IP, and MAC of a
-// recovered build's runtime ownership have been released while retaining the
-// envd access token and prepare JSON as the identity fence for the terminal
-// commit. Releasing only the network subset lets the detached-port fence
-// lift before directory removal; a retry that reads the empty port skips
-// Detach and can never tear down a reassigned connector slot.
-func (s *Store) ClearBuildRuntimeNetwork(ctx context.Context, buildID, templateID, vswitchPort string) (bool, error) {
-	if buildID == "" || templateID == "" {
-		return false, fmt.Errorf("store: clear build runtime network: build id and transient identity are required")
+// ClearBuildRuntimeNetwork releases a recovered Build's exact network assignment.
+// The port may be its last recorded resource. Keep directory cleanup durable
+// until PutBuildTerminal, without fabricating a claim or runtime preparation.
+func (s *Store) ClearBuildRuntimeNetwork(ctx context.Context, b *types.Build) (bool, error) {
+	if b == nil || b.BuildID == "" || b.TemplateID == "" || b.RuntimeVswitchPort == "" {
+		return false, fmt.Errorf("store: clear build runtime network: build identity and port are required")
 	}
-	if vswitchPort == "" {
-		return false, fmt.Errorf("store: clear build runtime network: empty port")
+	if b.ExecutionClaimed || b.ExecutionClaimedUnix != 0 || b.RunID != "" ||
+		b.Phase != "" || b.PhaseSandboxID != "" || b.ExecutionResult != nil {
+		return false, nil
 	}
 	res, err := s.db.ExecContext(ctx, `UPDATE builds
-		SET runtime_vswitch_port='',runtime_floating_ip='',runtime_port_mac=''
-		WHERE build_id=? AND template_id=? AND runtime_vswitch_port=?`,
-		buildID, templateID, vswitchPort)
+		SET runtime_vswitch_port='',runtime_floating_ip='',runtime_port_mac='',runtime_cleanup_pending=1
+		WHERE build_id=? AND template_id=? AND run_id=''
+		  AND execution_claimed=0 AND execution_claimed_unix=0
+		  AND phase='' AND phase_sandbox_id='' AND execution_result_json=''
+		  AND runtime_vswitch_port=? AND runtime_floating_ip=? AND runtime_port_mac=?`,
+		b.BuildID, b.TemplateID, b.RuntimeVswitchPort, b.RuntimeFloatingIP, b.RuntimePortMAC)
 	if err != nil {
-		return false, fmt.Errorf("store: clear build %s runtime network: %w", buildID, err)
+		return false, fmt.Errorf("store: clear build %s runtime network: %w", b.BuildID, err)
 	}
 	changed, err := res.RowsAffected()
 	return changed == 1, err

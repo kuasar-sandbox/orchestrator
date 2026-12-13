@@ -550,13 +550,14 @@ func TestLaunchCleanupRetriesInOwnershipOrder(t *testing.T) {
 	vs := &orderedCleanupVS{detachErr: detachErr}
 	cfg := &config.Config{}
 	cfg.Units.Runner = "sandbox-runner@.service"
-	o := &Orchestrator{cfg: cfg, lc: lc, vs: vs}
-
-	root := t.TempDir()
-	sb := &types.Sandbox{
-		ID: "ordered-cleanup", RunID: "sr-00000000-0000-7000-8000-000000000001",
-		VswitchPort: "ordered-port",
-		RunDir:      filepath.Join(root, "run"), BaseDir: filepath.Join(root, "base"),
+	cfg.Paths.RunRoot, cfg.Paths.BaseRoot = t.TempDir(), t.TempDir()
+	o := testOrchCfg(t, cfg)
+	o.lc, o.vs = lc, vs
+	sb, _ := launchTestSandbox(t, cfg, types.ProfileBare, "ordered-cleanup")
+	sb.RunID = "sr-00000000-0000-7000-8000-000000000001"
+	sb.VswitchPort = "ordered-port"
+	if err := o.st.InsertSandbox(t.Context(), sb); err != nil {
+		t.Fatal(err)
 	}
 	for _, dir := range []string{sb.RunDir, sb.BaseDir} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -585,12 +586,18 @@ func TestLaunchCleanupRetriesInOwnershipOrder(t *testing.T) {
 	if err := o.stepLaunchCleanup(context.Background(), attempt, sb, true); !errors.Is(err, detachErr) {
 		t.Fatalf("third cleanup error = %v, want detach failure", err)
 	}
+	if _, pending := o.detachedPortsPending[sb.VswitchPort]; !pending {
+		t.Fatal("uncertain Detach left a reusable port before retry")
+	}
 	assertCleanupDirsExist(t, sb)
 
 	if err := o.stepLaunchCleanup(context.Background(), attempt, sb, true); err != nil {
 		t.Fatalf("final cleanup: %v", err)
 	}
 	assertTerminatedDataRetained(t, sb)
+	if len(o.detachedPortsPending) != 0 || sb.VswitchPort != "" {
+		t.Fatal("successful retry retained network ownership")
+	}
 	if lc.stopCalls.Load() != 2 || lc.resetCalls.Load() != 2 || vs.detachCalls.Load() != 2 {
 		t.Fatalf("cleanup calls stop=%d reset=%d detach=%d, want two each",
 			lc.stopCalls.Load(), lc.resetCalls.Load(), vs.detachCalls.Load())

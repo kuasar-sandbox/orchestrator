@@ -1477,6 +1477,8 @@ state park,绝不尝试使用这些空字段。node 持久化 network ownership 
 后会发布 enriched starting,此时 MMDS 才能按 FloatingIP 反查身份。ordinary data plane 仍
 须等 running。
 
+如果启动在发布网络信息后失败，节点会在 runner 停止且端口释放结果持久化后，再发一次不含 FloatingIP 的 `starting` 更新。清理本地目录期间，旧 IP 可以重新分配。客户端仍需等待最终状态，通常 Create 失败后进入 `dead`，Resume 失败后回到 `paused`。
+
 <a id="route-publication"></a>
 
 ### 路由权威与广播

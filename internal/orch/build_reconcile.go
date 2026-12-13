@@ -436,7 +436,7 @@ func (o *Orchestrator) cleanupRecoveredBuildRuntime(
 	if cleanupErr == nil {
 		return cause
 	}
-	return retainBuildCleanup(cause, cleanupErr, progress.port, progress.persisted)
+	return progress.retain(cause, cleanupErr)
 }
 
 func (o *Orchestrator) continueRecoveredBuildPreparation(

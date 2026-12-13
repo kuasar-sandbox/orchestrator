@@ -49,7 +49,10 @@ func TestClearStartingNetwork(t *testing.T) {
 		if err != nil || changed {
 			t.Fatalf("wrong run_id = %v, %v; want false, nil", changed, err)
 		}
-		got, _ := s.Get(ctx, sb.ID)
+		got, err := s.Get(ctx, sb.ID)
+		if err != nil || got == nil {
+			t.Fatalf("read starting sandbox: %v", err)
+		}
 		if got.VswitchPort != sb.VswitchPort {
 			t.Fatalf("port = %q; want %q (not cleared)", got.VswitchPort, sb.VswitchPort)
 		}
@@ -63,6 +66,16 @@ func TestClearStartingNetwork(t *testing.T) {
 		changed, err := s.ClearStartingNetwork(ctx, sb.ID, sb.RunID, "port-wrong")
 		if err != nil || changed {
 			t.Fatalf("wrong port = %v, %v; want false, nil", changed, err)
+		}
+	})
+
+	t.Run("running owner does not match", func(t *testing.T) {
+		sb := sandboxInsertFixture("clr-net-4", 3)
+		if err := s.InsertSandbox(ctx, sb); err != nil {
+			t.Fatal(err)
+		}
+		if changed, err := s.ClearStartingNetwork(ctx, sb.ID, sb.RunID, sb.VswitchPort); err != nil || changed {
+			t.Fatalf("running owner: changed=%v err=%v", changed, err)
 		}
 	})
 

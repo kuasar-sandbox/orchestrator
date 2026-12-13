@@ -267,6 +267,7 @@ func TestTerminalRetentionKeepsEveryRealOwnershipFence(t *testing.T) {
 		"phase": "b", "phase_sandbox_id": "phase", "runtime_vswitch_port": "port",
 		"runtime_floating_ip": "192.0.2.1", "runtime_port_mac": "02:00:00:00:00:01",
 		"runtime_envd_access_token_enc": "owned", "runtime_prepare_json": "{}", "execution_result_json": "{}",
+		"runtime_cleanup_pending": 1,
 	} {
 		t.Run(column, func(t *testing.T) {
 			b := retentionTerminalBuild("fenced-"+column, types.BuildReady, 100)

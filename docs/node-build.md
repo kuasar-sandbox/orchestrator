@@ -546,6 +546,8 @@ Builder reconciles in the same startup gate. All live ownership is reconstructed
 
 Build rows store no directory paths. Derive both Build directories from BuildID and current RunRoot/BaseRoot. Every terminal path fences the exact unit/cgroup, waits for any dynamic phase reservation, detaches and removes both directories. Durable ownership remains until cleanup is complete; terminal commit atomically clears RunID/result and releases the execution claim. Phase child cleanup is not final correctness authority. Node database, config socket and runner pidfile are outside object directories and unaffected by object RemoveAll.
 
+A slow directory removal does not prevent another Build or Sandbox from acquiring the released port. The node permits reuse once the Connector confirms release and SQLite clears the old assignment. If the release outcome is unknown, allocation stays blocked until a retry confirms it. For a recovered Build whose only remaining ownership was its runtime, the same SQLite update sets `runtime_cleanup_pending`. Delete stays pending and a restart resumes directory cleanup without detaching the port again. The terminal transaction clears this flag.
+
 Shared SQLite infrastructure and the terminal reaper remain in [node reliability](node.md#recovery); this section owns the Build schema and recovery. Build rows are retention-bounded execution/status/alias records, not a permanent template catalog. Published canonical template references remain usable independently of their Build row.
 
 <a id="cancellation-budgets-and-recovery"></a>
