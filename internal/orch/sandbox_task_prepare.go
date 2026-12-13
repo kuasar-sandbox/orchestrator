@@ -591,9 +591,12 @@ func artifactNetworkSpec(network configsock.ArtifactNetwork) sandboxcfg.NetworkS
 
 func (o *Orchestrator) detachUncommittedLaunchPort(sb *types.Sandbox, port string, cause error) error {
 	detachCtx, cancel := cleanupContext()
-	detachErr := o.vs.Detach(detachCtx, port)
-	cancel()
+	defer cancel()
+	o.networkAllocationMu.Lock()
+	defer o.networkAllocationMu.Unlock()
+	detachErr := o.detachPortLocked(detachCtx, port, nil, "")
 	if detachErr == nil {
+		delete(o.detachedPortsPending, port)
 		sb.VswitchPort, sb.FloatingIP, sb.PortMAC, sb.InnerIP = "", "", "", ""
 		return cause
 	}

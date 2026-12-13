@@ -1129,6 +1129,8 @@ Resource-paused and explicitly paused routes both park after the existing authen
 
 The initial durable starting Upsert may lack a FloatingIP, UDS, or any other backend endpoint. Workers park by state and never attempt those empty fields. After the node persists network ownership and completes YAML/ready.sock preparation, it publishes enriched starting; only then can MMDS identify it by FloatingIP. Ordinary data traffic still waits for running.
 
+If a launch fails after publishing its network, the node withdraws the FloatingIP in another `starting` Upsert once the runner has stopped and the port release is durable. The old IP can be reassigned while local cleanup runs. Clients still wait for the final state, normally `dead` after Create or `paused` after Resume.
+
 <a id="route-publication"></a>
 
 ### Route authority and broadcast

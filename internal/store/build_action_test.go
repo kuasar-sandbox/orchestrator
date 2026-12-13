@@ -310,6 +310,97 @@ func TestBuildDeleteOwnedMMDSAndRetryWithoutTTL(t *testing.T) {
 	}
 }
 
+func TestBuildPortOnlyCleanupSurvivesRestart(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "builds.db")
+	box, err := secretbox.NewFromColonHex(strings.Repeat("0", 64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := Open(path, box)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	b := retentionTerminalBuild("port-only", types.BuildError, 100)
+	b.RuntimeVswitchPort = "17"
+	if err := st.PutBuild(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, pending, err := st.RequestBuildAction(ctx, b, true, true, time.Now()); err != nil || !pending {
+		t.Fatalf("initial delete pending=%v err=%v", pending, err)
+	}
+	if cleared, err := st.ClearBuildRuntimeNetwork(ctx, b); err != nil || !cleared {
+		t.Fatalf("clear network=%v err=%v", cleared, err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(path, box)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	rows, err := reopened.BuildsRequiringRecovery(ctx)
+	if err != nil || len(rows) != 1 || rows[0].BuildID != b.BuildID {
+		t.Fatalf("recoverable builds=%d err=%v", len(rows), err)
+	}
+	cleaned := rows[0]
+	if cleaned.RuntimeVswitchPort != "" || cleaned.RuntimePrepareJSON != "" || cleaned.RuntimeEnvdAccessToken != "" || cleaned.ExecutionClaimed {
+		t.Fatal("unexpected runtime ownership after network release")
+	}
+	if _, deleted, pending, err := reopened.RequestBuildAction(ctx, b, true, false, time.Now()); err != nil || deleted || !pending {
+		t.Fatalf("retry delete=%v pending=%v err=%v", deleted, pending, err)
+	}
+	if deleted, err := reopened.DeleteRequestedBuild(ctx, b); err != nil || deleted {
+		t.Fatalf("premature deletion=%v err=%v", deleted, err)
+	}
+	terminal := *cleaned
+	for _, snapshot := range []*types.Build{nil, b} {
+		if err := reopened.PutBuildTerminal(ctx, &terminal, snapshot); !errors.Is(err, ErrBuildExecutionOwnership) {
+			t.Fatalf("missing or stale cleanup snapshot accepted: %v", err)
+		}
+	}
+	if err := reopened.PutBuildTerminal(ctx, &terminal, cleaned); err != nil {
+		t.Fatal(err)
+	}
+	if deleted, err := reopened.DeleteRequestedBuild(ctx, cleaned); err != nil || !deleted {
+		t.Fatalf("post-cleanup deletion=%v err=%v", deleted, err)
+	}
+}
+
+func TestClearBuildRuntimeNetworkRequiresExactOwner(t *testing.T) {
+	ctx := context.Background()
+	st := testStore(t)
+	b := retentionTerminalBuild("network", types.BuildReady, 100)
+	b.RuntimeVswitchPort, b.RuntimeFloatingIP, b.RuntimePortMAC = "17", "192.0.2.17", "02:00:00:00:00:17"
+	b.RuntimePrepareJSON, b.RuntimeEnvdAccessToken = "{}", "runtime-token"
+	if err := st.PutBuild(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	for name, change := range map[string]func(*types.Build){
+		"template": func(v *types.Build) { v.TemplateID = "replacement" },
+		"run":      func(v *types.Build) { v.RunID = "br-other" },
+		"port":     func(v *types.Build) { v.RuntimeVswitchPort = "18" },
+		"ip":       func(v *types.Build) { v.RuntimeFloatingIP = "192.0.2.18" },
+		"mac":      func(v *types.Build) { v.RuntimePortMAC = "02:00:00:00:00:18" },
+	} {
+		stale := *b
+		change(&stale)
+		if cleared, err := st.ClearBuildRuntimeNetwork(ctx, &stale); err != nil || cleared {
+			t.Fatalf("stale %s cleared=%v err=%v", name, cleared, err)
+		}
+	}
+	if cleared, err := st.ClearBuildRuntimeNetwork(ctx, b); err != nil || !cleared {
+		t.Fatalf("exact owner cleared=%v err=%v", cleared, err)
+	}
+	got, err := st.GetBuild(ctx, b.BuildID)
+	if err != nil || got == nil || got.RuntimeVswitchPort != "" || got.RuntimeFloatingIP != "" || got.RuntimePortMAC != "" ||
+		got.RuntimePrepareJSON != b.RuntimePrepareJSON || got.RuntimeEnvdAccessToken != b.RuntimeEnvdAccessToken {
+		t.Fatalf("expected only network fields to be cleared: %v", err)
+	}
+}
+
 func TestBuildIntentAdditiveMigrationAllStates(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "builds.db")

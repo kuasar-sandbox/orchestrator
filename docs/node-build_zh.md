@@ -881,6 +881,8 @@ detach port 并删除两个目录. 清理完成前保留持久归属; terminal c
 execution result 并释放 execution claim. phase 子进程的自清理不是最终正确性依据.节点级数据库、config socket 与 runner pidfile 不位于对象目录内，不受 Sandbox/Build
 `RemoveAll` 影响。
 
+Connector 确认端口已释放且 SQLite 清除旧归属后，其他 Build 和沙箱即可复用该端口，无需等待目录删除。若释放结果不确定，节点会阻止新的网络分配，直到重试确认结果。如果恢复时 Build 只剩运行时资源记录，SQLite 会在清除网络字段的同一次更新中设置 `runtime_cleanup_pending`。此时 Delete 继续返回 pending。节点重启后会接着清理目录，跳过已释放的端口，最后在提交终态时清除此标记。
+
 共享 SQLite 基础设施与终态 reaper 由 [节点可靠性](node_zh.md#recovery) 维护;Build schema 与恢复由本节维护。Build 行是有保留期的执行/status/alias 记录，不是永久模板目录；已发布 canonical template ref 不依赖原 Build 行。
 
 <a id="cancellation-budgets-and-recovery"></a>

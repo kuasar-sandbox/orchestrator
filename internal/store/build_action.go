@@ -19,7 +19,7 @@ var ErrBuildDeleteConflict = errors.New("build still has execution or cleanup ow
 const buildOwnerFreeSQL = `execution_claimed=0 AND execution_claimed_unix=0 AND run_id=''
  AND phase='' AND phase_sandbox_id=''
  AND runtime_vswitch_port='' AND runtime_floating_ip='' AND runtime_port_mac=''
- AND runtime_envd_access_token_enc='' AND runtime_prepare_json='' AND execution_result_json=''`
+ AND runtime_envd_access_token_enc='' AND runtime_prepare_json='' AND runtime_cleanup_pending=0 AND execution_result_json=''`
 
 // RequestBuildAction commits one exact registration's action against the same
 // writer lock used by Trigger/claim. The caller authenticates expected first.

@@ -890,6 +890,8 @@ type buildCleanupPendingError struct {
 	unit      string
 	port      string
 	persisted bool
+	fenced    bool
+	recheck   bool
 }
 
 func (e *buildCleanupPendingError) Error() string {
@@ -925,6 +927,7 @@ func retainBuildCleanup(err, cleanup error, port string, persisted bool) *buildC
 		pending.port = existing.port
 	}
 	pending.persisted = pending.persisted || existing.persisted
+	pending.fenced, pending.recheck = existing.fenced, existing.recheck
 	return pending
 }
 
@@ -996,9 +999,9 @@ func (o *Orchestrator) completeBuildWithPublisher(
 		var cleanupErr error
 		err, cleanupErr = o.retryBuildCleanup(ctx, b, cleanupPending)
 		if cleanupErr != nil {
-			// The execution claim remains durable. A live controller keeps retrying;
-			// cancellation hands the exact same ownership to startup reconciliation.
-			o.log.Error("build cleanup incomplete; execution claim retained", "bid", b.BuildID, "err", cleanupErr)
+			// Cancellation leaves cleanup to startup recovery. A stale worker
+			// must never commit a terminal result for a different owner.
+			o.log.Error("build cleanup stopped before terminal commit", "bid", b.BuildID, "err", cleanupErr)
 			return
 		}
 	}
@@ -1094,9 +1097,8 @@ func (o *Orchestrator) commitBuildCompletion(ctx context.Context, build *types.B
 				buildTerminalOutcome(terminal, accepted, cause)
 				result, runErr = accepted, cause
 			}
-			// A runtime-only recovery retains these exact fields until this
-			// transaction. runBuildUnit/retry/recovery have already joined local
-			// preparation, stopped the unit, and removed both directories.
+			// Release remaining preparation and directory ownership only after
+			// the unit has stopped and both directories have been removed.
 			terminal.RuntimeVswitchPort, terminal.RuntimeFloatingIP, terminal.RuntimePortMAC = "", "", ""
 			terminal.RuntimeEnvdAccessToken, terminal.RuntimePrepareJSON = "", ""
 			err = o.st.PutBuildTerminal(writeCtx, terminal, build)
@@ -1222,7 +1224,7 @@ func (o *Orchestrator) runBuildUnit(ctx context.Context, b *types.Build) (result
 		}
 		progress, cleanupErr := o.cleanupBuildRuntimeProgress(b, portID, runtimePersisted)
 		if cleanupErr != nil {
-			retErr = retainBuildCleanup(retErr, cleanupErr, progress.port, progress.persisted)
+			retErr = progress.retain(retErr, cleanupErr)
 		}
 	}()
 	if err := os.MkdirAll(runDir, 0o700); err != nil {
@@ -1787,10 +1789,22 @@ func (o *Orchestrator) cleanupBuildRuntime(b *types.Build, port string, persiste
 type buildRuntimeCleanupProgress struct {
 	port      string
 	persisted bool
+	fenced    bool
+	recheck   bool
+}
+
+func (p buildRuntimeCleanupProgress) retain(cause, cleanup error) *buildCleanupPendingError {
+	pending := retainBuildCleanup(cause, cleanup, p.port, p.persisted)
+	pending.fenced, pending.recheck = p.fenced, p.recheck
+	return pending
 }
 
 func (o *Orchestrator) cleanupBuildRuntimeProgress(b *types.Build, port string, persisted bool) (buildRuntimeCleanupProgress, error) {
-	progress := buildRuntimeCleanupProgress{port: port, persisted: persisted}
+	return o.stepBuildCleanup(b, buildRuntimeCleanupProgress{port: port, persisted: persisted})
+}
+
+func (o *Orchestrator) stepBuildCleanup(b *types.Build, progress buildRuntimeCleanupProgress) (buildRuntimeCleanupProgress, error) {
+	port := progress.port
 	// The owner pointer predates phase reports. Read SQLite after the exact
 	// runner has stopped and host preparation has joined, before reclaiming any
 	// resources. A disconnected phase may still own a controller reservation.
@@ -1800,7 +1814,13 @@ func (o *Orchestrator) cleanupBuildRuntimeProgress(b *types.Build, port string, 
 	if err != nil {
 		return progress, err
 	}
-	if current == nil || current.TemplateID != b.TemplateID || current.RunID != b.RunID {
+	if current == nil || current.TemplateID != b.TemplateID || current.RunID != b.RunID ||
+		((progress.persisted || current.RuntimeVswitchPort != "") && current.RuntimeVswitchPort != port) {
+		// A previous Detach or store write failed. Only that attempt may
+		// drop its pending entry when the owner disappears or switches port.
+		if progress.fenced && (current == nil || current.RuntimeVswitchPort != port) {
+			o.releaseDetachedPortFence(port)
+		}
 		return progress, fmt.Errorf("%w: build runtime cleanup identity changed", store.ErrBuildExecutionOwnership)
 	}
 	if current.PhaseSandboxID != "" {
@@ -1814,53 +1834,14 @@ func (o *Orchestrator) cleanupBuildRuntimeProgress(b *types.Build, port string, 
 	// Recovery also handles partially cleared runtime fields without a port.
 	if current.RuntimeVswitchPort != "" || current.RuntimeFloatingIP != "" || current.RuntimePortMAC != "" ||
 		current.RuntimeEnvdAccessToken != "" || current.RuntimePrepareJSON != "" {
-		persisted = true
 		progress.persisted = true
 	}
-	// Some recovered rows retain only runtime ownership. Keep that final
-	// durable fence through directory removal; PutBuildTerminal releases it in
-	// its transaction after matching the exact cleaned runtime snapshot.
+	// Without an execution claim or other owner, releasing the network
+	// must also record that directory removal is still pending.
 	runtimeLastFence := !current.ExecutionClaimed && current.ExecutionClaimedUnix == 0 && current.RunID == "" &&
 		current.Phase == "" && current.PhaseSandboxID == "" && current.ExecutionResult == nil
-	var cleanupErr error
-	cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	func() {
-		o.networkAllocationMu.Lock()
-		defer o.networkAllocationMu.Unlock()
-		if port != "" {
-			if err := o.vs.Detach(cleanupCtx, port); err != nil && !errors.Is(err, vswitch.ErrPortNotAttached) {
-				cleanupErr = errors.Join(cleanupErr, fmt.Errorf("detach build port %s: %w", port, err))
-			} else if persisted {
-				if o.detachedPortsPending == nil {
-					o.detachedPortsPending = make(map[string]struct{})
-				}
-				o.detachedPortsPending[port] = struct{}{}
-			} else {
-				progress.port = ""
-			}
-		}
-		if cleanupErr == nil && persisted && !runtimeLastFence {
-			unlockEvent := o.lockBuildEvent(b.BuildID)
-			defer unlockEventFence(unlockEvent)
-			cleared, err := o.st.ClearBuildRuntimeOwnership(cleanupCtx, b.BuildID, b.TemplateID, b.RunID, port)
-			if err != nil {
-				cleanupErr = errors.Join(cleanupErr, err)
-			} else if !cleared {
-				cleanupErr = errors.Join(cleanupErr, fmt.Errorf("build execution ownership lost during cleanup"))
-			} else {
-				delete(o.detachedPortsPending, port)
-				b.RuntimeVswitchPort, b.RuntimeFloatingIP, b.RuntimePortMAC, b.RuntimeEnvdAccessToken = "", "", "", ""
-				b.RuntimePrepareJSON = ""
-				progress.port, progress.persisted = "", false
-				if current, err := o.st.GetBuild(cleanupCtx, b.BuildID); err == nil && current != nil && current.TemplateID == b.TemplateID {
-					o.observeBuildUpsert(current)
-				}
-			}
-		}
-	}()
-	if cleanupErr != nil {
-		return progress, cleanupErr
+	if err := o.clearBuildNetwork(b, current, &progress, runtimeLastFence); err != nil {
+		return progress, err
 	}
 	removeRunDir := o.removeBuildRunDir
 	if removeRunDir == nil {
@@ -1879,35 +1860,113 @@ func (o *Orchestrator) cleanupBuildRuntimeProgress(b *types.Build, port string, 
 	return progress, nil
 }
 
+// Keep publication ordered with Delete without holding the allocation lock
+// while reading the observer snapshot or removing local directories.
+func (o *Orchestrator) clearBuildNetwork(b, current *types.Build, progress *buildRuntimeCleanupProgress, runtimeLastFence bool) error {
+	port := progress.port
+	if port == "" && (runtimeLastFence || !progress.persisted) {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	unlock := o.lockBuildEvent(b.BuildID)
+	defer unlock()
+	o.networkAllocationMu.Lock()
+	if port != "" {
+		progress.fenced = true
+		if err := o.detachPortLocked(ctx, port, nil, ""); err != nil {
+			o.networkAllocationMu.Unlock()
+			return fmt.Errorf("detach build port %s: %w", port, err)
+		}
+	}
+	var cleared bool
+	var err error
+	switch {
+	case !progress.persisted:
+		cleared = true
+	case runtimeLastFence:
+		cleared, err = o.st.ClearBuildRuntimeNetwork(ctx, current)
+	default:
+		cleared, err = o.st.ClearBuildRuntimeOwnership(ctx, b.BuildID, b.TemplateID, b.RunID, port)
+	}
+	if err == nil && cleared {
+		delete(o.detachedPortsPending, port)
+	}
+	o.networkAllocationMu.Unlock()
+	if err != nil {
+		return err
+	}
+	if !cleared {
+		progress.recheck = true
+		return o.recheckBuildPort(ctx, b.BuildID, port)
+	}
+	progress.port, progress.fenced = "", false
+	if !progress.persisted {
+		return nil
+	}
+	b.RuntimeVswitchPort, b.RuntimeFloatingIP, b.RuntimePortMAC = "", "", ""
+	if !runtimeLastFence {
+		b.RuntimeEnvdAccessToken, b.RuntimePrepareJSON = "", ""
+		progress.persisted = false
+	}
+	if o.extensionObserver != nil {
+		row, err := o.st.GetBuild(ctx, b.BuildID)
+		if err == nil && row != nil && row.TemplateID == b.TemplateID && row.Status != types.BuildError {
+			o.observeBuildUpsert(row)
+		}
+	}
+	return nil
+}
+
+// After a missed CAS, only retry the authoritative read. The successor owns
+// its directories and may still name this port. Do not Detach a second time.
+func (o *Orchestrator) recheckBuildPort(ctx context.Context, buildID, port string) error {
+	row, err := o.st.GetBuild(ctx, buildID)
+	if err != nil {
+		return fmt.Errorf("recheck detached build port ownership: %w", err)
+	}
+	if row == nil || row.RuntimeVswitchPort != port {
+		o.releaseDetachedPortFence(port)
+	}
+	return store.ErrBuildExecutionOwnership
+}
+
 // retryBuildCleanup keeps a live controller making progress after a transient
 // unit, connector, store, or filesystem cleanup failure. It never releases the
 // durable execution claim until the unit is fenced and all exact runtime
 // ownership is gone. Cancellation leaves the row for startup reconciliation.
 func (o *Orchestrator) retryBuildCleanup(ctx context.Context, b *types.Build, pending *buildCleanupPendingError) (error, error) {
 	cause := pending.cause
+	if errors.Is(pending.cleanup, store.ErrBuildExecutionOwnership) {
+		return cause, pending.cleanup
+	}
 	unit := pending.unit
-	port := pending.port
-	persisted := pending.persisted
-	if port == "" && b.RuntimeVswitchPort != "" {
-		port = b.RuntimeVswitchPort
-		persisted = true
+	progress := buildRuntimeCleanupProgress{
+		port: pending.port, persisted: pending.persisted,
+		fenced: pending.fenced, recheck: pending.recheck,
+	}
+	if progress.port == "" && b.RuntimeVswitchPort != "" {
+		progress.port = b.RuntimeVswitchPort
+		progress.persisted = true
 	}
 	delay := 20 * time.Millisecond
 	for attempt := 1; ; attempt++ {
 		var cleanupErr error
-		if unit == "" && b.RunID != "" {
+		if progress.recheck {
+			unlock := o.lockBuildEvent(b.BuildID)
+			cleanupErr = o.recheckBuildPort(ctx, b.BuildID, progress.port)
+			unlock()
+		} else if unit == "" && b.RunID != "" {
 			unit, cleanupErr = o.resolveRunUnit(ctx, runKindBuild, b.RunID)
 		}
 		if cleanupErr == nil && unit != "" {
 			cleanupErr = o.stopBuilderUnit(unit)
 		}
 		if cleanupErr == nil {
-			var progress buildRuntimeCleanupProgress
-			progress, cleanupErr = o.cleanupBuildRuntimeProgress(b, port, persisted)
-			port, persisted = progress.port, progress.persisted
+			progress, cleanupErr = o.stepBuildCleanup(b, progress)
 		}
-		if cleanupErr == nil {
-			return cause, nil
+		if cleanupErr == nil || errors.Is(cleanupErr, store.ErrBuildExecutionOwnership) {
+			return cause, cleanupErr
 		}
 		if attempt == 1 {
 			o.log.Warn("retry retained build cleanup", "bid", b.BuildID, "err", cleanupErr)
@@ -1916,10 +1975,9 @@ func (o *Orchestrator) retryBuildCleanup(ctx context.Context, b *types.Build, pe
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return cause, &buildCleanupPendingError{
-				cause: cause, cleanup: cleanupErr, unit: unit,
-				port: port, persisted: persisted,
-			}
+			retained := progress.retain(cause, cleanupErr)
+			retained.unit = unit
+			return cause, retained
 		case <-timer.C:
 		}
 		if delay < time.Second {

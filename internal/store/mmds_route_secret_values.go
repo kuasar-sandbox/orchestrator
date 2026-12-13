@@ -612,7 +612,11 @@ func (s *Store) PutBuildTerminal(ctx context.Context, build, cleanedRuntime *typ
 		return fmt.Errorf("store: finish build %s: %w", build.BuildID, err)
 	}
 	defer tx.Rollback()
-	current, err := s.scanBuild(tx.QueryRowContext(ctx, `SELECT `+buildCols+` FROM builds WHERE build_id=? AND template_id=? AND run_id=?`, build.BuildID, build.TemplateID, build.RunID))
+	// Even a recovery with no remaining preparation or token must supply a
+	// cleaned snapshot before releasing the directory cleanup marker.
+	current, err := s.scanBuild(tx.QueryRowContext(ctx, `SELECT `+buildCols+` FROM builds
+		WHERE build_id=? AND template_id=? AND run_id=? AND (runtime_cleanup_pending=0 OR ?)`,
+		build.BuildID, build.TemplateID, build.RunID, cleanedRuntime != nil))
 	if errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("%w: terminal build identity or ownership changed", ErrBuildExecutionOwnership)
 	}
@@ -658,7 +662,7 @@ func (s *Store) PutBuildTerminal(ctx context.Context, build, cleanedRuntime *typ
 		names_json=?,aliases_json=?,metadata_json=?,execution_claimed=0,
 		execution_claimed_unix=0,phase='',phase_sandbox_id='',
 		runtime_vswitch_port='',runtime_floating_ip='',runtime_port_mac='',runtime_envd_access_token_enc='',runtime_prepare_json='',
-		execution_result_json='',finished_unix=?
+		runtime_cleanup_pending=0,execution_result_json='',finished_unix=?
 		WHERE build_id=? AND template_id=? AND run_id=? AND status=? AND execution_claimed=? AND execution_claimed_unix=?
 		  AND runtime_vswitch_port=? AND runtime_floating_ip=? AND runtime_port_mac=?
 		  AND runtime_prepare_json=?`,

@@ -2,6 +2,7 @@ package orch
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,7 +14,10 @@ import (
 	"github.com/kuasar-sandbox/orchestrator/internal/api"
 	"github.com/kuasar-sandbox/orchestrator/internal/launcher"
 	"github.com/kuasar-sandbox/orchestrator/internal/nodepath"
+	"github.com/kuasar-sandbox/orchestrator/internal/sandboxcfg"
+	"github.com/kuasar-sandbox/orchestrator/internal/store"
 	"github.com/kuasar-sandbox/orchestrator/internal/types"
+	"github.com/kuasar-sandbox/orchestrator/internal/vswitch"
 )
 
 func TestCancelledRecoveryPrecedesUnrelatedAdoptionFailure(t *testing.T) {
@@ -291,11 +295,21 @@ func TestBuildCancellationDrainsExecutionGoroutinesAndFDs(t *testing.T) {
 }
 
 func TestBuildRuntimeOnlyOwnershipSurvivesDirectoryCleanup(t *testing.T) {
+	t.Run("prepare", func(t *testing.T) { testBuildRuntimeDirectoryCleanup(t, false) })
+	t.Run("network-only", func(t *testing.T) { testBuildRuntimeDirectoryCleanup(t, true) })
+}
+
+func testBuildRuntimeDirectoryCleanup(t *testing.T, networkOnly bool) {
+	t.Helper()
 	ctx := context.Background()
 	cfg := buildReconcileConfig(filepath.Join(t.TempDir(), "run"))
-	o := testOrchCfg(t, cfg)
+	dbPath := filepath.Join(t.TempDir(), "node.db")
+	o := testOrchCfgAt(t, cfg, dbPath)
 	b := buildReconcileRow(t, "")
 	b.Status, b.ExecutionClaimed, b.ExecutionClaimedUnix = types.BuildError, false, 0
+	if networkOnly {
+		b.RuntimePrepareJSON, b.RuntimeEnvdAccessToken = "", ""
+	}
 	if err := o.st.PutBuild(ctx, b); err != nil {
 		t.Fatal(err)
 	}
@@ -309,15 +323,39 @@ func TestBuildRuntimeOnlyOwnershipSurvivesDirectoryCleanup(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	o.lc, o.vs = &reconcileLauncher{}, &reconcileVS{}
+	vs := &reconcileVS{attach: &vswitch.Port{Port: b.RuntimeVswitchPort}}
+	o.lc, o.vs = &reconcileLauncher{}, vs
+	// Delete already published a removal. Network cleanup must not republish the failed Build.
+	observer := &objectObserverRecorder{}
+	o.SetExtensionObserver(observer)
 	entered, release := make(chan struct{}), make(chan struct{})
-	o.removeBuildRunDir = func(p string) error { close(entered); <-release; return os.RemoveAll(p) }
+	removeErr := errors.New("injected build directory removal failure")
+	o.removeBuildRunDir = func(string) error { close(entered); <-release; return removeErr }
 	done := make(chan error, 1)
 	go func() { done <- o.ReconcileBuilds(ctx) }()
 	select {
 	case <-entered:
 	case <-time.After(time.Second):
+		close(release)
 		t.Fatal("cleanup did not enter directory removal")
+	}
+	if !o.networkAllocationMu.TryLock() {
+		close(release)
+		t.Fatal("directory removal holds the network allocation lock")
+	}
+	o.networkAllocationMu.Unlock()
+	if events := observer.buildStates(); len(events) != 0 {
+		t.Errorf("network cleanup republished a failed Build: %v", events)
+	}
+	port, err := o.attachNetwork(ctx, sandboxcfg.NetworkSpec{InnerIP: "169.254.1.1/31"})
+	if err != nil || port == nil || port.Port != b.RuntimeVswitchPort {
+		t.Errorf("reuse detached build port during directory cleanup: %v, %v", port, err)
+	}
+	rows, err := o.st.BuildsRequiringRecovery(ctx)
+	if err != nil || len(rows) != 1 || rows[0].BuildID != b.BuildID ||
+		rows[0].RuntimeVswitchPort != "" || rows[0].RuntimeFloatingIP != "" || rows[0].RuntimePortMAC != "" ||
+		(!networkOnly && rows[0].RuntimePrepareJSON != b.RuntimePrepareJSON) {
+		t.Errorf("expected recoverable Build without network ownership: rows=%d err=%v", len(rows), err)
 	}
 	res, err = o.DeleteBuildAdmin(ctx, b.TemplateID, api.DeleteBuildOptions{})
 	_, statErr := os.Stat(runDir)
@@ -326,9 +364,143 @@ func TestBuildRuntimeOnlyOwnershipSurvivesDirectoryCleanup(t *testing.T) {
 	}
 	close(release)
 	select {
-	case <-done:
+	case err := <-done:
+		if !errors.Is(err, removeErr) {
+			t.Fatalf("directory removal failure: %v", err)
+		}
 	case <-time.After(time.Second):
 		t.Fatal("recovery did not finish")
+	}
+
+	if err := o.st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	restarted := testOrchCfgAt(t, cfg, dbPath)
+	restarted.lc, restarted.vs = &reconcileLauncher{}, vs
+	if err := restarted.ReconcileBuilds(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(vs.detached) != 1 || vs.detached[0] != b.RuntimeVswitchPort {
+		t.Fatalf("recovery detached a reused port: %v", vs.detached)
+	}
+	for _, dir := range []string{runDir, baseDir} {
+		if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("recovery retained %s: %v", dir, err)
+		}
+	}
+	if row, err := restarted.st.GetBuild(ctx, b.BuildID); err != nil || row != nil {
+		t.Fatalf("recovery did not complete pending delete: %v", err)
+	}
+}
+
+func TestBuildLostDetachResponseBlocksReuseUntilRetry(t *testing.T) {
+	for _, persisted := range []bool{true, false} {
+		t.Run(fmt.Sprintf("persisted=%t", persisted), func(t *testing.T) {
+			ctx := t.Context()
+			o := testOrchCfg(t, buildReconcileConfig(filepath.Join(t.TempDir(), "run")))
+			b := buildReconcileRow(t, "")
+			port := b.RuntimeVswitchPort
+			if !persisted {
+				b.RuntimeVswitchPort, b.RuntimeFloatingIP, b.RuntimePortMAC, b.RuntimePrepareJSON = "", "", "", ""
+			}
+			if err := o.st.PutBuild(ctx, b); err != nil {
+				t.Fatal(err)
+			}
+			network := sandboxcfg.NetworkSpec{InnerIP: "169.254.1.1/31"}
+			lost := errors.New("lost Detach response")
+			vs := &reconcileVS{err: lost, attach: &vswitch.Port{Port: port}}
+			o.vs = vs
+			progress, err := o.cleanupBuildRuntimeProgress(b, port, persisted)
+			if !errors.Is(err, lost) || progress.port != port {
+				t.Fatalf("lost Detach response: progress=%+v err=%v", progress, err)
+			}
+			if _, err := o.attachNetwork(ctx, network); err == nil || vs.attaches != 0 {
+				t.Fatalf("Attach allowed before confirming Detach: calls=%d err=%v", vs.attaches, err)
+			}
+
+			// The first Detach succeeded remotely. Reuse its port before retrying disk cleanup.
+			vs.err = vswitch.ErrPortNotAttached
+			removeErr := errors.New("retry directory cleanup")
+			o.removeBuildRunDir = func(string) error { return removeErr }
+			progress, err = o.cleanupBuildRuntimeProgress(b, progress.port, progress.persisted)
+			if !errors.Is(err, removeErr) || progress.port != "" || len(vs.detached) != 2 || vs.detached[0] != port || vs.detached[1] != port {
+				t.Fatalf("confirm Detach: calls=%v progress=%+v err=%v", vs.detached, progress, err)
+			}
+			if got, err := o.attachNetwork(ctx, network); err != nil || got == nil || got.Port != port {
+				t.Fatalf("reuse port after confirmed Detach: %v, %v", got, err)
+			}
+			o.removeBuildRunDir, vs.err = nil, nil
+			retryCtx, cancel := context.WithTimeout(ctx, time.Second)
+			defer cancel()
+			_, retryErr := o.retryBuildCleanup(retryCtx, b, progress.retain(nil, err))
+			if retryErr != nil || len(vs.detached) != 2 {
+				t.Fatalf("directory cleanup must preserve reused port: detaches=%v err=%v", vs.detached, retryErr)
+			}
+		})
+	}
+}
+
+func TestBuildRuntimeNetworkCASMissPreservesNewOwner(t *testing.T) {
+	lost := errors.New("lost release response")
+	for _, tc := range []struct {
+		name     string
+		samePort bool
+		err      error
+	}{
+		{"same port", true, nil},
+		{"different port", false, nil},
+		{"same port after lost response", true, lost},
+		{"different port after lost response", false, lost},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			samePort := tc.samePort
+			ctx := context.Background()
+			o := testOrchCfg(t, buildReconcileConfig(filepath.Join(t.TempDir(), "run")))
+			b := buildReconcileRow(t, "")
+			b.Status, b.ExecutionClaimed, b.ExecutionClaimedUnix = types.BuildError, false, 0
+			if err := o.st.PutBuild(ctx, b); err != nil {
+				t.Fatal(err)
+			}
+			port := b.RuntimeVswitchPort
+			successor := buildReconcileRow(t, "br-successor")
+			if !samePort {
+				successor.RuntimeVswitchPort = "18"
+			}
+			vs := &sandboxFinalizerVS{detachErr: tc.err, detachHook: func(string) {
+				if err := o.st.PutBuild(ctx, successor); err != nil {
+					t.Fatal(err)
+				}
+			}}
+			o.vs = vs
+			o.removeBuildRunDir = func(string) error { t.Fatal("removed successor directory"); return nil }
+			progress, err := o.cleanupBuildRuntimeProgress(b, port, true)
+			want := store.ErrBuildExecutionOwnership
+			if tc.err != nil {
+				want = tc.err
+			}
+			if !errors.Is(err, want) {
+				t.Fatalf("ownership change after Detach: %v, want %v", err, want)
+			}
+			retryCtx, cancel := context.WithTimeout(ctx, time.Second)
+			defer cancel()
+			_, retryErr := o.retryBuildCleanup(retryCtx, b, progress.retain(nil, err))
+			if !errors.Is(retryErr, store.ErrBuildExecutionOwnership) || retryCtx.Err() != nil {
+				t.Fatalf("stale retry: %v", retryErr)
+			}
+			row, err := o.st.GetBuild(ctx, b.BuildID)
+			if err != nil || row == nil || row.RunID != successor.RunID || row.RuntimeVswitchPort != successor.RuntimeVswitchPort || vs.calls != 1 {
+				t.Fatalf("stale cleanup changed successor network: detaches=%d err=%v", vs.calls, err)
+			}
+			if _, fenced := o.detachedPortsPending[port]; fenced != samePort {
+				t.Fatalf("old port fenced=%v, still named by successor=%v", fenced, samePort)
+			}
+			if !samePort {
+				o.vs = &reconcileVS{attach: &vswitch.Port{Port: port}}
+				if _, err := o.attachNetwork(ctx, sandboxcfg.NetworkSpec{InnerIP: "169.254.1.1/31"}); err != nil {
+					t.Fatalf("reuse released port after ownership change: %v", err)
+				}
+			}
+		})
 	}
 }
 

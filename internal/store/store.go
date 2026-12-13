@@ -176,6 +176,7 @@ CREATE TABLE IF NOT EXISTS builds (
   runtime_port_mac TEXT NOT NULL DEFAULT '',
   runtime_envd_access_token_enc TEXT NOT NULL DEFAULT '',
   runtime_prepare_json TEXT NOT NULL DEFAULT '',
+  runtime_cleanup_pending INTEGER NOT NULL DEFAULT 0,
   execution_result_json TEXT NOT NULL DEFAULT '',
   cancel_requested_unix INTEGER NOT NULL DEFAULT 0,
   delete_requested_unix INTEGER NOT NULL DEFAULT 0,
@@ -302,6 +303,10 @@ func Open(path string, box *secretbox.Box) (*Store, error) {
 		}
 	}
 	if err := ensureColumn(ctx, db, "builds", "runtime_prepare_json", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err := ensureColumn(ctx, db, "builds", "runtime_cleanup_pending", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -1334,6 +1339,28 @@ func (s *Store) ClearPausedRunner(ctx context.Context, id, expectedRunID string)
 		return false, fmt.Errorf("store: clear paused runner sandbox %s: %w", id, err)
 	}
 	return sandboxUpdateChanged("clear paused runner", id, result)
+}
+
+// ClearStartingNetwork is the exact ownership fence for a successfully
+// detached port on a starting sandbox. Clearing every derived address in the
+// same CAS lets the detached-port fence release before directory cleanup: a
+// later launch-rollback retry reads the empty port fields and skips Detach,
+// so a reassigned connector slot can never be torn down by the stale owner.
+// RunID, directories, and the starting state remain untouched — the terminal
+// transition still runs after local cleanup completes.
+func (s *Store) ClearStartingNetwork(ctx context.Context, id, expectedRunID, expectedPort string) (bool, error) {
+	if expectedPort == "" {
+		return false, fmt.Errorf("store: clear starting network sandbox %s: empty port", id)
+	}
+	result, err := s.db.ExecContext(ctx, `
+		UPDATE sandboxes
+		   SET floatingip='', vswitch_port='', inner_ip='', port_mac=''
+		 WHERE id=? AND state=? AND run_id=? AND vswitch_port=?`,
+		id, string(types.StateStarting), expectedRunID, expectedPort)
+	if err != nil {
+		return false, fmt.Errorf("store: clear starting network sandbox %s: %w", id, err)
+	}
+	return sandboxUpdateChanged("clear starting network", id, result)
 }
 
 // ClearPausedNetwork is the corresponding exact ownership fence for a

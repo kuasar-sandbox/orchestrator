@@ -50,6 +50,7 @@ func TestOpenAddsCompatibilityColumnsToExistingDatabase(t *testing.T) {
 		`ALTER TABLE sandboxes DROP COLUMN idle_timeout`,
 		`ALTER TABLE sandboxes DROP COLUMN delete_shutdown_run_id`,
 		`ALTER TABLE builds DROP COLUMN finished_unix`,
+		`ALTER TABLE builds DROP COLUMN runtime_cleanup_pending`,
 	} {
 		if _, err := db.ExecContext(context.Background(), statement); err != nil {
 			_ = db.Close()
@@ -65,7 +66,7 @@ func TestOpenAddsCompatibilityColumnsToExistingDatabase(t *testing.T) {
 		t.Fatalf("upgrade legacy database: %v", err)
 	}
 	defer upgraded.Close()
-	for _, column := range []string{"runtime_prepare_json", "registration_request_digest", "finished_unix"} {
+	for _, column := range []string{"runtime_prepare_json", "registration_request_digest", "finished_unix", "runtime_cleanup_pending"} {
 		var count int
 		if err := upgraded.db.QueryRowContext(context.Background(), `
 			SELECT count(*) FROM pragma_table_info('builds') WHERE name=?`, column).Scan(&count); err != nil {
@@ -95,6 +96,9 @@ func TestOpenAddsCompatibilityColumnsToExistingDatabase(t *testing.T) {
 	ready, err := upgraded.GetBuild(context.Background(), "legacy-ready")
 	if err != nil || ready == nil || ready.FinishedUnix <= 1 || ready.FinishedUnix > upgradeUnix {
 		t.Fatalf("legacy ready timestamp = %+v, %v", ready, err)
+	}
+	if rows, err := upgraded.BuildsRequiringRecovery(context.Background()); err != nil || len(rows) != 0 {
+		t.Fatalf("migration created pending cleanup for %d builds: %v", len(rows), err)
 	}
 }
 
