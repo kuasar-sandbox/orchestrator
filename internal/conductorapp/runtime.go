@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"strings"
 
 	conductorextension "github.com/kuasar-sandbox/orchestrator/app/conductor/extension"
 	publicconfig "github.com/kuasar-sandbox/orchestrator/config"
@@ -49,12 +50,13 @@ type Bindings struct {
 
 // Runtime is the immutable, resolved process material consumed by Run.
 type Runtime struct {
-	Logger      *slog.Logger
-	SecretBox   *secretbox.Box
-	Files       *filestore.Store
-	APITLS      *tls.Config
-	NodeLinkTLS *tls.Config
-	Extension   conductorextension.Extension
+	Logger         *slog.Logger
+	ResourceLogger *slog.Logger
+	SecretBox      *secretbox.Box
+	Files          *filestore.Store
+	APITLS         *tls.Config
+	NodeLinkTLS    *tls.Config
+	Extension      conductorextension.Extension
 }
 
 // ResolveRuntime resolves every provider before the durable store, listeners,
@@ -64,10 +66,28 @@ func ResolveRuntime(ctx context.Context, cfg *publicconfig.Conductor, bindings B
 	if cfg == nil {
 		return nil, fmt.Errorf("conductor runtime: config is required")
 	}
+	resourceLevel := slog.LevelInfo
+	if cfg.ResourceListen != nil {
+		switch strings.ToLower(cfg.ResourceListen.LogLevel) {
+		case "", "info":
+		case "debug":
+			resourceLevel = slog.LevelDebug
+		case "warn":
+			resourceLevel = slog.LevelWarn
+		case "error":
+			resourceLevel = slog.LevelError
+		default:
+			return nil, fmt.Errorf("conductor runtime: resource_listen.log_level must be debug, info, warn or error")
+		}
+	}
 	logger := bindings.Logger
+	resourceLogger := logger
 	if logger == nil {
 		logger = slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+		resourceLogger = slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: resourceLevel}))
 	}
+	// A supplied Bindings.Logger owns its destination and filtering policy for
+	// every component. The declarative resource level controls built-in loggers.
 
 	var box *secretbox.Box
 	var err error
@@ -110,7 +130,7 @@ func ResolveRuntime(ctx context.Context, cfg *publicconfig.Conductor, bindings B
 		}
 	}
 
-	return &Runtime{Logger: logger, SecretBox: box, Files: files, APITLS: apiTLS, NodeLinkTLS: nodeLinkTLS, Extension: bindings.Extension}, nil
+	return &Runtime{Logger: logger, ResourceLogger: resourceLogger, SecretBox: box, Files: files, APITLS: apiTLS, NodeLinkTLS: nodeLinkTLS, Extension: bindings.Extension}, nil
 }
 
 func resolveTLS(ctx context.Context, cfg *publicconfig.Conductor, provider func(context.Context, TLSPurpose) (TLSMaterial, error)) (*tls.Config, *tls.Config, error) {

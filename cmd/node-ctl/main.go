@@ -128,6 +128,8 @@ func proxyCmd(args []string, log *slog.Logger) error {
 	return runProxy(args[1:], log)
 }
 
+var runConductorApp = conductorapp.Run
+
 func runConductor(args []string, log *slog.Logger) error {
 	flags := flag.NewFlagSet("conductor serve", flag.ExitOnError)
 	configPath := flags.String("config", "/etc/node-ctl/conductor.yaml", "configuration YAML path or ordered PATH[:PATH...] list")
@@ -157,9 +159,11 @@ func runConductor(args []string, log *slog.Logger) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	frozenConfig := cfg.Clone()
-	runtime, err := conductorapp.ResolveRuntime(ctx, frozenConfig, conductorapp.Bindings{Logger: log})
+	// The built-in runtime owns its configured loggers. main's logger only
+	// reports CLI errors; it is not a custom App logging override.
+	runtime, err := conductorapp.ResolveRuntime(ctx, frozenConfig, conductorapp.Bindings{})
 	if err != nil {
 		return err
 	}
-	return conductorapp.Run(ctx, frozenConfig, executables.OrchestratorCtl(), runtime)
+	return runConductorApp(ctx, frozenConfig, executables.OrchestratorCtl(), runtime)
 }
