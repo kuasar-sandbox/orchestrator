@@ -79,6 +79,8 @@ func runPlacer(args []string, log *slog.Logger) error {
 		}
 	}
 
+	// This role applies configuration at startup; SIGHUP must not stop it.
+	signal.Ignore(syscall.SIGHUP)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	if apply {
