@@ -1992,7 +1992,9 @@ func (o *Orchestrator) ensureResumeAcceptedPreparedFrom(
 				return nil, nil, err
 			}
 		}
-		if requestedDeadline != nil {
+		// Connecting to a running sandbox may extend its lifetime, but must
+		// preserve a later deadline and an existing unlimited lifetime.
+		if requestedDeadline != nil && sb.DeadlineUnix > 0 && *requestedDeadline > sb.DeadlineUnix {
 			if err := o.st.SetDeadline(ctx, sid, *requestedDeadline); err != nil {
 				return nil, nil, err
 			}

@@ -213,6 +213,8 @@ A synchronous restore request validates only the portable patch structure. After
 
 ### resource_listen
 
+`resource_listen.log_level` sets the built-in resource-controller logger threshold to `debug`, `info` (default), `warn` or `error` (case-insensitive). It does not change other Conductor component log levels. Invalid levels fail startup before listeners or workers are created. A custom Conductor App that supplies `Runtime.Logger` owns logging destinations and filtering for every component; that logger takes precedence over this field.
+
 This example uses the implicit single `default` resource pool and its legacy
 physical-resource calculation. For independent net budgets, use the explicit
 [resource-pool configuration](#pool-configuration); do not combine multi-pool

@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Every probe targets this test's local services. Preserve caller exclusions
+# while keeping Python urllib and other subprocesses off outbound proxies.
+export NO_PROXY="${NO_PROXY:+${NO_PROXY},}${no_proxy:+${no_proxy},}127.0.0.1,localhost,::1"
+export no_proxy="$NO_PROXY"
+
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 NODES_EXPLICIT="${NODES+x}"
 SCALERS_EXPLICIT="${SCALERS+x}"
