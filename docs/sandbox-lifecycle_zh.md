@@ -88,7 +88,7 @@ envd,不生成也不返回 Envd/Traffic token;两种 profile 都返回独立的
 Create 响应保持既有 body(不新增 `state` 字段),且与 cache 和后台 worker 使用不同的对象
 副本。GET 可观察 `starting` 或内部 cleanup-pending `deleting`;默认 List 仍列 running/pausing/paused,
 显式 `state=starting|deleting|dead`
-用于诊断。Connect 已是 running 时保持幂等;已是 starting 时只应用显式 timeout 的窄更新,
+用于诊断。Connect 已是 running 时保持幂等：显式 timeout 只延长有限期限，不会缩短已有期限，也不会替换无限期配置。需要主动缩短期限时使用 SetTimeout。已是 starting 时只应用显式 timeout 的窄更新,
 不重复启动。paused Connect 在返回前完成 durable resume acceptance,因此成功响应可以对应
 starting,但不会仍对应旧 paused 状态。
 

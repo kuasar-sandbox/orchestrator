@@ -104,9 +104,9 @@ func TestStandaloneTimeoutPreservesZeroAndAcceptsMaximum(t *testing.T) {
 				if err != nil || stored == nil || stored.State != types.StateRunning {
 					t.Fatalf("stored sandbox=%+v, error=%v", stored, err)
 				}
-				if seconds == 0 && method != "SetTimeout" {
+				if method != "SetTimeout" && (seconds == 0 || seconds == 37) {
 					if stored.DeadlineUnix != f.sb.DeadlineUnix {
-						t.Fatalf("zero Connect changed deadline to %d", stored.DeadlineUnix)
+						t.Fatalf("non-extending Connect changed deadline to %d", stored.DeadlineUnix)
 					}
 				} else if stored.DeadlineUnix < before+int64(seconds) || stored.DeadlineUnix > time.Now().Unix()+int64(seconds) {
 					t.Fatalf("deadline=%d outside requested %d-second window", stored.DeadlineUnix, seconds)
