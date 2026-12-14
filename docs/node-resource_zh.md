@@ -257,6 +257,8 @@ snapshot target/current 计算,不由 orchestrator probe 或推导。
 
 ### resource_listen
 
+`resource_listen.log_level` 将内置资源控制器日志的最低级别设置为 `debug`、`info`（默认）、`warn` 或 `error`（不区分大小写），不改变 Conductor 其他组件的日志级别。非法级别会在创建监听器和工作协程前阻止启动。自定义 Conductor App 提供 `Runtime.Logger` 时，该 logger 统一决定各组件的日志目的地和过滤规则，优先于此字段。
+
 以下示例使用隐式 `default` 单池和旧物理资源公式。独立净预算应采用显式
 [资源池配置](#pool-configuration)，多池不能同时携带下例中的物理资源或
 operational margin 字段。

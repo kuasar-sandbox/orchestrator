@@ -126,7 +126,11 @@ func Run(parent context.Context, cfg *publicconfig.Conductor, nodeCtlExecutable 
 	}
 
 	if cfg.ResourceListen != nil && cfg.ResourceListen.Enabled {
-		probe, err := StartResourceController(ctx, cfg.ResourceListen, resolvedResources, nodepath.SandboxRunRoot(cfg.Paths.RunRoot), logger, core)
+		resourceLogger := runtime.ResourceLogger
+		if resourceLogger == nil {
+			resourceLogger = logger
+		}
+		probe, err := StartResourceController(ctx, cfg.ResourceListen, resolvedResources, nodepath.SandboxRunRoot(cfg.Paths.RunRoot), resourceLogger, core)
 		if err != nil {
 			return fmt.Errorf("resource_listen: %w", err)
 		}
