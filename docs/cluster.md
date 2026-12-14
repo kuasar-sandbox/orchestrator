@@ -130,6 +130,8 @@ These units expect installed binaries in `/usr/bin`; match the unit to your
 installation prefix. For another supervisor, use the identical role commands.
 A listening Router is not yet proof that a Node can accept work.
 
+Router and Placer ignore `SIGHUP`; restart the service to apply configuration changes. Registry retains its supported `SIGHUP` configuration reload. `SIGINT` and `SIGTERM` stop all three roles normally.
+
 ### 3. Attach both Nodes and create a Group
 
 Add the following to node-a's Conductor configuration; use `node-b`, its addresses/certificates and `labels.node: node-b` on the other Node. Set the Proxy's `data_listen` to

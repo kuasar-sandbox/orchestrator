@@ -51,6 +51,8 @@ func runRouter(args []string, log *slog.Logger) error {
 	rt.SetDataPlaneAuth(cfg.Auth.DataPlane)
 	rt.SetRouteCache(cfg.RouteCacheDur(), cfg.RouteIdleDur())
 
+	// This role applies configuration at startup; SIGHUP must not stop it.
+	signal.Ignore(syscall.SIGHUP)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 

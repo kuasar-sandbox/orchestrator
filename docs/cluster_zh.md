@@ -113,6 +113,8 @@ auth:
 
 分别执行 `run-cluster-ctl config ROLE --config FILE` 校验。安装交付的 `cluster-registry.service` 和 `cluster-router.service`，执行 `systemctl daemon-reload` 与 `systemctl start cluster-registry cluster-router`。这些 unit 使用 `/usr/bin` 中的程序，安装前缀不同时应对应调整 unit；其他 supervisor 使用相同角色命令。Router 开始监听尚不能证明 Node 可接纳工作。
 
+Router 和 Placer 忽略 `SIGHUP`；配置变更通过重启服务生效。Registry 保持既有的 `SIGHUP` 配置重载能力。三个角色均继续使用 `SIGINT` 和 `SIGTERM` 正常退出。
+
 ### 3. 接入两个 Node 并创建 Group
 
 在 node-a 的 Conductor 配置添加以下内容；node-b 使用自己的 ID、地址、证书，并将 `labels.node` 改为 `node-b`。Proxy 的 `data_listen` 配为 `node-a.example:3001`（bind 可使用实际本地接口地址）。
