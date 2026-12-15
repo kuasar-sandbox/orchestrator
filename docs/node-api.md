@@ -26,6 +26,10 @@ For guest commands and file transfers, use the [Proxy data endpoint](node-proxy.
 | Delete retained checkpoint | `DELETE /sandboxes/{id}/checkpoints/{checkpointID}` | Use the retained ID returned by Pause. | **204** releases that checkpoint’s quota. The parent sandbox remains. Physical cleanup accounts for files still in use. |
 | Import sandbox | `POST /sandboxes/import` | Supply `{"token":"kmt1.…"}` using admitted matching tenant credentials. Optional `sandboxID` selects an unused target ID. Optional `memory` selects the [import mode](sandbox-lifecycle.md#import-selection). | **200** with `sandboxID`. Import creates a paused sandbox. Use Connect when it should run. |
 
+After Pause, Connect briefly waits for the previous runtime to retire. Concurrent requests can join the same resume. If retirement is still pending, Connect returns **503** and you can retry. A **200** response confirms admission. Wait for guest readiness before sending commands.
+
+Repeating Pause on an already paused sandbox returns **409** with `{"code":409,"message":"already paused"}`. Connect without a migration token returns **404** with `{"code":404,"message":"not found"}` for a missing sandbox. Wait for the sandbox to leave `starting` before calling Pause. That conflict still returns **409** with a message only.
+
 ### Recover a checkpoint ID after an uncertain Pause result
 
 If `Pause(checkpoint=true)` fails or its response is lost, it may already have committed a retained checkpoint. Query the durable list before retrying or cleaning up:

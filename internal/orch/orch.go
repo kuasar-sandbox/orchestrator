@@ -1951,6 +1951,22 @@ func (o *Orchestrator) ensureResumeAcceptedPrepared(
 	return o.ensureResumeAcceptedPreparedFrom(ctx, sid, requestedDeadline, request, conductorextension.SandboxOriginDirect, validate, prepare)
 }
 
+// Cleanup does not advance PressureVersion. BeginResume and the transition
+// to running each advance it once. Join that launch, but never another pause
+// cycle, even if it published the very same disk reference.
+func (w *pausedRetirementWait) canResume(sb *types.Sandbox) bool {
+	switch sb.State {
+	case types.StatePaused:
+		return w.samePause(sb) && sb.PressureVersion == w.first.PressureVersion
+	case types.StateStarting:
+		return sb.ResumeSource == w.first.ResumeSource && sb.PressureVersion == w.first.PressureVersion+1
+	case types.StateRunning:
+		return sb.PressureVersion == w.first.PressureVersion+2
+	default:
+		return false
+	}
+}
+
 func (o *Orchestrator) ensureResumeAcceptedPreparedFrom(
 	ctx context.Context,
 	sid string,
@@ -1972,6 +1988,8 @@ func (o *Orchestrator) ensureResumeAcceptedPreparedFrom(
 		}
 	}()
 
+	var waiting pausedRetirementWait
+retryAdmission:
 	sb, err := o.st.Get(ctx, sid)
 	if err != nil {
 		return nil, nil, err
@@ -1982,6 +2000,15 @@ func (o *Orchestrator) ensureResumeAcceptedPreparedFrom(
 	if validate != nil {
 		if err := validate(sb); err != nil {
 			return nil, nil, err
+		}
+	}
+
+	if waiting.first != nil {
+		if !waiting.sameInstance(sb) {
+			return nil, nil, api.ErrNotFound
+		}
+		if !waiting.canResume(sb) {
+			return nil, nil, api.ErrSandboxChanged
 		}
 	}
 
@@ -2055,7 +2082,8 @@ func (o *Orchestrator) ensureResumeAcceptedPreparedFrom(
 			if waitErr := previous.wait(ctx); waitErr != nil && ctx.Err() != nil {
 				return nil, nil, ctx.Err()
 			}
-			return o.ensureResumeAcceptedPreparedFrom(ctx, sid, requestedDeadline, request, origin, validate, prepare)
+			unlock, locked = o.lifecycle.Lock(sid), true
+			goto retryAdmission
 		}
 		// A crash or partial cleanup after CommitPaused may leave exact
 		// runner/network/RunDir ownership on the durable paused row. Reconcile it
@@ -2067,7 +2095,17 @@ func (o *Orchestrator) ensureResumeAcceptedPreparedFrom(
 		o.recordPausedCleanupProgress(sb, beforeRunID, beforePort, beforeRunDir)
 		if cleanupErr != nil {
 			o.startPausedCleanupRetry(sb.ID)
-			return nil, nil, cleanupErr
+			// A joined cleanup failure must keep its original cause.
+			if cleanupErr != errRetirementPending {
+				return nil, nil, cleanupErr
+			}
+			unlock()
+			locked = false
+			if err := waiting.wait(ctx, sb); err != nil {
+				return nil, nil, err
+			}
+			unlock, locked = o.lifecycle.Lock(sid), true
+			goto retryAdmission
 		}
 		if o.extensionSandboxHook != nil {
 			precondition := sandboxPrecondition(sb)
@@ -2116,9 +2154,7 @@ func (o *Orchestrator) ensureResumeAcceptedPreparedFrom(
 				// A competing admission won while the Hook ran. Never apply its
 				// stale result to that incarnation; re-enter with the original
 				// request so the established idempotent path can join it.
-				unlock()
-				locked = false
-				return o.ensureResumeAcceptedPreparedFrom(ctx, sid, requestedDeadline, request, origin, validate, prepare)
+				goto retryAdmission
 			}
 			if !sandboxPreconditionMatches(precondition, current) {
 				return nil, nil, api.ErrSandboxChanged
