@@ -1532,23 +1532,33 @@ func (s *Store) DeleteFinalizedSandbox(ctx context.Context, sb *types.Sandbox) (
 }
 
 func (s *Store) RollbackStartingDead(ctx context.Context, sb *types.Sandbox) (bool, error) {
-	if sb == nil || sb.State != types.StateStarting || !sb.ResumeSource.Empty() {
+	if sb == nil || sb.State != types.StateStarting {
 		return false, nil
 	}
-	return s.CommitSandboxDead(ctx, sb)
+	// Admission increments pressure_version before the runner is assigned.
+	// A failed outer handshake therefore has a valid incarnation and no
+	// RunID. The same exact CAS below also fences later runner assignment.
+	if !sb.ResumeSource.Empty() && (!sb.Import.FirstLiveImport() || !sb.ResumeSource.Valid()) {
+		return false, nil
+	}
+	return s.commitSandboxDead(ctx, sb, true)
 }
 
 // CommitSandboxDead separates execution ownership from parent-owned data. The
 // exact runner/network/RunDir must already be fenced. The terminal identity and
 // automatic Reset responsibility are committed together before any preparation.
 func (s *Store) CommitSandboxDead(ctx context.Context, sb *types.Sandbox) (bool, error) {
+	return s.commitSandboxDead(ctx, sb, false)
+}
+
+func (s *Store) commitSandboxDead(ctx context.Context, sb *types.Sandbox, rollback bool) (bool, error) {
 	if sb == nil || sb.ID == "" {
 		return false, errors.New("store: commit sandbox dead requires a sandbox")
 	}
 	if sb.State != types.StateStarting && sb.State != types.StateRunning && sb.State != types.StatePausing {
 		return false, fmt.Errorf("store: commit sandbox %s dead from invalid state %q", sb.ID, sb.State)
 	}
-	if sb.State == types.StateStarting && !sb.ResumeSource.Empty() {
+	if !rollback && sb.State == types.StateStarting && !sb.ResumeSource.Empty() {
 		return false, fmt.Errorf("store: commit resumed sandbox %s dead", sb.ID)
 	}
 	result, err := s.db.ExecContext(ctx, `

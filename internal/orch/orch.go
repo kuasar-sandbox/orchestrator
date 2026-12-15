@@ -560,7 +560,7 @@ func (o *Orchestrator) runLaunch(ctx context.Context, attempt *launchAttempt, sb
 	if err != nil {
 		result = "failure"
 		failureStage = launchFailureStage(err)
-		if rollbackErr := o.rollbackLaunch(attempt, sb); rollbackErr != nil {
+		if rollbackErr := o.rollbackLaunch(attempt, sb, failedFirstLiveImport(sb, err)); rollbackErr != nil {
 			err = errors.Join(err, rollbackErr)
 		}
 	}
@@ -1055,7 +1055,7 @@ func sameClusterSandboxOwner(a, b *types.ClusterSandboxContext) bool {
 	return a.Group == b.Group && a.RouteKey == b.RouteKey
 }
 
-func (o *Orchestrator) rollbackLaunch(attempt *launchAttempt, sb *types.Sandbox) error {
+func (o *Orchestrator) rollbackLaunch(attempt *launchAttempt, sb *types.Sandbox, failedImport bool) error {
 	retryDelay := launchCleanupRetryMin
 	var firstCleanupErr error
 	for {
@@ -1089,7 +1089,7 @@ func (o *Orchestrator) rollbackLaunch(attempt *launchAttempt, sb *types.Sandbox)
 			changed bool
 			err     error
 		)
-		if attempt.Kind() == launchResume {
+		if attempt.Kind() == launchResume && !failedImport {
 			changed, err = o.st.RollbackStartingPaused(ctx, sb)
 		} else {
 			changed, err = o.st.RollbackStartingDead(ctx, sb)
@@ -1122,7 +1122,8 @@ func (o *Orchestrator) rollbackLaunch(attempt *launchAttempt, sb *types.Sandbox)
 				retryDelay = nextLaunchCleanupRetry(retryDelay)
 				continue
 			}
-			if !sameStartingLaunchIncarnation(attempt, sb, current, expectedRunID) {
+			if !sameStartingLaunchIncarnation(attempt, sb, current, expectedRunID) ||
+				failedImport && current.PressureVersion != sb.PressureVersion {
 				// Delete may win after Attach but before SetStartingResources. The
 				// attempt then owns and detaches a process-local port absent from the
 				// deleting row. Release only that unpersisted fence here; a port still
@@ -1171,7 +1172,7 @@ func (o *Orchestrator) rollbackLaunch(attempt *launchAttempt, sb *types.Sandbox)
 		}
 		o.runs.forget(expectedRunID)
 		o.releaseDetachedPortFence(sb.VswitchPort)
-		if attempt.Kind() == launchCreate {
+		if attempt.Kind() == launchCreate || failedImport {
 			dead, getErr := o.st.Get(ctx, sb.ID)
 			if getErr != nil {
 				o.log.Error("reload rolled-back sandbox failed", "sid", sb.ID, "err", getErr)
@@ -3154,7 +3155,7 @@ func (o *Orchestrator) recoverAcceptedStartingResult(ctx context.Context, observ
 		current.ExecutionResult == nil || current.ExecutionResult.RunID != observed.RunID {
 		return nil
 	}
-	resume := current.ResumeSource.Valid()
+	resume := current.ResumeSource.Valid() && !current.Import.FirstLiveImport()
 	if err := o.teardownPersistedOwnershipLocked(ctx, current); err != nil {
 		return err
 	}

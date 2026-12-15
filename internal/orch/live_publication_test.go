@@ -49,7 +49,7 @@ func TestManagedLiveSystemd(t *testing.T) {
 	if binaries == "" {
 		t.Skip("requires built node-ctl and sandbox-ctl and a local systemd manager")
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
 	o, sb, apiKey := runningWorkspaceFixture(t)
 	ctl := filepath.Join(binaries, "node-ctl")
@@ -72,7 +72,7 @@ func TestManagedLiveSystemd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer stop()
+	defer func() { stop() }()
 	dir := filepath.Join(sb.BaseDir, "checkpoint")
 	if err = os.MkdirAll(dir, 0700); err != nil {
 		t.Fatal(err)
@@ -115,7 +115,7 @@ func TestManagedLiveSystemd(t *testing.T) {
 	if ok, err := o.st.CommitPaused(ctx, sb.ID, sb.RunID, source, "same"); !ok || err != nil {
 		t.Fatal(ok, err)
 	}
-	opts := api.LiveExportOptions{CheckpointID: "same", Disk: "work", MaxSessions: 1}
+	opts := api.LiveExportOptions{CheckpointID: "same", Disk: "work", MaxSessions: 1, TTL: time.Minute}
 	value, err := o.PublishCheckpoint(ctx, apiKey, sb.ID, opts)
 	if err != nil {
 		t.Fatal("publish disk", err)
@@ -126,7 +126,7 @@ func TestManagedLiveSystemd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	opts.Disk = ""
+	opts.Disk, opts.TTL = "", 0
 	whole, err := o.PublishCheckpoint(ctx, apiKey, sb.ID, opts)
 	if err != nil {
 		t.Fatal("publish whole", err)
@@ -165,6 +165,28 @@ func TestManagedLiveSystemd(t *testing.T) {
 	bTarget := load()
 	if load().InstanceID != bTarget.InstanceID {
 		t.Fatal("repeated import replaced target")
+	}
+	// Refresh the same paused instance. The older token must not shorten
+	// the deadline and a changed original pair must never be accepted.
+	renewal, err := o.PublishCheckpoint(ctx, apiKey, sb.ID, api.LiveExportOptions{CheckpointID: "same", TTL: 2 * time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prior := token
+	token = renewal.(types.LiveExportResult).Result
+	renewed := load()
+	if renewed.InstanceID != bTarget.InstanceID || renewed.Import.Root.ExpiresAt <= bTarget.Import.Root.ExpiresAt {
+		t.Fatal("renewal did not extend the original target")
+	}
+	token = prior
+	bTarget = load()
+	if bTarget.Import.Root.ExpiresAt != renewed.Import.Root.ExpiresAt {
+		t.Fatal("old token shortened renewal")
+	}
+	unrelated := cloneSandbox(bTarget)
+	unrelated.Import.Original.Ref += "different"
+	if _, err := receiver.refreshImport(ctx, bTarget, unrelated); !errors.Is(err, api.ErrAlreadyExists) {
+		t.Fatal("different root", err)
 	}
 	status, err := receiver.ListWorkspaces(ctx, bTarget.ID, apiKey)
 	if err != nil || len(status.Workspaces) != 2 || receiver.LiveLocalized(ctx, bTarget) {
@@ -263,6 +285,18 @@ func TestManagedLiveSystemd(t *testing.T) {
 	if _, _, err = livewire.Dial(ctx, req, sb.APISecret); !errors.Is(err, livewire.ErrBusy) {
 		t.Fatal("limit", err)
 	}
+	// The data connection belongs to the independent unit. A listener
+	// restart must preserve that unit's reservation and reject a second
+	// connection until the old process actually exits.
+	stop()
+	restarted, err := o.StartLiveService(ctx)
+	if err != nil {
+		t.Fatal("restart source supervision", err)
+	}
+	stop = restarted
+	if _, _, err = livewire.Dial(ctx, req, sb.APISecret); !errors.Is(err, livewire.ErrBusy) {
+		t.Fatal("restart released a live reservation", err)
+	}
 	if err = o.WithdrawCheckpoint(ctx, apiKey, sb.ID, "same"); err != nil {
 		t.Fatal(err)
 	}
@@ -310,5 +344,30 @@ func TestManagedLiveSystemd(t *testing.T) {
 			t.Fatal("session did not retire", rows)
 		case <-time.After(100 * time.Millisecond):
 		}
+	}
+}
+
+func TestLiveFirstLaunchFailurePolicy(t *testing.T) {
+	sb := &types.Sandbox{Import: &types.ImportState{Imported: true, Root: &livesource.Source{}}}
+	for _, tc := range []struct {
+		stage    string
+		err      error
+		terminal bool
+	}{
+		{"live_source", errors.Join(api.ErrWorkspaceUnavailable, livewire.ErrBusy), false},
+		{"live_source", api.ErrNotAllowed, true},
+		{"live_source", livesource.ErrInvalid, true},
+		{"artifact_prepare", errors.New("wrong S/E pair"), true},
+		{"runtime", errors.New("guest launch failed"), true},
+		{"placement", errors.New("transient"), false},
+		{"runtime", context.Canceled, false},
+	} {
+		if failedFirstLiveImport(sb, launchFailed(tc.stage, tc.err)) != tc.terminal {
+			t.Fatal(tc.stage, tc.err)
+		}
+	}
+	sb.Import.EverRan = true
+	if failedFirstLiveImport(sb, launchFailed("runtime", api.ErrNotAllowed)) {
+		t.Fatal("ordinary resume became terminal")
 	}
 }

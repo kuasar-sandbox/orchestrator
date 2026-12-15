@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
+	"github.com/kuasar-sandbox/orchestrator/internal/livesource"
 	"github.com/kuasar-sandbox/orchestrator/internal/types"
 )
 
@@ -200,5 +202,47 @@ func TestLiveSchemaUpgradePreservesExistingRows(t *testing.T) {
 		if e = next.Close(); e != nil {
 			t.Fatal(e)
 		}
+	}
+}
+
+func TestLiveImportFailureFencesOriginalRun(t *testing.T) {
+	for _, run := range []string{"", "assigned"} {
+		t.Run("runner-"+run, func(t *testing.T) {
+			st, ctx := testStore(t), t.Context()
+			sb := sandboxInsertFixture("first-live", 0)
+			sb.State, sb.LaunchMode, sb.RunID = types.StateStarting, types.LaunchCold, run
+			if run == "" {
+				sb.VswitchPort, sb.FloatingIP, sb.InnerIP, sb.PortMAC = "", "", "", ""
+			}
+			sb.ResumeSource = types.ResumeSource{Kind: types.ResumeSourceSandbox, Ref: manifest.NewLiveObjectRef([32]byte{9}).String()}
+			sb.Import = &types.ImportState{Original: sb.ResumeSource, Imported: true, Root: &livesource.Source{}}
+			if err := st.InsertSandbox(ctx, sb); err != nil {
+				t.Fatal(err)
+			}
+			sb, err := st.Get(ctx, sb.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stale := *sb
+			stale.PressureVersion++
+			if ok, err := st.RollbackStartingDead(ctx, &stale); err != nil || ok {
+				t.Fatal("stale generation", ok, err)
+			}
+			stale = *sb
+			stale.RunID = "other-run"
+			if ok, err := st.RollbackStartingDead(ctx, &stale); err != nil || ok {
+				t.Fatal("stale", ok, err)
+			}
+			if ok, err := st.CommitSandboxDead(ctx, sb); err == nil || ok {
+				t.Fatal("unfenced", ok, err)
+			}
+			if ok, err := st.RollbackStartingDead(ctx, sb); err != nil || !ok {
+				t.Fatal("failed import", ok, err)
+			}
+			got, err := st.Get(ctx, sb.ID)
+			if err != nil || got.State != types.StateDead || got.DeadRunID != sb.RunID || got.RunID != "" {
+				t.Fatal("terminal state", err)
+			}
+		})
 	}
 }

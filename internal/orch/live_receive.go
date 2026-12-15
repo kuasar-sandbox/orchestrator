@@ -143,6 +143,8 @@ func (o *Orchestrator) dialLive(ctx context.Context, sb *types.Sandbox, in liveI
 	switch {
 	case errors.Is(err, livewire.ErrClosed):
 		return nil, nil, api.ErrWorkspaceConflict
+	case errors.Is(err, livewire.ErrBusy):
+		return nil, nil, errors.Join(api.ErrWorkspaceUnavailable, livewire.ErrBusy)
 	case errors.Is(err, livewire.ErrDenied):
 		return nil, nil, api.ErrNotAllowed
 	case err != nil:
@@ -259,4 +261,20 @@ func (o *Orchestrator) receiveLive(ctx context.Context, sb *types.Sandbox, tmpl 
 		return o.st.SaveImport(ctx, sb)
 	}
 	return nil
+}
+
+// A refused connection has no guest or committed disk binding to recover.
+// Once admitted, invalid content and first-run failures are terminal for this
+// exact run. Leave ordinary resume, cancellation and scheduling retries alone.
+func failedFirstLiveImport(sb *types.Sandbox, err error) bool {
+	if !sb.Import.FirstLiveImport() || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	switch launchFailureStage(err) {
+	case "live_source":
+		return !errors.Is(err, livewire.ErrBusy)
+	case "artifact_prepare", "runtime":
+		return true
+	}
+	return false
 }

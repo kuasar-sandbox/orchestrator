@@ -29,3 +29,9 @@ type LiveDiskBinding struct {
 }
 
 func (m *ImportState) HasLive() bool { return m != nil && (m.Root != nil || len(m.Disks) != 0) }
+
+// FirstLiveImport distinguishes a new imported root from a template create,
+// ordinary V2 migration or an existing sandbox with a Live data disk.
+func (m *ImportState) FirstLiveImport() bool {
+	return m != nil && m.Imported && m.Root != nil && !m.EverRan
+}
