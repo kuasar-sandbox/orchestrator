@@ -325,7 +325,9 @@ func ParsePortableRef(raw string) (manifest.Ref, error) {
 	if err != nil {
 		return manifest.Ref{}, fmt.Errorf("portable ref: %w", err)
 	}
-	if !ref.Portable() || ref.String() != raw {
+	// Portable() also includes Live objects, which need an active owner and
+	// a separately validated source. Ordinary publication must be self-contained.
+	if (ref.Scheme != manifest.RefSchemeManifest && !(ref.Scheme == manifest.RefSchemeFile && ref.Location != "")) || ref.String() != raw {
 		return manifest.Ref{}, fmt.Errorf("portable ref %q is not canonical and portable", raw)
 	}
 	if len(ref.Base().String()) > MaxPortableBaseRefBytes {

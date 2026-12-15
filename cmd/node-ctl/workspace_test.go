@@ -30,6 +30,10 @@ func TestWorkspaceCLIUsesControlSocketAndPipesToken(t *testing.T) {
 		}
 		switch r.URL.Path {
 		case "/sandboxes/A/workspaces/export":
+			body, err := io.ReadAll(r.Body)
+			if err != nil || string(body) != `{"checkpointID":"retained"}` {
+				t.Errorf("bad historical export: %s %v", body, err)
+			}
 			if r.Method != "POST" || r.URL.Query().Get("name") != "project" {
 				t.Error("bad export")
 			}
@@ -58,7 +62,7 @@ func TestWorkspaceCLIUsesControlSocketAndPipesToken(t *testing.T) {
 	}
 	defer r.Close()
 	os.Stdout = w
-	err = workspaceCmd([]string{"export", "A", "--name", "project"})
+	err = workspaceCmd([]string{"export", "A", "--name", "project", "--checkpoint", "retained"})
 	w.Close()
 	os.Stdout = oldOutput
 	if err != nil {

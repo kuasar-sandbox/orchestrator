@@ -15,11 +15,12 @@ import (
 
 type workspaceTestCore struct {
 	Core
-	create CreateReq
-	build  RegisterSpec
-	calls  int
-	disk   string
-	opErr  error
+	create        CreateReq
+	build         RegisterSpec
+	calls         int
+	disk          string
+	opErr         error
+	exportOptions WorkspaceExportOptions
 }
 
 func (c *workspaceTestCore) Create(_ context.Context, r CreateReq) (*types.Sandbox, error) {
@@ -41,7 +42,8 @@ func (c *workspaceTestCore) AttachWorkspace(_ context.Context, id, key, name str
 	c.disk = string(disk)
 	return c.opErr
 }
-func (c *workspaceTestCore) ExportWorkspace(_ context.Context, id, key, name string) (types.WorkspaceExportResult, error) {
+func (c *workspaceTestCore) ExportWorkspace(_ context.Context, id, key, name string, options WorkspaceExportOptions) (types.WorkspaceExportResult, error) {
+	c.exportOptions = options
 	if id != "sb" || key == "" || name != "w" {
 		return types.WorkspaceExportResult{}, ErrNotFound
 	}
@@ -138,7 +140,10 @@ func TestWorkspaceOperations(t *testing.T) {
 	if w := call("POST", "/export?name=w&trace=abc&trace=def", `{}`); w.Code != 200 || strings.TrimSpace(w.Body.String()) != `{"result":"kwt1.token","refs":true,"diskRefs":["manifest://`+strings.Repeat("a", 64)+`"],"removedRefs":[]}` {
 		t.Fatal(w)
 	}
-	for _, args := range [][2]string{{"/export?name=w&name=x", "{}"}, {"/export?trace=abc", "{}"}, {"/export?name=&trace=abc", "{}"}, {"/export?name=w", `{"keepSource":false}`}} {
+	if w := call("POST", "/export?name=w", `{"checkpointID":"saved"}`); w.Code != 200 || core.exportOptions.CheckpointID != "saved" {
+		t.Fatal(w)
+	}
+	for _, args := range [][2]string{{"/export?name=w", `{"checkpointID":"a","checkpointID":"b"}`}, {"/export?name=w&name=x", "{}"}, {"/export?trace=abc", "{}"}, {"/export?name=&trace=abc", "{}"}, {"/export?name=w", `{"keepSource":false}`}} {
 		if w := call("POST", args[0], args[1]); w.Code != 400 {
 			t.Fatal(w)
 		}

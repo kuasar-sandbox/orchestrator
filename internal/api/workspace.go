@@ -28,10 +28,14 @@ type WorkspaceStatus struct {
 type WorkspaceList struct {
 	Workspaces []WorkspaceStatus `json:"workspaces"`
 }
+type WorkspaceExportOptions struct {
+	CheckpointID string `json:"checkpointID,omitempty"`
+}
+
 type workspaceCore interface {
 	ListWorkspaces(context.Context, string, string) (WorkspaceList, error)
 	AttachWorkspace(context.Context, string, string, string, json.RawMessage) error
-	ExportWorkspace(context.Context, string, string, string) (types.WorkspaceExportResult, error)
+	ExportWorkspace(context.Context, string, string, string, WorkspaceExportOptions) (types.WorkspaceExportResult, error)
 }
 
 func (a *API) listWorkspaces(w http.ResponseWriter, r *http.Request) {
@@ -96,10 +100,11 @@ func (a *API) exportWorkspace(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if !decodeWorkspaceBody(w, r, &struct{}{}, maxPauseRequestBytes) {
+	var options WorkspaceExportOptions
+	if !decodeWorkspaceBody(w, r, &options, maxPauseRequestBytes) {
 		return
 	}
-	result, err := a.core.ExportWorkspace(r.Context(), r.PathValue("id"), apiKeyFrom(r.Context()), name)
+	result, err := a.core.ExportWorkspace(r.Context(), r.PathValue("id"), apiKeyFrom(r.Context()), name, options)
 	if err != nil {
 		a.fail(w, err)
 		return

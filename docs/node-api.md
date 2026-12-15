@@ -94,7 +94,7 @@ Example response:
 
 | Operation | Method and path | Request and prerequisites | Success and effects |
 | --- | --- | --- | --- |
-| Export workspace | `POST /sandboxes/{id}/workspaces/export` | Supply one `name` query parameter for an enabled disk on a paused sandbox. Send the JSON object `{}`. | **200** with the `kwt1.` disk migration token in `result` and a complete reference report (`refs:true`, `diskRefs`, `removedRefs`). The export preserves the source sandbox and its checkpoint. |
+| Export workspace | `POST /sandboxes/{id}/workspaces/export` | Supply one `name` query parameter. Send `{}` for the current paused disk or `{"checkpointID":"…"}` to read a retained disk by its captured name, even after resume. | **200** with the `kwt1.` disk migration token in `result` and a complete reference report (`refs:true`, `diskRefs`, `removedRefs`). The export preserves the source sandbox and its checkpoint. |
 
 For a workspace named `project`, flush application writes and pause the source sandbox before exporting:
 

@@ -13,7 +13,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
 	"github.com/kuasar-sandbox/orchestrator/internal/types"
+	"github.com/kuasar-sandbox/orchestrator/internal/workspace"
+	rtconfig "github.com/kuasar-sandbox/sandboxer/pkg/config"
 )
 
 const (
@@ -298,7 +301,7 @@ func TestLocatedResumeSourceRefRoundTrip(t *testing.T) {
 
 func TestOpenValidatesPayloadSemantics(t *testing.T) {
 	tests := map[string]func(*MigrationTokenPayloadV1){
-		"version":              func(p *MigrationTokenPayloadV1) { p.Version = 2 },
+		"version":              func(p *MigrationTokenPayloadV1) { p.Version = 3 },
 		"node sandbox ID":      func(p *MigrationTokenPayloadV1) { p.NodeSandboxID = "" },
 		"stable ID":            func(p *MigrationTokenPayloadV1) { p.StableID = "" },
 		"API fingerprint":      func(p *MigrationTokenPayloadV1) { p.APISecretFingerprint = strings.ToUpper(p.APISecretFingerprint) },
@@ -637,3 +640,76 @@ func nonCanonicalRawURL(t *testing.T, canonical string) string {
 type errReader struct{}
 
 func (errReader) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
+
+func TestV2SnapshotCarriesCapturedRuntime(t *testing.T) {
+	p := validPayload()
+	p.Version = 2
+	if _, err := Seal(testMaterial, p); !errors.Is(err, ErrInvalidPayload) {
+		t.Fatalf("missing annotation: %v", err)
+	}
+	p.ResumeSourceRef += "@runtime:guest.bundle:digest:" + p.RuntimeDigest
+	token, err := Seal(testMaterial, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := Open(testMaterial, token); err != nil || got.Version != 2 || got.ResumeSourceRef != p.ResumeSourceRef {
+		t.Fatalf("v2 snapshot: %v", err)
+	}
+	p.RuntimeDigest = strings.Repeat("a", 64)
+	if _, err := Seal(testMaterial, p); !errors.Is(err, ErrInvalidPayload) {
+		t.Fatalf("mismatched runtime: %v", err)
+	}
+	p.ResumeSourceRef, p.ResumeSandboxRef, p.ResumeSourceKind = p.ResumeSandboxRef, "", types.ResumeSourceSandbox
+	if _, err := Seal(testMaterial, p); err != nil {
+		t.Fatalf("E-only: %v", err)
+	}
+}
+
+func TestOrdinaryTokensRejectLiveLocator(t *testing.T) {
+	r, err := manifest.NewLiveRef(manifest.LiveLocator{SandboxID: "a", CheckpointID: "c", ArtifactID: "E"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := r.String()
+	if len(raw) > types.MaxPortableBaseRefBytes || types.IsPortableRef(raw) {
+		t.Fatal("short live locator must not bypass ordinary publication")
+	}
+	for _, v := range []uint16{1, 2} {
+		p := validPayload()
+		p.Version = v
+		p.ResumeSourceKind, p.ResumeSourceRef, p.ResumeSandboxRef = types.ResumeSourceSandbox, raw, ""
+		if _, err = Seal(testMaterial, p); !errors.Is(err, ErrInvalidPayload) {
+			t.Fatalf("ordinary KMT v%d: %v", v, err)
+		}
+	}
+	if _, err = types.ParseTemplateID((types.TemplateID{Profile: types.ProfileBare, Kind: types.KindSbx, Ref: raw}).String()); err == nil {
+		t.Fatal("ordinary template accepted Live")
+	}
+	size := int64(8192)
+	if _, err = SealWorkspace(testMaterial, rtconfig.DiskV1{Kind: "disk", Version: 1, Size: &size, Base: raw}); !errors.Is(err, ErrInvalidPayload) {
+		t.Fatalf("ordinary KWT: %v", err)
+	}
+}
+
+func TestV2FrozenWorkspace(t *testing.T) {
+	p := validPayload()
+	p.ResumeSourceRef, p.ResumeSandboxRef, p.ResumeSourceKind = p.ResumeSandboxRef, "", types.ResumeSourceSandbox
+	size := int64(4096)
+	p.WorkspaceStatus = []workspace.FrozenStatus{{Name: "data", State: "attached", SizeBytes: &size, Mounts: []workspace.Mount{{Path: "/data"}}}}
+	if _, err := Seal(testMaterial, p); !errors.Is(err, ErrInvalidPayload) {
+		t.Fatalf("v1: %v", err)
+	}
+	p.Version = 2
+	wire, err := Seal(testMaterial, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := Open(testMaterial, wire)
+	if err != nil || len(decoded.WorkspaceStatus) != 1 || *decoded.WorkspaceStatus[0].SizeBytes != size {
+		t.Fatal("lost frozen workspace", err)
+	}
+	p.WorkspaceStatus = append(p.WorkspaceStatus, p.WorkspaceStatus[0])
+	if _, err := Seal(testMaterial, p); !errors.Is(err, ErrInvalidPayload) {
+		t.Fatalf("duplicate: %v", err)
+	}
+}

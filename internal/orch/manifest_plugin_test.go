@@ -230,7 +230,7 @@ func TestManifestPluginOrchestratorBoundaries(t *testing.T) {
 		result := workspacedisk.Result{Disk: &disk, Report: &report}
 		file := installWorkspaceResult(t, o, result)
 		before := broker.Count("Tenant/Manifest_v1")
-		out, err := o.ExportWorkspace(ctx, sb.ID, apiKey, "project")
+		out, err := o.ExportWorkspace(ctx, sb.ID, apiKey, "project", api.WorkspaceExportOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -253,7 +253,7 @@ func TestManifestPluginOrchestratorBoundaries(t *testing.T) {
 		}
 		writeResult(workspacedisk.Result{Disk: &disk})
 		before = broker.Count("Tenant/Manifest_v1")
-		if got, err := o.ExportWorkspace(ctx, sb.ID, apiKey, "project"); !errors.Is(err, api.ErrWorkspaceUnavailable) || got.Result != "" {
+		if got, err := o.ExportWorkspace(ctx, sb.ID, apiKey, "project", api.WorkspaceExportOptions{}); !errors.Is(err, api.ErrWorkspaceUnavailable) || got.Result != "" {
 			t.Fatalf("invalid report produced a workspace token: %v", err)
 		}
 		if broker.Count("Tenant/Manifest_v1") != before {
@@ -262,7 +262,7 @@ func TestManifestPluginOrchestratorBoundaries(t *testing.T) {
 		writeResult(result)
 		broker.Set("Tenant/Manifest_v1", bytes.Repeat([]byte{0xcd}, 32))
 		defer broker.Set("Tenant/Manifest_v1", material)
-		if got, err := o.ExportWorkspace(ctx, sb.ID, apiKey, "project"); err == nil || got.Result != "" {
+		if got, err := o.ExportWorkspace(ctx, sb.ID, apiKey, "project", api.WorkspaceExportOptions{}); err == nil || got.Result != "" {
 			t.Fatal("workspace export accepted a changed retained root")
 		}
 		stored, err := o.st.Get(ctx, sb.ID)

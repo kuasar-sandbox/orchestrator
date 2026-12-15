@@ -15,12 +15,20 @@ import (
 
 var ErrSnapshotPairMismatch = errors.New("Snapshot E differs from the authenticated pair")
 
-// CheckSnapshotRuntime reads only the selected S and its paired E in a tenant
-// process. It does not walk parent artifacts, inspect disks, or prepare a launch.
+// CheckSnapshotRuntime checks an authenticated runtime annotation locally.
+// Legacy snapshots without one require opening S and E in the tenant process.
+// Launch preparation always checks the actual pair and captured runtime.
 // MANIFEST_KEY must already be installed before calling it, just as for Prepare.
 func CheckSnapshotRuntime(ctx context.Context, spec configsock.SnapshotRuntimeCheckRequest) error {
 	if spec.Source.Kind != types.ResumeSourceSnapshot || !spec.Source.Valid() {
 		return errors.New("snapshot runtime admission requires an exact S/E pair")
+	}
+	if root, err := manifest.ParseRef(spec.Source.Ref); err == nil && !root.Runtime.IsZero() {
+		required := manifest.Ref{Scheme: manifest.RefSchemeFile, Path: root.Runtime.Basename, DigestScheme: "digest", Digest: root.Runtime.Digest}
+		if _, err := restore.ResolveRuntimeBinding(ctx, spec.Runtime, required.String()); err != nil {
+			return fmt.Errorf("snapshot runtime admission: %w", err)
+		}
+		return nil
 	}
 	rootBase, err := snapshotBaseRef(spec.Source.Ref)
 	if err != nil {

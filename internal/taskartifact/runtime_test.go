@@ -123,3 +123,23 @@ func TestSnapshotRuntimeAdmissionAuthenticatesExactPair(t *testing.T) {
 		t.Fatalf("cancel error=%v", err)
 	}
 }
+
+func TestAnnotatedAdmissionUsesOnlyLocalRuntime(t *testing.T) {
+	dir := t.TempDir()
+	digest := strings.Repeat("a", 64)
+	writeAdmissionRuntime(t, filepath.Join(dir, "captured.bundle"), digest)
+	writeAdmissionRuntime(t, filepath.Join(dir, "new.bundle"), strings.Repeat("b", 64))
+	spec := configsock.SnapshotRuntimeCheckRequest{
+		Runtime:        "file://" + filepath.Join(dir, "new.bundle"),
+		ManifestConfig: filepath.Join(dir, "unreadable-manifest.yaml"),
+		Source:         types.ResumeSource{Kind: types.ResumeSourceSnapshot, Ref: "manifest://" + strings.Repeat("c", 64) + "@runtime:captured.bundle:digest:" + digest, SandboxRef: "manifest://" + strings.Repeat("d", 64)},
+	}
+	if err := CheckSnapshotRuntime(t.Context(), spec); err != nil {
+		t.Fatal(err)
+	}
+	spec.Source.Ref = strings.Replace(spec.Source.Ref, "captured.bundle", "missing.bundle", 1)
+	var mismatch *restore.RuntimeIncompatibleError
+	if err := CheckSnapshotRuntime(t.Context(), spec); !errors.As(err, &mismatch) {
+		t.Fatalf("expected local incompatibility, got %v", err)
+	}
+}
