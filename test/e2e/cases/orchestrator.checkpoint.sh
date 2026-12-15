@@ -260,9 +260,16 @@ code=$(req POST "/sandboxes/$SID/pause" "$AK" '{"checkpoint":true}')
 write_checkpoint_payload 8
 checkpoint_hash >"$WORK/retained-current.hash"
 if cmp -s "$WORK/retained-original.hash" "$WORK/retained-current.hash"; then fail "overwrite did not change guest data"; fi
-# Ordinary Pause still succeeds, and its offline cleanup must keep the old S/E.
-pause_checkpoint_guest sandbox 8
+# Connect immediately after disk-only Pause. The old retained capture must
+# survive cleanup while the new boot sees the most recent guest writes.
+checkpoint_guest /bin/cat /proc/sys/kernel/random/boot_id >"$WORK/boot-before"
+code=$(req POST "/sandboxes/$SID/pause" "$AK" '{"memory":false}')
+[ "$code" = 204 ] || fail "disk-only Pause=$code"
 resume_checkpoint_guest 8
+checkpoint_hash >"$WORK/resumed-current.hash"
+cmp "$WORK/retained-current.hash" "$WORK/resumed-current.hash"
+checkpoint_guest /bin/cat /proc/sys/kernel/random/boot_id >"$WORK/boot-after"
+if cmp -s "$WORK/boot-before" "$WORK/boot-after"; then fail "disk-only resume reused the guest boot ID"; fi
 E2B_API_KEY="$AK" "$ORCH_BIN_DIR/node-ctl" export-sandbox "$SID" --checkpoint "$RETAINED_ID" \
     --to-template --json --socket "$WORK/node-ctl.socket" >"$WORK/retained-export.json"
 [ "$(sandbox_state "$SID")" = running ] || fail "checkpoint export changed sandbox lifecycle"

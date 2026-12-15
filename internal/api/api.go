@@ -761,6 +761,8 @@ func (a *API) connect(w http.ResponseWriter, r *http.Request) {
 		}
 		if migrationToken != "" {
 			a.failMigrate(w, err) // surface the concrete import error (runtime mismatch, wrong tenant, …)
+		} else if errors.Is(err, ErrResourceUnavailable) {
+			writeE2BError(w, http.StatusServiceUnavailable, ErrResourceUnavailable.Error())
 		} else {
 			a.fail(w, err)
 		}
@@ -1666,6 +1668,11 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+// The E2B client decodes a numeric code and a message before handling status.
+func writeE2BError(w http.ResponseWriter, status int, message string) {
+	writeJSON(w, status, map[string]any{"code": status, "message": message})
 }
 
 func writeErr(w http.ResponseWriter, code int, msg string) {

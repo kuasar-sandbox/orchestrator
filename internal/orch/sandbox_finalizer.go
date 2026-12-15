@@ -477,6 +477,45 @@ func (o *Orchestrator) finalizeRunningSandboxDeadLocked(ctx context.Context, sb 
 	return nil
 }
 
+// A successful Pause may still have a retiring parent. Keep the first
+// observation across retries, even if cleanup clears the old RunID.
+type pausedRetirementWait struct {
+	first *types.Sandbox
+	delay time.Duration
+}
+
+// Call only for a bare errRetirementPending, after releasing lifecycle
+// and source locks. The normal cleanup worker continues independently.
+func (w *pausedRetirementWait) wait(ctx context.Context, sb *types.Sandbox) error {
+	if w.first == nil {
+		w.first, w.delay = sb, launchCleanupRetryMin
+	}
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
+	// Four backoffs (100, 200, 400 and 800 ms) cover a short handoff.
+	if w.delay >= time.Second {
+		return errors.Join(api.ErrResourceUnavailable, errRetirementPending)
+	}
+	if !waitSandboxCleanupRetry(ctx, w.delay) {
+		return context.Cause(ctx)
+	}
+	w.delay = nextLaunchCleanupRetry(w.delay)
+	return nil
+}
+
+func (w *pausedRetirementWait) sameInstance(sb *types.Sandbox) bool {
+	first := w.first
+	return sb.InstanceID == first.InstanceID && sb.CreatedUnix == first.CreatedUnix &&
+		sb.BaseDir == first.BaseDir && sb.TemplateID == first.TemplateID &&
+		sb.StableID() == first.StableID() && sb.State != types.StateDeleting
+}
+
+func (w *pausedRetirementWait) samePause(sb *types.Sandbox) bool {
+	return sb.State == types.StatePaused && sb.ResumeSource == w.first.ResumeSource &&
+		(sb.RunID == "" || sb.RunID == w.first.RunID)
+}
+
 func waitSandboxCleanupRetry(ctx context.Context, delay time.Duration) bool {
 	timer := time.NewTimer(delay)
 	defer timer.Stop()

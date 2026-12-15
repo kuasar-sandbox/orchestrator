@@ -26,6 +26,8 @@
 | 删除保留的 checkpoint | `DELETE /sandboxes/{id}/checkpoints/{checkpointID}` | 使用暂停时返回的 `checkpointID`。 | **204**，释放该 checkpoint 的配额，保留父沙箱。物理清理会保留仍在使用的文件。 |
 | 导入沙箱 | `POST /sandboxes/import` | 用节点已准入且匹配的租户凭据提交 `{"token":"kmt1.…"}`。可用 `sandboxID` 指定未被占用的目标 ID，用 `memory` 选择[导入方式](sandbox-lifecycle_zh.md#import-selection)。 | **200**，返回 `sandboxID`。导入后的沙箱处于暂停态，需要运行时再调用 Connect。 |
 
+Pause 返回后立即调用 Connect，节点会短暂等待旧运行实例退役。并发请求可以复用同一次恢复。退役仍未完成时，Connect 返回 **503**，可稍后重试。**200** 表示已接受请求，执行命令前仍需等待 Guest 就绪。
+
 ### Pause 结果不确定时找回 checkpointID
 
 `Pause(checkpoint=true)` 报错、超时或响应丢失时，服务端可能已经提交保留项。可先查询持久列表，再决定重试或清理：

@@ -74,9 +74,8 @@ func (o *Orchestrator) ExportSandbox(ctx context.Context, apiKey, sid string, to
 		}
 		finishOperation()
 	}()
-	var waiting *types.Sandbox
+	var waiting pausedRetirementWait
 	var waitingSource types.ResumeSource
-	retryDelay := launchCleanupRetryMin
 	for {
 		guardCtx, unlock, err := o.lockLifecycleMutation(opCtx, sid)
 		if err != nil {
@@ -91,15 +90,12 @@ func (o *Orchestrator) ExportSandbox(ctx context.Context, apiKey, sid string, to
 			unlock()
 			return types.ExportResult{}, api.ErrNotFound
 		}
-		if waiting != nil {
-			if sb.InstanceID != waiting.InstanceID || sb.CreatedUnix != waiting.CreatedUnix ||
-				sb.BaseDir != waiting.BaseDir || sb.TemplateID != waiting.TemplateID ||
-				sb.StableID() != waiting.StableID() || sb.State == types.StateDeleting {
+		if waiting.first != nil {
+			if !waiting.sameInstance(sb) {
 				unlock()
 				return types.ExportResult{}, api.ErrNotFound
 			}
-			if sb.State != types.StatePaused || sb.ResumeSource != waiting.ResumeSource ||
-				(sb.RunID != "" && sb.RunID != waiting.RunID) {
+			if !waiting.samePause(sb) {
 				unlock()
 				return types.ExportResult{}, exportPreemptedError(sid)
 			}
@@ -120,7 +116,7 @@ func (o *Orchestrator) ExportSandbox(ctx context.Context, apiKey, sid string, to
 				return types.ExportResult{}, api.ErrNotFound
 			}
 			savedSource = checkpoint.Source
-			if waiting != nil && savedSource != waitingSource {
+			if waiting.first != nil && savedSource != waitingSource {
 				unlock()
 				return types.ExportResult{}, api.ErrNotFound
 			}
@@ -161,17 +157,12 @@ func (o *Orchestrator) ExportSandbox(ctx context.Context, apiKey, sid string, to
 				// Retry only the bare pending signal, never a joined cleanup
 				// failure. Both lifecycle and source locks are free while waiting.
 				if cleanupErr == errRetirementPending {
-					// Four backoffs (100, 200, 400 and 800 ms) cover a short handoff.
-					if retryDelay >= time.Second {
-						return types.ExportResult{}, errors.Join(api.ErrResourceUnavailable, cleanupErr)
+					if waiting.first == nil {
+						waitingSource = savedSource
 					}
-					if waiting == nil {
-						waiting, waitingSource = sb, savedSource
+					if err := waiting.wait(opCtx, sb); err != nil {
+						return types.ExportResult{}, err
 					}
-					if !waitSandboxCleanupRetry(opCtx, retryDelay) {
-						return types.ExportResult{}, context.Cause(opCtx)
-					}
-					retryDelay = nextLaunchCleanupRetry(retryDelay)
 					continue
 				}
 				return types.ExportResult{}, fmt.Errorf("export-sandbox: paused source cleanup: %w", cleanupErr)
