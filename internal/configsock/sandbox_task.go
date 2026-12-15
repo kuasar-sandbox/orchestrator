@@ -42,8 +42,11 @@ type ArtifactPrepareSpec struct {
 	RelativeDir           string `json:"relative_dir,omitempty"`
 	MaxRefs               int    `json:"max_refs"`
 	ReadSourceImageConfig bool   `json:"read_source_image_config,omitempty"`
-	// SnapshotRuntime is set only for an initial snp Create. Existing resumes
-	// rely on restore's runtime checks; imports check before insertion.
+	// Check both the captured topology and service inventory inside the
+	// tenant task before a V2 import or a new Live template first runs.
+	FrozenStatus *[]workspace.FrozenStatus `json:"frozen_status,omitempty"`
+	LiveRefs     []string                  `json:"live_refs,omitempty"`
+	// Initial snp creates and first V2 launches verify the actual S runtime.
 	SnapshotRuntime     string                 `json:"snapshot_runtime,omitempty"`
 	SBXCreateWorkspaces []workspace.Prepared   `json:"sbx_create_workspaces,omitempty"`
 	SBXCreateMounts     []rtconfig.MountConfig `json:"sbx_create_mounts,omitempty"`

@@ -170,6 +170,9 @@ func (o *Orchestrator) completeSandboxResetOnce(ctx context.Context, expected *t
 	if sb.State != types.StateDead || sb.DeadToken != expected.DeadToken || sb.ResetID != expected.ResetID || sb.ResetState != "pending" {
 		return false, api.ErrSandboxChanged
 	}
+	if err := o.st.CheckLiveProtection(ctx, sb.ID, "", true); err != nil {
+		return true, err
+	}
 	// Manual admission sets this flag under the same lifecycle fence. Read it
 	// here, after waiting for that fence, so an admitted join cannot be lost.
 	if !manual() && sb.ResetAutomatic && sb.DeadUnix > 0 && !o.resetTime().Before(time.Unix(sb.DeadUnix, 0).Add(o.cfg.Sandbox.DeadTTLDur())) {

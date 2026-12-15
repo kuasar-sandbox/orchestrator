@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -285,6 +286,13 @@ func Prepare(ctx context.Context, spec configsock.ArtifactPrepareSpec) (*Result,
 		if inspectErr != nil || closeErr != nil {
 			return nil, errors.Join(inspectErr, closeErr)
 		}
+		if spec.FrozenStatus != nil || len(spec.LiveRefs) > 0 {
+			r, e := manifest.ParseRef(spec.RootRef)
+			runtime, re := manifest.ParseBaseRef(sandboxCfg.Boot.Runtime)
+			if e != nil || re != nil || r.Runtime.IsZero() || runtime.Scheme != manifest.RefSchemeFile || runtime.DigestScheme != "digest" || runtime.Path != r.Runtime.Basename || runtime.Digest != r.Runtime.Digest || sandboxCfg.Boot.Runtime != document.Config.Boot.RuntimeRef {
+				return nil, errors.New("task artifact prepare: captured runtime mismatch")
+			}
+		}
 		sourceSandboxConfig, sourceImageConfig = sandboxCfg, imageConfig
 		capacity = configsock.ArtifactCapacity{
 			CPU: sandboxCfg.Resources.Capacity.CPU, Memory: sandboxCfg.Resources.Capacity.Memory,
@@ -340,6 +348,28 @@ func Prepare(ctx context.Context, spec configsock.ArtifactPrepareSpec) (*Result,
 		}
 		refs = append(refs, spec.RootRef)
 		refs = append(refs, portableArtifactRefs(sandboxCfg)...)
+	}
+	if spec.FrozenStatus != nil {
+		if err := workspacedisk.VerifyCatalog(ctx, view, sourceSandboxConfig, spec.RelativeDir, pathLocations, spec.RefLocationParent, *spec.FrozenStatus); err != nil {
+			return nil, err
+		}
+	}
+	if len(spec.LiveRefs) != 0 {
+		var served []string
+		for _, raw := range refs {
+			if !strings.HasPrefix(raw, "live://") {
+				continue
+			}
+			r, err := manifest.ParseRef(raw)
+			if err != nil || r.Source != "" {
+				return nil, errors.New("task artifact prepare: private Live dependency")
+			}
+			served = append(served, r.Service().String())
+		}
+		slices.Sort(served)
+		if !slices.Equal(slices.Compact(served), spec.LiveRefs) {
+			return nil, errors.New("task artifact prepare: Live inventory differs from selected graph")
+		}
 	}
 	readDuration := time.Since(readStarted)
 	if err := ctx.Err(); err != nil {

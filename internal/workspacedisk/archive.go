@@ -3,6 +3,7 @@ package workspacedisk
 import (
 	"context"
 	"errors"
+	"io"
 	"path/filepath"
 	"slices"
 
@@ -18,6 +19,8 @@ import (
 )
 
 type workspaceArchive struct {
+	base       *artifact.ProcessStorage
+	live       io.Closer
 	storage    *artifact.ProcessStorage
 	root       fetch.Stream
 	ref        string
@@ -29,7 +32,14 @@ type workspaceArchive struct {
 }
 
 func (a *workspaceArchive) close() error {
-	return errors.Join(a.root.Close(), a.storage.Close())
+	return errors.Join(a.root.Close(), a.release())
+}
+func (a *workspaceArchive) release() error {
+	var e error
+	if a.live != nil {
+		e = a.live.Close()
+	}
+	return errors.Join(e, a.base.Close())
 }
 
 // The row's E reference is committed together with its S. Select it directly
@@ -46,17 +56,21 @@ func openArchive(ctx context.Context, req Request, key string) (_ *workspaceArch
 	if err != nil {
 		return nil, err
 	}
-	a.storage = st
+	a.base = st
 	defer func() {
 		if retErr != nil {
-			_ = st.Close()
+			_ = a.release()
 		}
 	}()
+	a.storage, a.live, err = st.OpenCheckpointLiveAccess(ctx, req.SourceDir)
+	if err != nil {
+		return nil, err
+	}
 	r, err := manifest.ParseBaseRef(a.ref)
 	if err != nil {
 		return nil, err
 	}
-	a.root, err = OpenLayer(ctx, st, r, a.dir, a.locations)
+	a.root, err = OpenLayer(ctx, a.storage, r, a.dir, a.locations)
 	if err != nil {
 		return nil, err
 	}

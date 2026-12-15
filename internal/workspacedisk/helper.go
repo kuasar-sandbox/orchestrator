@@ -42,6 +42,7 @@ type Request struct {
 	Locations                            rtconfig.RefLocations `json:",omitempty"`
 }
 type Result struct {
+	Catalog    *Catalog                 `json:",omitempty"`
 	LiveStatus *artifact.LiveReadiness  `json:",omitempty"`
 	LivePlan   *artifact.LiveCheckpoint `json:",omitempty"`
 	Error      string                   `json:",omitempty"`
@@ -53,6 +54,7 @@ type Result struct {
 
 func (r *Result) UnmarshalJSON(raw []byte) error {
 	var wire struct {
+		Catalog    *Catalog
 		LiveStatus *artifact.LiveReadiness
 		LivePlan   *artifact.LiveCheckpoint
 		Error      string
@@ -64,7 +66,7 @@ func (r *Result) UnmarshalJSON(raw []byte) error {
 	if err := strictjson.Decode(raw, &wire); err != nil {
 		return err
 	}
-	out := Result{LiveStatus: wire.LiveStatus, LivePlan: wire.LivePlan, Error: wire.Error, Entries: wire.Entries, States: wire.States, Disk: wire.Disk}
+	out := Result{Catalog: wire.Catalog, LiveStatus: wire.LiveStatus, LivePlan: wire.LivePlan, Error: wire.Error, Entries: wire.Entries, States: wire.States, Disk: wire.Disk}
 	if wire.Report != nil {
 		report, err := artifact.DecodeDiskReport(wire.Report)
 		if err != nil {
@@ -138,7 +140,7 @@ func execute(ctx context.Context, req Request, key string) (out Result, retErr e
 		}
 		return out, AuthorizeLayers(ctx, *req.Disk, req.Locations, Options{ManifestConfig: req.ManifestConfig, ManifestKey: key})
 	}
-	if req.Operation != "list" && req.Operation != "export" && req.Operation != "live-plan" {
+	if req.Operation != "catalog" && req.Operation != "list" && req.Operation != "export" && req.Operation != "live-plan" {
 		return out, ErrSelection
 	}
 	a, err := openArchive(ctx, req, key)
@@ -146,6 +148,10 @@ func execute(ctx context.Context, req Request, key string) (out Result, retErr e
 		return out, err
 	}
 	defer func() { retErr = errors.Join(retErr, a.close()) }()
+	if req.Operation == "catalog" {
+		out.Catalog, err = a.catalog(ctx, req.Snapshot != "")
+		return out, err
+	}
 	entries := workspace.Captured(a.config)
 	if req.Operation == "live-plan" {
 		p, err := artifact.NewPublisher(a.storage, artifact.PublicationTarget{Kind: artifact.PublicationLive}, a.locations, nil)

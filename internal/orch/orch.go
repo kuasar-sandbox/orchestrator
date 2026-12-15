@@ -1554,6 +1554,9 @@ func (o *Orchestrator) pauseSandboxLocked(ctx context.Context, sb *types.Sandbox
 	if sb.State != types.StateRunning {
 		return "", api.ErrNotFound
 	}
+	if err := o.reconcileLiveDisks(ctx, sb); err != nil {
+		return "", err
+	}
 	// Every caller owns the lifecycle lock here. Never wait under that lock or
 	// after beginPauseOperation has detached the caller's cancellation.
 	ctx = withCaptureAdmission(ctx)
@@ -2644,6 +2647,18 @@ func (o *Orchestrator) SandboxTaskSpecFor(ctx context.Context, sandboxID, runID 
 		MaxRefs:                  maxRequiredArtifactRefs,
 		AbsoluteDeadlineUnixNano: deadlineUnixNano,
 	}
+	if m := sb.Import; m != nil && !m.EverRan {
+		if m.Imported {
+			status := append([]workspace.FrozenStatus{}, m.Status...)
+			response.Prepare.FrozenStatus = &status
+		}
+		if m.Root != nil {
+			response.Prepare.LiveRefs = m.Root.Refs
+			if m.Cold && m.Original.Kind == types.ResumeSourceSnapshot {
+				response.Prepare.LiveRefs = m.Root.SandboxRefs()
+			}
+		}
+	}
 	if sb.ResumeSource.Empty() && tmpl.Kind == types.KindSbx && sb.LaunchMode == types.LaunchCold && len(sb.WorkspacePlan) > 0 {
 		response.Prepare.SBXCreateWorkspaces = sb.WorkspacePlan
 		response.Prepare.SBXCreateMounts = cfgSpec.Mounts
@@ -3526,6 +3541,9 @@ func (o *Orchestrator) promote(ctx context.Context, sb *types.Sandbox, source ty
 		// Resolve only the artifact argument in its checkpoint context. Keep
 		// the process cwd so relative Manifest config/storage paths retain
 		// their configured meaning; public reports still project basenames.
+		if strings.HasPrefix(root, "live://") {
+			args = append(args, "--source-dir", dir)
+		}
 		if strings.HasPrefix(root, "file://") {
 			ref, err := manifest.ParseRef(root)
 			if err != nil {

@@ -15,6 +15,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -203,6 +204,11 @@ func (o *Orchestrator) ExportSandbox(ctx context.Context, apiKey, sid string, to
 		if _, err := o.ownedLocalArtifactDir(source, artifact); err != nil {
 			return types.ExportResult{}, err
 		}
+		if strings.HasPrefix(artifact.Ref, "live://") {
+			if err := o.receiveLive(opCtx, source, tmpl); err != nil {
+				return types.ExportResult{}, err
+			}
+		}
 		publish := o.promote
 		if o.artifactPublisher != nil {
 			publish = o.artifactPublisher
@@ -224,6 +230,34 @@ func (o *Orchestrator) ExportSandbox(ctx context.Context, apiKey, sid string, to
 		}
 	}
 
+	var states []workspace.FrozenStatus
+	version := uint16(1)
+	if o.cfg.Checkpoint.MigrationV2 && !toTemplate {
+		catalog, err := o.workspaceArchiveOperation(opCtx, source, "catalog", "")
+		if err != nil {
+			return types.ExportResult{}, err
+		}
+		if catalog.Catalog == nil {
+			return types.ExportResult{}, api.ErrWorkspaceUnavailable
+		}
+		version, states = 2, catalog.Catalog.Status
+		if artifact.Kind == types.ResumeSourceSnapshot {
+			ref, err := manifest.ParseRef(artifact.Ref)
+			captured := catalog.Catalog.Runtime
+			if err != nil || captured.IsZero() || !ref.Runtime.IsZero() && ref.Runtime != captured {
+				return types.ExportResult{}, migrationtoken.ErrInvalidPayload
+			}
+			ref.Runtime = captured
+			for i, r := range report.SnapshotRefs {
+				if r == artifact.Ref {
+					report.SnapshotRefs[i] = ref.String()
+				}
+			}
+			slices.Sort(report.SnapshotRefs)
+			artifact.Ref = ref.String()
+			report.SnapshotRef = artifact.Ref
+		}
+	}
 	if err := report.Validate(artifactRole(artifact.Kind)); err != nil {
 		return types.ExportResult{}, err
 	}
@@ -246,7 +280,7 @@ func (o *Orchestrator) ExportSandbox(ctx context.Context, apiKey, sid string, to
 		}
 	} else {
 		var err error
-		result, err = o.mintSandboxTokenContext(opCtx, source, artifact)
+		result, err = o.mintVersionedToken(opCtx, source, artifact, nil, states, version)
 		if err != nil {
 			if o.exports.State(attempt) == exportPreempted {
 				return types.ExportResult{}, exportPreemptedError(sid)
@@ -368,6 +402,16 @@ func (o *Orchestrator) ownedLocalArtifactDir(sb *types.Sandbox, source types.Res
 	if !source.Valid() {
 		return "", fmt.Errorf("export-sandbox: incomplete local source")
 	}
+	if sb.Import != nil && sb.Import.Root != nil && strings.HasPrefix(source.Ref, "live://") {
+		original := sb.Import.Original
+		if sb.Import.Cold && original.Kind == types.ResumeSourceSnapshot {
+			original = types.ResumeSource{Kind: types.ResumeSourceSandbox, Ref: original.SandboxRef}
+		}
+		if original != source {
+			return "", api.ErrWorkspaceConflict
+		}
+		return dir, nil
+	}
 	check := func(raw string, role types.ResumeSourceKind) error {
 		if types.IsPortableRef(raw) {
 			return nil
@@ -425,6 +469,14 @@ func (o *Orchestrator) mintVersionedToken(ctx context.Context, sb *types.Sandbox
 	if sb.Profile != tmpl.Profile {
 		return "", fmt.Errorf("mint migration token: sandbox profile %q does not match template profile %q", sb.Profile, tmpl.Profile)
 	}
+	templateID := sb.TemplateID
+	if tmpl.Live() && live == nil {
+		kind := types.KindSbx
+		if source.Kind == types.ResumeSourceSnapshot {
+			kind = types.KindSnp
+		}
+		templateID = types.TemplateID{Profile: sb.Profile, Kind: kind, Ref: source.Ref}.String()
+	}
 	var dig string
 	if version == 2 && source.Kind == types.ResumeSourceSnapshot {
 		ref, e := manifest.ParseRef(source.Ref)
@@ -476,7 +528,7 @@ func (o *Orchestrator) mintVersionedToken(ctx context.Context, sb *types.Sandbox
 			StableID:               sb.StableID(),
 			APISecretFingerprint:   apiFingerprint,
 			ManifestKeyFingerprint: pair.ManifestKeyFingerprint,
-			TemplateID:             sb.TemplateID,
+			TemplateID:             templateID,
 			Profile:                string(sb.Profile),
 			RuntimeDigest:          dig,
 			ResumeSourceKind:       source.Kind,

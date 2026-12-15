@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
 	"github.com/kuasar-sandbox/orchestrator/internal/api"
@@ -75,6 +76,11 @@ func (o *Orchestrator) ExportWorkspace(ctx context.Context, id, apiKey, name str
 			return types.WorkspaceExportResult{}, api.ErrWorkspaceConflict
 		}
 	}
+	if sb.Import.HasLive() && strings.HasPrefix(sb.ResumeSource.Ref, "live://") {
+		if err := o.receiveLive(guard, sb, types.TemplateID{}); err != nil {
+			return types.WorkspaceExportResult{}, err
+		}
+	}
 	result, err := o.workspaceArchiveOperation(guard, sb, "export", name)
 	if err != nil {
 		return types.WorkspaceExportResult{}, err
@@ -114,7 +120,7 @@ func (o *Orchestrator) workspaceArchiveOperation(ctx context.Context, sb *types.
 			req.Source = (manifest.Ref{Scheme: manifest.RefSchemeFile, Path: req.Source}).String()
 		}
 	}
-	if operation == "live-plan" {
+	if operation == "live-plan" || operation == "catalog" {
 		req.SandboxID, req.CheckpointID, req.Name = sb.ID, name, ""
 		if sb.ResumeSource.Kind == types.ResumeSourceSnapshot {
 			req.Snapshot = sb.ResumeSource.Ref

@@ -173,7 +173,7 @@ func TestManagedLiveSystemd(t *testing.T) {
 		t.Fatal("receive", err)
 	}
 	t.Setenv("MANIFEST_KEY", sb.ManifestKey)
-	spec := configsock.ArtifactPrepareSpec{RootSourceKind: string(bTarget.ResumeSource.Kind), RootRef: bTarget.ResumeSource.Ref, LaunchMode: string(types.LaunchCold), RelativeDir: filepath.Join(bTarget.BaseDir, "checkpoint")}
+	spec := configsock.ArtifactPrepareSpec{FrozenStatus: &bTarget.Import.Status, LiveRefs: bTarget.Import.Root.Refs, RootSourceKind: string(bTarget.ResumeSource.Kind), RootRef: bTarget.ResumeSource.Ref, LaunchMode: string(types.LaunchCold), RelativeDir: filepath.Join(bTarget.BaseDir, "checkpoint")}
 	prepare := func() {
 		result, err := taskartifact.Prepare(ctx, spec)
 		if err != nil || result.Summary.RootSource != bTarget.ResumeSource {

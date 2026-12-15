@@ -159,3 +159,46 @@ func TestLiveRenewExpiryAndProtectedRetention(t *testing.T) {
 		t.Fatalf("retention got %d, %v", len(rows), err)
 	}
 }
+
+func TestLiveSchemaUpgradePreservesExistingRows(t *testing.T) {
+	ctx := t.Context()
+	s := testStore(t)
+	_, source := liveFixture(t, s, "upgrade", 2)
+	before, err := s.Get(ctx, "upgrade")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Model a database last opened by a release without any Live tables.
+	if _, err = s.db.ExecContext(ctx, "DROP TRIGGER mark_deleting_live; DROP TABLE live_sessions; DROP TABLE live_publications;"); err != nil {
+		t.Fatal(err)
+	}
+	var seq int
+	var name, path string
+	if err = s.db.QueryRow("PRAGMA database_list").Scan(&seq, &name, &path); err != nil || path == "" {
+		t.Fatal(path, err)
+	}
+	if err = s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		next, err := Open(path, s.box)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, e := next.Get(ctx, "upgrade")
+		if e != nil || got == nil || got.InstanceID != before.InstanceID {
+			t.Fatal("owner changed", e)
+		}
+		row, e := next.Checkpoint(ctx, "upgrade", "same")
+		if e != nil || row == nil || row.Source != source {
+			t.Fatal("lost retained source", e)
+		}
+		states, e := next.LiveStates(ctx, "upgrade")
+		if e != nil || len(states) != 0 {
+			t.Fatal("implicit publication", e)
+		}
+		if e = next.Close(); e != nil {
+			t.Fatal(e)
+		}
+	}
+}
