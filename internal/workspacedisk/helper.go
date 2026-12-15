@@ -30,6 +30,7 @@ const MaxExportResultBytes = (rtconfig.MaxPortableLayerRefs+1)*(6*(rtconfig.MaxP
 // Request is a private, bounded conductor-to-child request. No tenant key is
 // serialized; only this short-lived process receives the selected manifest key.
 type Request struct {
+	SandboxID, CheckpointID, Snapshot    string `json:",omitempty"`
 	Operation                            string
 	Source, SourceDir, Name, Publication string
 	ManifestConfig, RefLocationParent    string
@@ -38,25 +39,27 @@ type Request struct {
 	Locations                            rtconfig.RefLocations `json:",omitempty"`
 }
 type Result struct {
-	Error   string               `json:",omitempty"`
-	Entries []workspace.Entry    `json:",omitempty"`
-	States  []ctl.DiskState      `json:",omitempty"`
-	Disk    *rtconfig.DiskV1     `json:",omitempty"`
-	Report  *artifact.DiskReport `json:",omitempty"`
+	LivePlan *artifact.LiveCheckpoint `json:",omitempty"`
+	Error    string                   `json:",omitempty"`
+	Entries  []workspace.Entry        `json:",omitempty"`
+	States   []ctl.DiskState          `json:",omitempty"`
+	Disk     *rtconfig.DiskV1         `json:",omitempty"`
+	Report   *artifact.DiskReport     `json:",omitempty"`
 }
 
 func (r *Result) UnmarshalJSON(raw []byte) error {
 	var wire struct {
-		Error   string
-		Entries []workspace.Entry
-		States  []ctl.DiskState
-		Disk    *rtconfig.DiskV1
-		Report  json.RawMessage
+		LivePlan *artifact.LiveCheckpoint
+		Error    string
+		Entries  []workspace.Entry
+		States   []ctl.DiskState
+		Disk     *rtconfig.DiskV1
+		Report   json.RawMessage
 	}
 	if err := strictjson.Decode(raw, &wire); err != nil {
 		return err
 	}
-	out := Result{Error: wire.Error, Entries: wire.Entries, States: wire.States, Disk: wire.Disk}
+	out := Result{LivePlan: wire.LivePlan, Error: wire.Error, Entries: wire.Entries, States: wire.States, Disk: wire.Disk}
 	if wire.Report != nil {
 		report, err := artifact.DecodeDiskReport(wire.Report)
 		if err != nil {
@@ -127,7 +130,7 @@ func execute(ctx context.Context, req Request, key string) (out Result, retErr e
 		}
 		return out, AuthorizeLayers(ctx, *req.Disk, req.Locations, Options{ManifestConfig: req.ManifestConfig, ManifestKey: key})
 	}
-	if req.Operation != "list" && req.Operation != "export" {
+	if req.Operation != "list" && req.Operation != "export" && req.Operation != "live-plan" {
 		return out, ErrSelection
 	}
 	a, err := openArchive(ctx, req, key)
@@ -136,6 +139,29 @@ func execute(ctx context.Context, req Request, key string) (out Result, retErr e
 	}
 	defer func() { retErr = errors.Join(retErr, a.close()) }()
 	entries := workspace.Captured(a.config)
+	if req.Operation == "live-plan" {
+		p, err := artifact.NewPublisher(a.storage, artifact.PublicationTarget{Kind: artifact.PublicationLive}, a.locations, nil)
+		if err != nil {
+			return out, err
+		}
+		defer func() { retErr = errors.Join(retErr, p.Close()) }()
+		root := a.ref
+		if req.Snapshot != "" {
+			root = req.Snapshot
+		}
+		plan, err := p.PlanCheckpointLive(ctx, artifact.FrozenPublishSource{Directory: a.dir, Reference: root}, req.SandboxID, req.CheckpointID)
+		if err != nil {
+			return out, err
+		}
+		defer func() { retErr = errors.Join(retErr, plan.Close()) }()
+		frozen, err := plan.Checkpoint()
+		if err != nil {
+			return out, err
+		}
+		out.LivePlan = &frozen
+		out.Entries = entries
+		return out, nil
+	}
 	if req.Operation == "list" {
 		out.Entries = entries
 		out.States, err = a.inventory(ctx, entries)

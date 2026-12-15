@@ -25,6 +25,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/kuasar-sandbox/orchestrator/internal/livewire"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -74,6 +75,8 @@ func main() {
 		err = runBuilder(os.Args[2:], log)
 	case "config":
 		err = configCmd(os.Args[2:], log)
+	case "serve-live":
+		err = livewire.ServeLauncher(os.Args[2:])
 	case "workspace-storage":
 		err = workspaceStorageCmd(os.Stdin, os.Stdout)
 	case "check-snapshot-runtime":

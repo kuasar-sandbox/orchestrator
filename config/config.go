@@ -953,10 +953,12 @@ func (f *FilesStorageConfig) PresignExpiryDur() time.Duration {
 // Sandbox BaseDir/checkpoint; MergeRef and DropCaches apply only to
 // CaptureSnapshot and override sandbox-ctl's snapshot defaults when set.
 type CheckpointConfig struct {
-	Mode       string                 `yaml:"mode" json:"mode"`               // local (default) | bundle
-	MergeRef   *bool                  `yaml:"merge_ref" json:"merge_ref"`     // nil delegates to sandbox-ctl
-	DropCaches *bool                  `yaml:"drop_caches" json:"drop_caches"` // nil delegates to sandbox-ctl
-	Remote     CheckpointRemoteConfig `yaml:"remote" json:"remote"`
+	LiveListen  LiveListen             `yaml:"live_listen" json:"live_listen"`
+	MigrationV2 bool                   `yaml:"migration_v2" json:"migration_v2"`
+	Mode        string                 `yaml:"mode" json:"mode"`               // local (default) | bundle
+	MergeRef    *bool                  `yaml:"merge_ref" json:"merge_ref"`     // nil delegates to sandbox-ctl
+	DropCaches  *bool                  `yaml:"drop_caches" json:"drop_caches"` // nil delegates to sandbox-ctl
+	Remote      CheckpointRemoteConfig `yaml:"remote" json:"remote"`
 }
 
 type CheckpointRemoteConfig struct {
@@ -1159,6 +1161,7 @@ func (c *Conductor) applyDefaults() {
 		c.Builder.Referer.Key = c.Builder.Referer.Desc
 	}
 	def(&c.Checkpoint.Mode, CheckpointLocal)
+	c.Checkpoint.LiveListen.Defaults()
 	def(&c.MMDS.Listen, "127.0.0.1:19254")
 	if c.MMDS.Routes.MaxRoutesPerSandbox == 0 {
 		c.MMDS.Routes.MaxRoutesPerSandbox = 32
@@ -1332,6 +1335,9 @@ func (c *Conductor) validateDeclarative() error {
 	}
 	if poolWait <= 0 {
 		return fmt.Errorf("config: units.pool_wait_timeout must be > 0")
+	}
+	if err := c.Checkpoint.LiveListen.Validate(c.Cluster.NodeLink.Endpoint != ""); err != nil {
+		return err
 	}
 	switch c.Checkpoint.Mode {
 	case CheckpointLocal, CheckpointBundle:

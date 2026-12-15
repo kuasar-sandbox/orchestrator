@@ -36,6 +36,19 @@ func (o *Orchestrator) InstallUnits(ctx context.Context) error {
 		"sandbox-holder.slice":  sliceFile("kuasar independent content holders"),
 		"sandbox-builder.slice": sliceFile("kuasar image builders"),
 	}
+	if o.cfg.Checkpoint.LiveListen.Enabled {
+		files["sandbox-live-publish@.service"] = fmt.Sprintf(`[Unit]
+Description=kuasar checkpoint publisher %%i
+CollectMode=inactive-or-failed
+
+[Service]
+Type=exec
+WorkingDirectory=%s
+ExecStart=%s serve-live %%i
+Restart=no
+KillMode=control-group
+`, o.cfg.Paths.RunRoot, o.executables.OrchestratorCtl())
+	}
 	for _, kind := range []struct {
 		pools   []config.RunPoolConfig
 		content string

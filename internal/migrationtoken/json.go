@@ -90,6 +90,11 @@ func decodePayloadField(payload *MigrationTokenPayloadV1, field string, raw json
 	switch field {
 	case "v":
 		return decodeStrict(raw, &payload.Version)
+	case "liveSource":
+		if strictjson.Decode(raw, &payload.LiveSource) != nil {
+			return ErrMalformedToken
+		}
+		return nil
 	case "workspaceStatus":
 		if strictjson.Decode(raw, &payload.WorkspaceStatus) != nil {
 			return ErrMalformedToken

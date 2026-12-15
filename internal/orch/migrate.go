@@ -20,6 +20,7 @@ import (
 
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
 	"github.com/kuasar-sandbox/orchestrator/internal/api"
+	"github.com/kuasar-sandbox/orchestrator/internal/livesource"
 	"github.com/kuasar-sandbox/orchestrator/internal/migrationtoken"
 	"github.com/kuasar-sandbox/orchestrator/internal/nodepath"
 	"github.com/kuasar-sandbox/orchestrator/internal/sandboxcfg"
@@ -407,10 +408,14 @@ func (o *Orchestrator) mintSandboxToken(sb *types.Sandbox, source types.ResumeSo
 }
 
 func (o *Orchestrator) mintSandboxTokenContext(ctx context.Context, sb *types.Sandbox, source types.ResumeSource) (string, error) {
+	return o.mintVersionedToken(ctx, sb, source, nil, nil, 1)
+}
+
+func (o *Orchestrator) mintVersionedToken(ctx context.Context, sb *types.Sandbox, source types.ResumeSource, live *livesource.Source, states []workspace.FrozenStatus, version uint16) (string, error) {
 	if sb == nil {
 		return "", fmt.Errorf("mint migration token: sandbox is required")
 	}
-	if !source.Valid() || !types.IsPortableRef(source.Ref) {
+	if !source.Valid() || live == nil && !types.IsPortableRef(source.Ref) {
 		return "", fmt.Errorf("mint migration token: portable resume source is required")
 	}
 	tmpl, err := types.ParseTemplateID(sb.TemplateID)
@@ -420,7 +425,16 @@ func (o *Orchestrator) mintSandboxTokenContext(ctx context.Context, sb *types.Sa
 	if sb.Profile != tmpl.Profile {
 		return "", fmt.Errorf("mint migration token: sandbox profile %q does not match template profile %q", sb.Profile, tmpl.Profile)
 	}
-	dig, err := sha256File(o.runtimeFileFor(tmpl.Profile))
+	var dig string
+	if version == 2 && source.Kind == types.ResumeSourceSnapshot {
+		ref, e := manifest.ParseRef(source.Ref)
+		if e != nil || ref.Runtime.IsZero() {
+			return "", migrationtoken.ErrInvalidPayload
+		}
+		dig = ref.Runtime.Digest
+	} else {
+		dig, err = sha256File(o.runtimeFileFor(tmpl.Profile))
+	}
 	if err != nil {
 		return "", fmt.Errorf("mint migration token: hash runtime: %w", err)
 	}
@@ -432,7 +446,14 @@ func (o *Orchestrator) mintSandboxTokenContext(ctx context.Context, sb *types.Sa
 	if err != nil {
 		return "", fmt.Errorf("mint migration token: manifest key fingerprint: %w", err)
 	}
-	metadata, err := sandboxcfg.NormalizeResourceMetadata(workspace.SetTopology(sb.Metadata, sb.WorkspacePlan))
+	plan := sb.WorkspacePlan
+	if version == 2 {
+		plan = nil
+		for _, state := range states {
+			plan = append(plan, workspace.Prepared{Name: state.Name, Mounts: state.Mounts})
+		}
+	}
+	metadata, err := sandboxcfg.NormalizeResourceMetadata(workspace.SetTopology(sb.Metadata, plan))
 	if err != nil {
 		return "", fmt.Errorf("mint migration token: portable resource metadata: %w", err)
 	}
@@ -450,7 +471,7 @@ func (o *Orchestrator) mintSandboxTokenContext(ctx context.Context, sb *types.Sa
 	return migrationtoken.SealContext(ctx,
 		material,
 		migrationtoken.MigrationTokenPayloadV1{
-			Version:                1,
+			Version: version, LiveSource: live, WorkspaceStatus: states,
 			NodeSandboxID:          sb.ID,
 			StableID:               sb.StableID(),
 			APISecretFingerprint:   apiFingerprint,

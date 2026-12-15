@@ -121,6 +121,11 @@ func Run(parent context.Context, cfg *publicconfig.Conductor, nodeCtlExecutable 
 	if err := core.InstallUnits(ctx); err != nil {
 		return err
 	}
+	stopLive, err := core.StartLiveService(ctx)
+	if err != nil {
+		return fmt.Errorf("start Live service: %w", err)
+	}
+	defer stopLive()
 	if err := core.ReconcileSandboxes(ctx); err != nil {
 		return fmt.Errorf("reconcile sandboxes: %w", err)
 	}

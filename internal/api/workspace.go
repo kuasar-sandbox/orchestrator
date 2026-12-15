@@ -29,7 +29,10 @@ type WorkspaceList struct {
 	Workspaces []WorkspaceStatus `json:"workspaces"`
 }
 type WorkspaceExportOptions struct {
-	CheckpointID string `json:"checkpointID,omitempty"`
+	Live         bool    `json:"live,omitempty"`
+	TTL          *string `json:"ttl,omitempty"`
+	MaxSessions  *int    `json:"maxSessions,omitempty"`
+	CheckpointID string  `json:"checkpointID,omitempty"`
 }
 
 type workspaceCore interface {
@@ -102,6 +105,9 @@ func (a *API) exportWorkspace(w http.ResponseWriter, r *http.Request) {
 	}
 	var options WorkspaceExportOptions
 	if !decodeWorkspaceBody(w, r, &options, maxPauseRequestBytes) {
+		return
+	}
+	if a.exportLive(w, r, options, name, false) {
 		return
 	}
 	result, err := a.core.ExportWorkspace(r.Context(), r.PathValue("id"), apiKeyFrom(r.Context()), name, options)

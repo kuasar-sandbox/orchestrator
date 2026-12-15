@@ -540,6 +540,7 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("POST /sandboxes/{id}/workspaces/attach", a.auth(a.attachWorkspace))
 	mux.HandleFunc("POST /sandboxes/{id}/workspaces/export", a.auth(a.exportWorkspace))
 	mux.HandleFunc("POST /sandboxes/{id}/export", a.auth(a.exportSandbox))
+	mux.HandleFunc("DELETE /sandboxes/{id}/checkpoints/{checkpointID}/live", a.auth(a.withdrawLive))
 	mux.HandleFunc("GET /sandboxes/{id}/checkpoints", a.auth(a.listCheckpoints))
 	mux.HandleFunc("DELETE /sandboxes/{id}/checkpoints/{checkpointID}", a.auth(a.deleteCheckpoint))
 	mux.HandleFunc("POST /sandboxes/import", a.auth(a.importSandbox))
@@ -1378,15 +1379,22 @@ const (
 
 func (a *API) exportSandbox(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		ToTemplate   bool   `json:"toTemplate"`
-		KeepSource   bool   `json:"keepSource"`
-		CheckpointID string `json:"checkpointID,omitempty"`
+		ToTemplate bool  `json:"toTemplate"`
+		KeepSource *bool `json:"keepSource,omitempty"`
+		WorkspaceExportOptions
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
 		writeErr(w, http.StatusBadRequest, "bad body")
 		return
 	}
-	out, err := a.core.ExportSandbox(r.Context(), apiKeyFrom(r.Context()), r.PathValue("id"), body.ToTemplate, body.KeepSource, body.CheckpointID)
+	if body.Live && body.KeepSource != nil && !*body.KeepSource {
+		writeErr(w, 400, "Live publication requires keepSource")
+		return
+	}
+	if a.exportLive(w, r, body.WorkspaceExportOptions, "", body.ToTemplate) {
+		return
+	}
+	out, err := a.core.ExportSandbox(r.Context(), apiKeyFrom(r.Context()), r.PathValue("id"), body.ToTemplate, body.KeepSource != nil && *body.KeepSource, body.CheckpointID)
 	if err != nil {
 		a.failMigrate(w, err)
 		return
@@ -1397,8 +1405,16 @@ func (a *API) exportSandbox(w http.ResponseWriter, r *http.Request) {
 // CheckpointInfo is the public projection of a retained capture. Artifact
 // references and memory-holder details remain private to the node.
 type CheckpointInfo struct {
-	CheckpointID string `json:"checkpointID"`
-	Memory       bool   `json:"memory"`
+	Live            bool   `json:"live"`
+	LiveState       string `json:"liveState"`
+	LiveExpiresAt   int64  `json:"liveExpiresAt,omitempty"`
+	LiveMaxSessions int    `json:"liveMaxSessions"`
+	LiveStarting    int    `json:"liveStarting"`
+	LiveSessions    int    `json:"liveSessions"`
+	Deleting        bool   `json:"deleting"`
+	DeletingAt      int64  `json:"deletingAt,omitempty"`
+	CheckpointID    string `json:"checkpointID"`
+	Memory          bool   `json:"memory"`
 }
 
 func (a *API) listCheckpoints(w http.ResponseWriter, r *http.Request) {

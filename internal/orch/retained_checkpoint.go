@@ -2,6 +2,7 @@ package orch
 
 import (
 	"context"
+	"time"
 
 	"github.com/kuasar-sandbox/orchestrator/internal/api"
 	"github.com/kuasar-sandbox/orchestrator/internal/types"
@@ -18,6 +19,11 @@ func (o *Orchestrator) ListCheckpoints(ctx context.Context, apiKey, sid string) 
 	if err != nil {
 		return nil, err
 	}
+	states, err := o.st.LiveStates(ctx, sid)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().UnixMilli()
 	// Parent deletion and same-ID recreation can interleave with the list.
 	// Revalidate the immutable incarnation before exposing any captured IDs.
 	current, err := o.Get(ctx, sid, apiKey)
@@ -29,7 +35,9 @@ func (o *Orchestrator) ListCheckpoints(ctx context.Context, apiKey, sid string) 
 	}
 	out := make([]api.CheckpointInfo, 0, len(checkpoints))
 	for _, checkpoint := range checkpoints {
+		p := states[checkpoint.ID]
 		out = append(out, api.CheckpointInfo{
+			Live: p.Active(now), LiveState: p.State(now), LiveExpiresAt: p.ExpiresAt, LiveMaxSessions: p.MaxSessions, LiveStarting: p.Starting, LiveSessions: p.Sessions, Deleting: p.DeletingAt != 0, DeletingAt: p.DeletingAt,
 			CheckpointID: checkpoint.ID,
 			Memory:       checkpoint.Source.Kind == types.ResumeSourceSnapshot,
 		})

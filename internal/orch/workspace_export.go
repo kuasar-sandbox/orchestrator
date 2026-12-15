@@ -114,6 +114,12 @@ func (o *Orchestrator) workspaceArchiveOperation(ctx context.Context, sb *types.
 			req.Source = (manifest.Ref{Scheme: manifest.RefSchemeFile, Path: req.Source}).String()
 		}
 	}
+	if operation == "live-plan" {
+		req.SandboxID, req.CheckpointID, req.Name = sb.ID, name, ""
+		if sb.ResumeSource.Kind == types.ResumeSourceSnapshot {
+			req.Snapshot = sb.ResumeSource.Ref
+		}
+	}
 	return o.callWorkspaceStorage(ctx, sb.ManifestKey, req)
 }
 
@@ -127,6 +133,9 @@ func (o *Orchestrator) callWorkspaceStorage(ctx context.Context, key string, req
 	cmd.Env = append(os.Environ(), manifest.CustomerKeyEnv+"="+key)
 	inheritSourceOperation(ctx, cmd)
 	limit := rtconfig.MaxPortableConfigBytes
+	if req.Operation == "live-plan" {
+		limit = 4 * rtconfig.MaxPortableConfigBytes
+	}
 	if req.Operation == "export" {
 		limit = workspacedisk.MaxExportResultBytes
 	}
