@@ -22,13 +22,15 @@ samples = []
 metrics_file = Path(out_dir, "workspace-timings-named.jsonl" if os.environ.get("WORKSPACE_NAMED_PARENT") else "workspace-timings.jsonl")
 
 
-def request(method, path, body=None, *, status=200, headers=None):
+def request(method, path, body=None, *, status=200, headers=None, allow_missing=False):
     origin = http.client.HTTPConnection("127.0.0.1", int(port), timeout=180)
     try:
         origin.request(method, path, json.dumps(body) if body is not None else None,
                        {"Host": "api." + domain, "X-API-KEY": key, "Content-Type": "application/json", **(headers or {})})
         response = origin.getresponse()
         wire = response.read()
+        if allow_missing and response.status == 404:
+            return None
         if response.status != status:
             err = json.loads(wire or b"{}").get("message", "unexpected response")
             raise RuntimeError(f"{method} {path}: expected {status}, received {response.status}: {err}")
@@ -61,17 +63,21 @@ def create(template, entries, phase, count):
     start = time.monotonic()
     sid = request("POST", "/sandboxes", body, status=201, headers=headers)["sandboxID"]
     live.add(sid)
-    while True:
-        detail = request("GET", f"/sandboxes/{sid}")
-        if detail["state"] == "running":
-            break
-        if detail["state"] == "dead" or time.monotonic() - start > 120:
-            raise RuntimeError(f"{phase}: launch {sid}: {detail.get('terminalReason', detail['state'])}")
-        time.sleep(.01)
+    detail = wait_running(sid, phase, start)
     record("running", start, source=phase, count=count)
     topo = json.loads((detail.get("metadata") or {}).get("kuasar-sandbox.workspace", "[]"))
     assert len(topo) == count and all(set(x) == {"name", "mounts"} for x in topo), topo
     return sid
+
+
+def wait_running(sid, phase, start):
+    while True:
+        detail = request("GET", f"/sandboxes/{sid}")
+        if detail["state"] == "running":
+            return detail
+        if detail["state"] == "dead" or time.monotonic() - start > 120:
+            raise RuntimeError(f"{phase}: launch {sid}: {detail.get('terminalReason', detail['state'])}")
+        time.sleep(.01)
 
 
 def control(sid, name, op, body=None, **kw):
@@ -83,14 +89,17 @@ def states(sid):
     return {x["name"]: x for x in listing["workspaces"]}
 
 
-def guest(sid, cmd, label=None):
+def guest(sid, cmd, label=None, *, capture=False):
     token = request("POST", f"/sandboxes/{sid}/exec-sessions", {}, status=201)["execAccessToken"]
     start = time.monotonic()
-    subprocess.run([bin_dir / "sandbox-ctl", "exec", "--proxy", "http://127.0.0.1:" + proxy,
-                    "--proxy-header", "E2b-Sandbox-Id: " + sid, "--proxy-header", "E2b-Sandbox-Service: exec",
-                    "--proxy-header", "X-Access-Token: " + token, "--", "/bin/sh", "-ec", cmd], check=True, timeout=60)
+    result = subprocess.run(
+        [bin_dir / "sandbox-ctl", "exec", "--proxy", "http://127.0.0.1:" + proxy,
+         "--proxy-header", "E2b-Sandbox-Id: " + sid, "--proxy-header", "E2b-Sandbox-Service: exec",
+         "--proxy-header", "X-Access-Token: " + token, "--", "/bin/sh", "-ec", cmd],
+        check=True, timeout=60, stdout=subprocess.PIPE if capture else None)
     if label:
         record("first_guest_read", start, source=label)
+    return result.stdout
 
 
 def pause(sid, memory):
@@ -117,6 +126,56 @@ def attach(sid, token, label):
     assert states(sid)["project"]["state"] == "attached"
     control(sid, "project", "attach", {"disk": {"migrationToken": token}}, status=204)
     control(sid, "project", "attach", {"disk": {}}, status=409)
+
+
+def immediate_export(memory, workspace_only):
+    kind = "workspace" if workspace_only else "sandbox"
+    label = f"immediate-{kind}-{'memory' if memory else 'disk'}"
+    disk = {"kind": "disk", "version": 1, "size": 256 << 20}
+    source = create(image, declared(1, {"disk": disk}), label, 1)
+    check = ('test "$(wc -c < /data/blob)" -eq 67108864; '
+             'sha256sum /data/blob; cat /proc/sys/kernel/random/boot_id')
+    digest, _, boot = guest(source, "dd if=/dev/urandom of=/data/blob bs=1M count=64 && sync; " + check,
+                            capture=True).split()
+
+    # Each route gets its own first request. Even pause()'s GET can hide the
+    # window before the previous runtime retires or disk replay finishes.
+    start = time.monotonic()
+    request("POST", f"/sandboxes/{source}/pause", {"memory": memory}, status=204)
+    if workspace_only:
+        report = control(source, "project", "export", {})
+    else:
+        report = request("POST", f"/sandboxes/{source}/export", {"keepSource": True, "toTemplate": False})
+    record("pause_and_export", start, source=label)
+    token = report["result"]
+    assert token.startswith("kwt1." if workspace_only else "kmt1.")
+    assert request("GET", f"/sandboxes/{source}")["state"] == "paused"
+
+    # DELETE acknowledges admission. Wait for finalization before reusing
+    # the sandbox ID or reading from the independently published disk.
+    delete(source)
+    deadline = time.monotonic() + 120
+    while request("GET", f"/sandboxes/{source}", allow_missing=True) is not None:
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"{label}: source deletion did not complete")
+        time.sleep(.1)
+
+    if workspace_only:
+        restored = create(image, declared(1, {"disk": {"migrationToken": token}}), label + "-import", 1)
+    else:
+        restored = request("POST", "/sandboxes/import", {"token": token})["sandboxID"]
+        live.add(restored)
+        assert restored == source
+        start = time.monotonic()
+        request("POST", f"/sandboxes/{restored}/connect", {"timeout": 600})
+        wait_running(restored, label, start)
+
+    # A memory restore can still have the original file in the guest page cache.
+    actual, _, current_boot = guest(restored, "sync; echo 3 > /proc/sys/vm/drop_caches; " + check,
+                                    capture=True).split()
+    assert actual == digest, f"{label}: workspace payload changed"
+    assert (current_boot == boot) == (memory and not workspace_only), f"{label}: wrong boot identity"
+    delete(restored)
 
 
 def sbx_append():
@@ -379,6 +438,10 @@ try:
         fixed_slot_defaults()
     elif os.environ.get("WORKSPACE_DEFAULT_TEST") == "named-handoff":
         handoff(named_parent=os.environ["WORKSPACE_NAMED_PARENT"])
+        if os.environ.get("WORKSPACE_EXPECT_MODE") == "local":
+            for memory in (False, True):
+                immediate_export(memory, workspace_only=False)
+                immediate_export(memory, workspace_only=True)
     else:
         handoff()
         sbx_append()
