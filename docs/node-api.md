@@ -59,6 +59,8 @@ curl --fail-with-body -X POST "${E2B_API_URL}/sandboxes/${SANDBOX_ID}/export" \
   -d '{"keepSource":true}'
 ```
 
+If the paused runtime is still retiring, export briefly waits before publication and rechecks the source. Resume can interrupt this wait. If retirement remains pending after the retries, the node returns **503** without publishing or consuming the source.
+
 When export finishes on the current paused source with `keepSource:false`, the node accepts deletion of that sandbox. When `checkpointID` is supplied, success consumes only that checkpoint and preserves its parent, including a parent that has resumed. Combining `checkpointID` with `keepSource:true` returns **400**. See [export result formats](#export-results), [source retention and concurrent Resume](sandbox-lifecycle.md#export-source-retention) and the [response fields](sandbox-lifecycle.md#publication-and-migration).
 
 <a id="workspace-api"></a>

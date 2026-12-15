@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kuasar-sandbox/orchestrator/internal/api"
 	"github.com/kuasar-sandbox/orchestrator/internal/routesync"
 	"github.com/kuasar-sandbox/orchestrator/internal/types"
 	"github.com/kuasar-sandbox/sandboxer/pkg/artifact"
@@ -112,6 +113,80 @@ func TestExportPausedCleanupPublishesOwnershipAndPressure(t *testing.T) {
 			}
 			if _, err := os.Stat(sb.ResumeSource.Ref); err != nil {
 				t.Fatalf("export removed retained local source: %v", err)
+			}
+		})
+	}
+}
+
+func TestExportWaitsForPausedRetirement(t *testing.T) {
+	for _, outcome := range []string{"retired", "resumed", "repaused", "replaced", "canceled", "pending"} {
+		t.Run(outcome, func(t *testing.T) {
+			f, _ := newExportDeleteFixture(t, types.ResumeSourceSnapshot, true)
+			o, sb := f.o, f.sb
+			m := retiredTestOwnership(t, f)
+			testCaptureRecord(t, f, m)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				_, err := o.ExportSandbox(ctx, f.apiKey, sb.ID, false, true, "")
+				done <- err
+			}()
+			// Wait until the first cleanup attempt encountered the unretired parent.
+			for {
+				o.pausedCleanupMu.Lock()
+				_, active := o.pausedCleanupActive[sb.ID]
+				o.pausedCleanupMu.Unlock()
+				if active {
+					break
+				}
+				select {
+				case err := <-done:
+					t.Fatalf("export returned before retirement: %v", err)
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				case <-time.After(time.Millisecond):
+				}
+			}
+			var want error
+			switch outcome {
+			case "canceled":
+				cancel()
+				want = context.Canceled
+			case "pending":
+				want = api.ErrResourceUnavailable
+			default:
+				func() {
+					unlock := o.lifecycle.Lock(sb.ID)
+					defer unlock()
+					if outcome == "retired" {
+						m.ParentRetired = true
+						if err := o.st.SaveRunPoolOwnership(ctx, m); err != nil {
+							t.Fatal(err)
+						}
+						return
+					}
+					next := cloneSandbox(sb)
+					want = api.ErrExportPreempted
+					switch outcome {
+					case "resumed":
+						next.State = types.StateRunning
+					case "repaused":
+						next.ResumeSource.Ref = "manifest://" + strings.Repeat("a", 64)
+					case "replaced":
+						if err := o.st.Delete(ctx, sb.ID); err != nil {
+							t.Fatal(err)
+						}
+						next.InstanceID += "-new"
+						want = api.ErrNotFound
+					}
+					if err := o.st.Put(ctx, next); err != nil {
+						t.Fatal(err)
+					}
+				}()
+			}
+			if err := <-done; !errors.Is(err, want) {
+				t.Fatalf("export returned %v, want %v", err, want)
 			}
 		})
 	}

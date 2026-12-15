@@ -59,6 +59,8 @@ curl --fail-with-body -X POST "${E2B_API_URL}/sandboxes/${SANDBOX_ID}/export" \
   -d '{"keepSource":true}'
 ```
 
+如果暂停后的运行时尚未完成清理，导出会在发布前短暂等待并重新校验源。恢复沙箱可以中断等待。若重试后运行时仍未退出执行状态，节点返回 **503**，此次导出不会发布制品或消费源。
+
 以 `keepSource:false` 导出当前暂停状态并完成源端收尾后，节点受理删除该沙箱。指定 `checkpointID` 时，成功后只消费选中的 checkpoint，保留父沙箱，父沙箱可已恢复运行。同时传 `checkpointID` 和 `keepSource:true` 返回 **400**。详见[导出结果与制品引用](#export-results)、[源对象保留与并发恢复规则](sandbox-lifecycle_zh.md#export-source-retention)及[响应字段](sandbox-lifecycle_zh.md#publication-and-migration)。
 
 <a id="workspace-api"></a>
