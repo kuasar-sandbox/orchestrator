@@ -95,6 +95,8 @@ func main() {
 		err = workspaceCmd(os.Args[2:])
 	case "group":
 		err = groupCmd(os.Args[2:], os.Stdout)
+	case "withdraw-live":
+		err = withdrawLiveCmd(os.Args[2:])
 	case "export-sandbox":
 		err = exportSandboxCmd(os.Args[2:], log)
 	case "import-sandbox":
@@ -113,7 +115,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: node-ctl {conductor|proxy|telemetry|run-sandbox|run-builder|config|manifest-key|workspace|group|export-sandbox|import-sandbox|checkpoint-cleanup|resource|builder} [args]\n       node-ctl --version")
+	fmt.Fprintln(os.Stderr, "usage: node-ctl {conductor|proxy|telemetry|run-sandbox|run-builder|config|manifest-key|workspace|group|export-sandbox|withdraw-live|import-sandbox|checkpoint-cleanup|resource|builder} [args]\n       node-ctl --version")
 	os.Exit(2)
 }
 

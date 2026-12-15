@@ -1393,7 +1393,9 @@ func (a *API) exportSandbox(w http.ResponseWriter, r *http.Request) {
 		KeepSource *bool `json:"keepSource,omitempty"`
 		WorkspaceExportOptions
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxCreateRequestBytes))
+	raw = bytes.TrimSpace(raw)
+	if err != nil || len(raw) > 0 && (raw[0] != '{' || strictjson.Decode(raw, &body) != nil) {
 		writeErr(w, http.StatusBadRequest, "bad body")
 		return
 	}
@@ -1415,16 +1417,29 @@ func (a *API) exportSandbox(w http.ResponseWriter, r *http.Request) {
 // CheckpointInfo is the public projection of a retained capture. Artifact
 // references and memory-holder details remain private to the node.
 type CheckpointInfo struct {
-	Live            bool   `json:"live"`
-	LiveState       string `json:"liveState"`
-	LiveExpiresAt   int64  `json:"liveExpiresAt,omitempty"`
-	LiveMaxSessions int    `json:"liveMaxSessions"`
-	LiveStarting    int    `json:"liveStarting"`
-	LiveSessions    int    `json:"liveSessions"`
-	Deleting        bool   `json:"deleting"`
-	DeletingAt      int64  `json:"deletingAt,omitempty"`
-	CheckpointID    string `json:"checkpointID"`
-	Memory          bool   `json:"memory"`
+	Live            bool           `json:"live"`
+	LiveState       string         `json:"liveState"`
+	LiveExpiresAt   types.LiveTime `json:"liveExpiresAt,omitempty"`
+	LiveMaxSessions int            `json:"liveMaxSessions"`
+	LiveStarting    int            `json:"liveStarting"`
+	LiveSessions    int            `json:"liveSessions"`
+	Deleting        bool           `json:"deleting"`
+	DeletingAt      types.LiveTime `json:"deletingAt,omitempty"`
+	CheckpointID    string         `json:"checkpointID"`
+	Memory          bool           `json:"memory"`
+}
+
+// An older Core may not provide a publication state. Keep that projection
+// intact instead of presenting missing data as verified zero sessions.
+func (c CheckpointInfo) MarshalJSON() ([]byte, error) {
+	if c.LiveState == "" {
+		return json.Marshal(struct {
+			CheckpointID string `json:"checkpointID"`
+			Memory       bool   `json:"memory"`
+		}{c.CheckpointID, c.Memory})
+	}
+	type wire CheckpointInfo
+	return json.Marshal(wire(c))
 }
 
 func (a *API) listCheckpoints(w http.ResponseWriter, r *http.Request) {
@@ -1502,6 +1517,8 @@ func (a *API) importSandbox(w http.ResponseWriter, r *http.Request) {
 // credential material, token fragments, or other internal diagnostics.
 func (a *API) failMigrate(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, types.ErrLiveProtected), errors.Is(err, ErrWorkspaceConflict), errors.Is(err, ErrWorkspaceUnavailable):
+		a.fail(w, err)
 	case errors.Is(err, conductorextension.ErrRejected):
 		writeErr(w, http.StatusForbidden, conductorextension.ErrRejected.Error())
 	case errors.Is(err, ErrProxyUnavailable):

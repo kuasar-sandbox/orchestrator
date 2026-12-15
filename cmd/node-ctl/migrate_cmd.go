@@ -9,6 +9,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/kuasar-sandbox/orchestrator/internal/api"
 	"github.com/kuasar-sandbox/orchestrator/internal/strictjson"
 	"github.com/kuasar-sandbox/orchestrator/internal/types"
 )
@@ -25,6 +26,8 @@ func exportSandboxCmd(args []string, _ *slog.Logger) error {
 	sid, rest := leadingPositional(args)
 	fs := flag.NewFlagSet("export-sandbox", flag.ContinueOnError)
 	socket := fs.String("socket", "", "orchestrator control socket (or NODE_CTL_SOCKET env)")
+	var live liveFlags
+	live.register(fs)
 	checkpointID := fs.String("checkpoint", "", "export this retained checkpoint and consume it after success")
 	toTemplate := fs.Bool("to-template", false, "publish + print a reusable snapshot template id instead of a migration token")
 	asJSON := fs.Bool("json", false, "print the complete export result and publication references")
@@ -37,7 +40,7 @@ func exportSandboxCmd(args []string, _ *slog.Logger) error {
 		sid = fs.Arg(0)
 	}
 	if sid == "" {
-		return fmt.Errorf("usage: node-ctl export-sandbox <sid> [--checkpoint ID] [--to-template] [--keep-source] [--json] [--timeout D] [--socket S]")
+		return fmt.Errorf("usage: node-ctl export-sandbox <sid> [--checkpoint ID] [--live] [--ttl D] [--max-sessions N] [--to-template] [--keep-source] [--json] [--timeout D] [--socket S]")
 	}
 	if *requestTimeout <= 0 {
 		return fmt.Errorf("export-sandbox: --timeout must be positive")
@@ -50,6 +53,19 @@ func exportSandboxCmd(args []string, _ *slog.Logger) error {
 	if *checkpointID != "" {
 		body["checkpointID"] = *checkpointID
 	}
+	opts := api.WorkspaceExportOptions{CheckpointID: *checkpointID}
+	if err := live.apply(fs, &opts); err != nil {
+		return err
+	}
+	if opts.Live {
+		body["live"], body["keepSource"] = true, true
+		if opts.TTL != nil {
+			body["ttl"] = *opts.TTL
+		}
+		if opts.MaxSessions != nil {
+			body["maxSessions"] = *opts.MaxSessions
+		}
+	}
 	// Publishing a local Checkpoint materializes its fixed disk view and may
 	// legitimately exceed the short administrative request timeout.
 	code, resp, err := udsDoWithTimeout(resolveSocket(*socket), http.MethodPost,
@@ -59,6 +75,9 @@ func exportSandboxCmd(args []string, _ *slog.Logger) error {
 	}
 	if code != http.StatusOK {
 		return fmt.Errorf("export-sandbox: %s", apiMessage(resp))
+	}
+	if opts.Live {
+		return printLiveResult(resp, false, *toTemplate, *asJSON)
 	}
 	var out types.ExportResult
 	if err := strictjson.Decode(resp, &out); err != nil {

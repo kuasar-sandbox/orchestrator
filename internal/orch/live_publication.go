@@ -188,7 +188,7 @@ func (o *Orchestrator) PublishCheckpoint(ctx context.Context, key, sid string, r
 }
 
 func (o *Orchestrator) issueLive(ctx context.Context, sb *types.Sandbox, f frozenLive, req api.LiveExportOptions, route livesource.Route, limit int) (any, error) {
-	out := types.LiveResult{Address: route.Address, ExpiresAt: route.ExpiresAt, MaxSessions: limit}
+	out := types.LiveResult{Address: route.Address, ExpiresAt: types.LiveTime(route.ExpiresAt), MaxSessions: limit}
 	view := "whole"
 	if req.Disk != "" {
 		view = "workspace"

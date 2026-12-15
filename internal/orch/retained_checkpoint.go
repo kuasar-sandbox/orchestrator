@@ -36,8 +36,12 @@ func (o *Orchestrator) ListCheckpoints(ctx context.Context, apiKey, sid string) 
 	out := make([]api.CheckpointInfo, 0, len(checkpoints))
 	for _, checkpoint := range checkpoints {
 		p := states[checkpoint.ID]
+		if p.ExportID == "" && !o.cfg.Checkpoint.LiveListen.Enabled {
+			out = append(out, api.CheckpointInfo{CheckpointID: checkpoint.ID, Memory: checkpoint.Source.Kind == types.ResumeSourceSnapshot})
+			continue
+		}
 		out = append(out, api.CheckpointInfo{
-			Live: p.Active(now), LiveState: p.State(now), LiveExpiresAt: p.ExpiresAt, LiveMaxSessions: p.MaxSessions, LiveStarting: p.Starting, LiveSessions: p.Sessions, Deleting: p.DeletingAt != 0, DeletingAt: p.DeletingAt,
+			Live: p.Active(now), LiveState: p.State(now), LiveExpiresAt: types.LiveTime(p.ExpiresAt), LiveMaxSessions: p.MaxSessions, LiveStarting: p.Starting, LiveSessions: p.Sessions, Deleting: p.DeletingAt != 0, DeletingAt: types.LiveTime(p.DeletingAt),
 			CheckpointID: checkpoint.ID,
 			Memory:       checkpoint.Source.Kind == types.ResumeSourceSnapshot,
 		})
