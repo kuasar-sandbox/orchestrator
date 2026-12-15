@@ -265,6 +265,17 @@ func Prepare(ctx context.Context, spec configsock.ArtifactPrepareSpec) (*Result,
 			}
 		}
 		selectedSandbox := document.SandboxRef
+		if strings.HasPrefix(spec.RootRef, "live://") {
+			// The reader returns a private, binding-scoped E. Authenticate
+			// the binding first, then compare S's portable E with the token.
+			portable := document.Config.SandboxRef
+			scoped, err := view.ScopeLiveRef(portable)
+			r, e := manifest.ParseBaseRef(portable)
+			if err != nil || e != nil || r.Scheme != manifest.RefSchemeLive || r.Source != "" || scoped != selectedSandbox {
+				return nil, errors.New("task artifact prepare: unexpected Live S/E binding")
+			}
+			selectedSandbox = portable
+		}
 		rootSource.SandboxRef, err = pairedSandboxIdentity(spec.RootRef, selectedSandbox, spec.RelativeDir, pathLocations)
 		if err != nil {
 			return nil, err

@@ -1164,7 +1164,12 @@ func (s *Store) CommitPreparedRunning(ctx context.Context, expected *types.Sandb
 	}
 	if expected.ResumeSource.Empty() {
 		tmpl, err := types.ParseTemplateID(expected.TemplateID)
-		if err != nil || tmpl.Ref != source.Ref ||
+		matches := tmpl.Ref == source.Ref
+		if tmpl.Live() {
+			m := expected.Import
+			matches = m != nil && m.Template && m.Root != nil && m.Original == source && !m.EverRan
+		}
+		if err != nil || !matches ||
 			!((tmpl.Kind == types.KindSnp && source.Kind == types.ResumeSourceSnapshot && expected.LaunchMode == types.LaunchMemory) ||
 				(tmpl.Kind == types.KindSbx && source.Kind == types.ResumeSourceSandbox && expected.LaunchMode == types.LaunchCold)) {
 			return false, errors.New("store: prepared source differs from initial template")
@@ -1179,13 +1184,14 @@ func (s *Store) CommitPreparedRunning(ctx context.Context, expected *types.Sandb
 		}
 		source.Ref = derived[0]
 	}
+	candidate := *expected
 	if expected.Import != nil {
 		next := *expected.Import
 		next.EverRan = true
 		next.Revision++
-		expected.Import = &next
+		candidate.Import = &next
 	}
-	planEnc, err := s.encryptWorkspacePlan(expected)
+	planEnc, err := s.encryptWorkspacePlan(&candidate)
 	if err != nil {
 		return false, err
 	}
@@ -1200,7 +1206,11 @@ func (s *Store) CommitPreparedRunning(ctx context.Context, expected *types.Sandb
 	if err != nil {
 		return false, fmt.Errorf("store: commit prepared running sandbox %s: %w", expected.ID, err)
 	}
-	return sandboxUpdateChanged("commit prepared running", expected.ID, result)
+	ok, err := sandboxUpdateChanged("commit prepared running", expected.ID, result)
+	if err == nil && ok {
+		expected.Import = candidate.Import
+	}
+	return ok, err
 }
 
 // CommitPaused publishes a completed artifact only while the exact

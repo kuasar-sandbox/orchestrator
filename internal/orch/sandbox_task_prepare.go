@@ -438,6 +438,7 @@ func (o *Orchestrator) launchArtifactSandbox(ctx context.Context, attempt *launc
 		cached.PressureVersion++
 		cached.RunningSinceUnixNano = time.Now().UnixNano()
 		cached.PressureSinceUnixNano = 0
+		cached.Import = cloneSandbox(sb).Import
 		cached.WorkspacePlan = effective
 		cached.Metadata = workspace.SetTopology(cached.Metadata, effective)
 		cached.ResumeSource = committedSource

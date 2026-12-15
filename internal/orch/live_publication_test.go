@@ -21,6 +21,7 @@ import (
 	"github.com/kuasar-sandbox/orchestrator/internal/livesource"
 	"github.com/kuasar-sandbox/orchestrator/internal/livewire"
 	"github.com/kuasar-sandbox/orchestrator/internal/migrationtoken"
+	"github.com/kuasar-sandbox/orchestrator/internal/nodepath"
 	"github.com/kuasar-sandbox/orchestrator/internal/store"
 	"github.com/kuasar-sandbox/orchestrator/internal/taskartifact"
 	"github.com/kuasar-sandbox/orchestrator/internal/types"
@@ -188,19 +189,66 @@ func TestManagedLiveSystemd(t *testing.T) {
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
-	for {
-		rows, e := o.ListCheckpoints(ctx, apiKey, sb.ID)
-		if e != nil {
-			t.Fatal(e)
+	waitReleased := func() {
+		t.Helper()
+		for {
+			rows, e := o.ListCheckpoints(ctx, apiKey, sb.ID)
+			if e != nil {
+				t.Fatal(e)
+			}
+			if len(rows) == 1 && rows[0].LiveSessions == 0 {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatal("source not released")
+			case <-time.After(100 * time.Millisecond):
+			}
 		}
-		if len(rows) == 1 && rows[0].LiveSessions == 0 {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			t.Fatal("source not released")
-		case <-time.After(100 * time.Millisecond):
-		}
+	}
+	waitReleased()
+	fresh := cloneSandbox(bTarget)
+	fresh.InstanceID = ""
+	fresh.ID, fresh.RunID = "fresh", "fresh-run"
+	fresh.State, fresh.LaunchMode = types.StateStarting, types.LaunchCold
+	fresh.TemplateID = tmpl.String()
+	fresh.BaseDir = nodepath.SandboxBaseDir(receiver.cfg.Paths.BaseRoot, fresh.ID)
+	fresh.ResumeSource = types.ResumeSource{}
+	fresh.WorkspacePlan = nil
+	if err = receiver.selectLiveTemplate(ctx, fresh, tmpl); err != nil {
+		t.Fatal(err)
+	}
+	if err = receiver.st.Put(ctx, fresh); err != nil {
+		t.Fatal("fresh", err)
+	}
+	if err = receiver.receiveLive(ctx, fresh, tmpl); err != nil {
+		t.Fatal("template receive", err)
+	}
+	if committed, err := receiver.st.CommitPreparedRunning(ctx, fresh, bTarget.ResumeSource); err != nil || !committed {
+		t.Fatal("template commit", committed, err)
+	}
+	fresh, err = receiver.st.Get(ctx, fresh.ID)
+	if err != nil || fresh.Import == nil || !fresh.Import.EverRan || fresh.ResumeSource != bTarget.ResumeSource {
+		t.Fatal("template not durable", err)
+	}
+	waitReleased()
+	binding, err := newLiveDisk("another", d, *origin, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fresh.Import.Disks = append(fresh.Import.Disks, binding)
+	if err = receiver.st.SaveImport(ctx, fresh); err != nil {
+		t.Fatal("add dependency", err)
+	}
+	if receiver.LiveLocalized(ctx, fresh) {
+		t.Fatal("new disk inherited prior completion")
+	}
+	if err = receiver.receiveLive(ctx, fresh, tmpl); err != nil {
+		t.Fatal("new disk receive", err)
+	}
+	waitReleased()
+	if !receiver.LiveLocalized(ctx, fresh) {
+		t.Fatal("disk not localized")
 	}
 	req := livewire.Request{Authority: route.Address, ExportID: route.ExportID, View: "workspace", Disk: "work"}
 	conn, rawView, err := livewire.Dial(ctx, req, sb.APISecret)
