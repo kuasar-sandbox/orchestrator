@@ -191,3 +191,56 @@ func TestExportWaitsForPausedRetirement(t *testing.T) {
 		})
 	}
 }
+
+func TestExportRetirementWaitDoesNotCrossResumeRollback(t *testing.T) {
+	for _, mode := range []string{"keep", "move"} {
+		t.Run(mode, func(t *testing.T) {
+			f, _ := newExportDeleteFixture(t, types.ResumeSourceSnapshot, false)
+			o, sb := f.o, f.sb
+			ownership := retiredTestOwnership(t, f)
+			testCaptureRecord(t, f, ownership)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			published := false
+			o.artifactPublisher = func(_ context.Context, _ *types.Sandbox, source types.ResumeSource) (artifact.PublishReport, error) {
+				published = true
+				return testPublicationReport(source.Kind, "manifest://"+strings.Repeat("d", 64)), nil
+			}
+			done := startExport(o, ctx, f.apiKey, sb.ID, false, mode == "keep")
+			waitForPausedRetry(t, o, sb.ID)
+
+			// Complete both transitions under the lifecycle lock so the waiting
+			// export can observe only the rolled-back pause with the same source.
+			func() {
+				unlock := o.lifecycle.Lock(sb.ID)
+				defer unlock()
+				ownership.ParentRetired = true
+				if err := o.st.SaveRunPoolOwnership(ctx, ownership); err != nil {
+					t.Fatal(err)
+				}
+				if err := o.cleanupPausedOwnership(ctx, cloneSandbox(sb)); err != nil {
+					t.Fatal(err)
+				}
+				if ok, err := o.st.BeginResume(ctx, sb.ID, 0, types.LaunchMemory, sb.RunDir, sb.EnvdUDS, sb.CiUDS); err != nil || !ok {
+					t.Fatalf("BeginResume = %v, %v", ok, err)
+				}
+				starting, err := o.st.Get(ctx, sb.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if ok, err := o.st.RollbackStartingPaused(ctx, starting); err != nil || !ok {
+					t.Fatalf("RollbackStartingPaused = %v, %v", ok, err)
+				}
+			}()
+
+			got := waitExportResult(t, done)
+			if !errors.Is(got.err, api.ErrExportPreempted) || got.result != "" || published {
+				t.Errorf("stale export produced result=%v, error=%v, published=%v", got.result != "", got.err, published)
+			}
+			current, err := o.st.Get(ctx, sb.ID)
+			if err != nil || current == nil || current.State != types.StatePaused || current.ResumeSource != sb.ResumeSource {
+				t.Fatalf("expected the same paused source after rollback, store error: %v", err)
+			}
+		})
+	}
+}

@@ -1957,7 +1957,7 @@ func (o *Orchestrator) ensureResumeAcceptedPrepared(
 func (w *pausedRetirementWait) canResume(sb *types.Sandbox) bool {
 	switch sb.State {
 	case types.StatePaused:
-		return w.samePause(sb) && sb.PressureVersion == w.first.PressureVersion
+		return w.samePause(sb)
 	case types.StateStarting:
 		return sb.ResumeSource == w.first.ResumeSource && sb.PressureVersion == w.first.PressureVersion+1
 	case types.StateRunning:

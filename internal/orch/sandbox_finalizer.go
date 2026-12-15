@@ -512,7 +512,10 @@ func (w *pausedRetirementWait) sameInstance(sb *types.Sandbox) bool {
 }
 
 func (w *pausedRetirementWait) samePause(sb *types.Sandbox) bool {
-	return sb.State == types.StatePaused && sb.ResumeSource == w.first.ResumeSource &&
+	// A failed resume can restore the same source and clear RunID. An export
+	// waiting for retirement must not consume that later paused state.
+	return sb.State == types.StatePaused && sb.PressureVersion == w.first.PressureVersion &&
+		sb.ResumeSource == w.first.ResumeSource &&
 		(sb.RunID == "" || sb.RunID == w.first.RunID)
 }
 
