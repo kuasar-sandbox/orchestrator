@@ -20,6 +20,18 @@ path.write_text(text.replace("overlay_diff_template: ",
 PY
 }
 write_workspace_config
+live_unit="$UNIT_DIR/sandbox-live-publish@.service"
+execute_state_path_absent "$live_unit" || fail "refusing to replace an existing Live publisher template"
+OURS+=("$live_unit")
+live_addr="127.0.0.1:$(free_port)"
+cat >>"$WORK/config.yaml" <<EOF
+  migration_v2: true
+  live_listen:
+    enabled: true
+    addr: "$live_addr"
+    advertised_addr: "$live_addr"
+    handshake_timeout: 20s
+EOF
 start_orchestrator "$WORK/orch.log"
 wait_mmds_listener
 "$BIN/node-ctl" manifest-key add --socket "$WORK/node-ctl.socket" "$MK" >/dev/null
@@ -28,7 +40,7 @@ ROOT=$(MANIFEST_KEY="$MK" "$BIN/manifest-ctl" store --manifest-config "$WORK/man
 [[ "$ROOT" =~ ^[[:xdigit:]]{64}$ ]] || fail "invalid image root"
 export WORKSPACE_IMAGE_ROOT="$ROOT" E2B_API_KEY="$AK" NODE_CTL_SOCKET="$WORK/node-ctl.socket" BUILDER_CPU
 export WORKSPACE_MANIFEST_CONFIG="$WORK/manifest.yaml" MANIFEST_KEY="$MK"
-python3 "$SCRIPT_DIR/workspace_handoff.py" "$PORT" "$DOMAIN" "$BIN" "$PROXY_PORT" "$CASE_OUT"
+WORKSPACE_TEST_LIVE=1 python3 "$SCRIPT_DIR/workspace_handoff.py" "$PORT" "$DOMAIN" "$BIN" "$PROXY_PORT" "$CASE_OUT"
 stop_orchestrator
 write_orchestrator_config unset static
 start_orchestrator "$WORK/orch-fixed-slot.log"

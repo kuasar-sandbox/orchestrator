@@ -4,7 +4,7 @@
 
 Use a node's Conductor API address (`E2B_API_URL`) for these requests. Supply the tenant's `X-API-KEY` header. The health check is public. Group operations and exec-session creation require the explicit `X-API-KEY` header. Other authenticated routes also accept the same key as `Authorization: Bearer <key>`. Operations on an existing sandbox use its node-local Sandbox ID.
 
-[Sandbox lifecycle](#sandbox-api) · [Export a sandbox](#sandbox-export) · [Workspaces](#workspace-api) · [Export one workspace](#workspace-export) · [Export result formats](#export-results) · [Template builds](#build-api) · [Groups](#groups) · [Stats and metrics](#observations) · [Traffic hold](#traffic-hold) · [Exec sessions](#exec-session) · [Health](#health)
+[Sandbox lifecycle](#sandbox-api) · [Export a sandbox](#sandbox-export) · [Live Export](#live-export) · [Workspaces](#workspace-api) · [Export one workspace](#workspace-export) · [Export result formats](#export-results) · [Template builds](#build-api) · [Groups](#groups) · [Stats and metrics](#observations) · [Traffic hold](#traffic-hold) · [Exec sessions](#exec-session) · [Health](#health)
 
 For guest commands and file transfers, use the [Proxy data endpoint](node-proxy.md#connect-a-client). For a deployment with a cluster Router, see its [supported inputs and routing rules](cluster.md#request-inputs).
 
@@ -65,7 +65,47 @@ curl --fail-with-body -X POST "${E2B_API_URL}/sandboxes/${SANDBOX_ID}/export" \
 
 If the paused runtime is still retiring, export briefly waits before publication and rechecks the source. Resume can interrupt this wait. If retirement remains pending after the retries, the node returns **503** without publishing or consuming the source.
 
-When export finishes on the current paused source with `keepSource:false`, the node accepts deletion of that sandbox. When `checkpointID` is supplied, success consumes only that checkpoint and preserves its parent, including a parent that has resumed. Combining `checkpointID` with `keepSource:true` returns **400**. See [export result formats](#export-results), [source retention and concurrent Resume](sandbox-lifecycle.md#export-source-retention) and the [response fields](sandbox-lifecycle.md#publication-and-migration).
+When ordinary export finishes on the current paused source with `keepSource:false`, the node accepts deletion of that sandbox. When `checkpointID` is supplied, success consumes only that checkpoint and preserves its parent, including a parent that has resumed. Combining `checkpointID` with `keepSource:true` returns **400**. See [export result formats](#export-results), [source retention and concurrent Resume](sandbox-lifecycle.md#export-source-retention) and the [response fields](sandbox-lifecycle.md#publication-and-migration).
+
+<a id="live-export"></a>
+### Start directly from a retained checkpoint
+
+Live Export lets a target read the frozen version on demand while receiving its own copy in the background. Signing a result uploads no new artifacts to shared storage. Use ordinary export if the source must be taken offline immediately after signing.
+
+Call `POST /sandboxes/{id}/pause` with `{"checkpoint":true}`. Get the `checkpointID` from the response or `GET /sandboxes/{id}/checkpoints`. All three commands share the frozen content, admission deadline and connection limit of that sandbox and checkpoint. The parent can resume independently.
+
+```sh
+node-ctl export-sandbox "$sid" --live --checkpoint "$cid" --ttl 30m --max-sessions 4 --json
+node-ctl export-sandbox "$sid" --live --checkpoint "$cid" --to-template --json
+node-ctl workspace export "$sid" --name project --live --checkpoint "$cid" --json
+```
+
+For a whole sandbox use `POST /sandboxes/{id}/export` with `{"checkpointID":"…","live":true,"keepSource":true,"ttl":"30m","maxSessions":4}`. Add `toTemplate:true` for a template. Live retains the checkpoint if `keepSource` is omitted and rejects explicit false with **400**. Send true explicitly so an older server ignoring `live` cannot consume the checkpoint. For a single disk use `POST /sandboxes/{id}/workspaces/export?name=project` with `{"checkpointID":"…","live":true}`. Verify `live:true`, `refs:true` and nonempty `liveRefs` before handing off `result`.
+
+| Result | How to consume it on the target |
+| --- | --- |
+| `kmt1.…` | Supply `token` to `POST /sandboxes/import`. Import saves a paused sandbox. First Connect contacts the source. Set `memory:false` to receive only the disk view. |
+| `<profile>-snp-L1.…` or `<profile>-sbx-L1.…` | Pass as `templateID` to Create. Each invocation creates an independent sandbox. |
+| `kwt1.…` | Use `disk.migrationToken` for a new disk or Attach to an empty slot. The destination name may differ. |
+
+Omit `ttl` initially for indefinite admission. On renewal, omitting it keeps the deadline. A positive Go duration in whole milliseconds can only extend it. Existing credentials keep their original deadline. Before first launch, repeat explicit Import for the same `sandboxID`, source and restore mode to refresh a credential. Signing consumes no slots. One connection covers the whole sandbox and its included disks. Separately imported disks each use one connection. Lower the per-checkpoint ceiling on first publication with `maxSessions`. Changing it during an active publication returns **409**. A full source rejects new connections with **503**.
+
+**Taking the source offline.** Start or attach every intended consumer. Withdraw with `node-ctl withdraw-live "$sid" --checkpoint "$cid"` or `DELETE /sandboxes/{id}/checkpoints/{checkpointID}/live`. Withdrawal and expiry stop new connections only. Check `liveLocalized:true` on each target's `GET /sandboxes/{id}`, then verify that `liveStarting` and `liveSessions` in the source checkpoint list are both zero. An absent field or zero sessions alone cannot establish completion. Ordinary remote parents still depend on their original storage. `liveState`, `liveExpiresAt` and `liveMaxSessions` describe publication state, finite expiry and the limit. Deleting an open checkpoint or its parent returns **409**. Deletion after withdrawal can mark a row `deleting` until the last reader releases it.
+
+**Deployment.** Install compatible V2 readers and Sandboxer on all targets first. Drain old Live dependencies before upgrading the reference format. Only standalone publishers need a listener. Use a controlled encrypted network and an `advertised_addr` reachable from targets. The outer handshake authenticates with APISecret and the inner protocol with the Manifest key. Conductor installs `sandbox-live-publish@.service` and runs an independent systemd instance per admitted connection. The outer timeout covers connection setup and handoff only. Both listening and ordinary V2 issuance are independently disabled by default.
+
+```yaml
+checkpoint:
+  migration_v2: true
+  live_listen:
+    enabled: true
+    addr: "0.0.0.0:19090"
+    advertised_addr: "node-a.internal:19090"
+    max_handshakes: 10
+    handshake_timeout: "5s"
+    max_sessions: 64
+    max_sessions_per_checkpoint: 10
+```
 
 <a id="workspace-api"></a>
 
