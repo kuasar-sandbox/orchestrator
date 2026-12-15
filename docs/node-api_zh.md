@@ -94,7 +94,7 @@ curl --fail-with-body -X POST "${E2B_API_URL}/sandboxes/${SANDBOX_ID}/export" \
 
 | 操作 | 方法与路径 | 请求与前置条件 | 成功响应与影响 |
 | --- | --- | --- | --- |
-| 导出 Workspace | `POST /sandboxes/{id}/workspaces/export` | 用一个 `name` 查询参数指定暂停沙箱中已启用的盘。请求体为 JSON 对象 `{}`。 | **200**，`result` 为 `kwt1.` 磁盘迁移令牌，同时返回完整引用报告（`refs:true`、`diskRefs`、`removedRefs`）。保留源沙箱及其 checkpoint。 |
+| 导出 Workspace | `POST /sandboxes/{id}/workspaces/export` | 用一个 `name` 查询参数选盘。传 `{}` 导出当前暂停来源的盘，或传 `{"checkpointID":"…"}` 按捕获时的名称只读导出保留版本中的盘。父沙箱恢复运行后仍可导出保留版本。 | **200**，`result` 为 `kwt1.` 磁盘迁移令牌，同时返回完整引用报告（`refs:true`、`diskRefs`、`removedRefs`）。保留源沙箱及其 checkpoint。 |
 
 以名为 `project` 的盘为例，先同步应用写入并暂停源沙箱，再发出导出请求。
 

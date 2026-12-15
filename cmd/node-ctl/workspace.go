@@ -28,11 +28,13 @@ func workspaceCmd(args []string) error {
 	socket := fs.String("socket", "", "control socket (or NODE_CTL_SOCKET)")
 	var name, tokenFile, diskFile string
 	var asJSON bool
+	var export api.WorkspaceExportOptions
 	timeout := 30 * time.Second
 	switch action {
 	case "list":
 		fs.BoolVar(&asJSON, "json", false, "print JSON")
 	case "export":
+		fs.StringVar(&export.CheckpointID, "checkpoint", "", "read a retained checkpoint without consuming it")
 		fs.StringVar(&name, "name", "", "workspace name")
 		fs.BoolVar(&asJSON, "json", false, "print JSON")
 		fs.DurationVar(&timeout, "timeout", 20*time.Minute, "maximum export request duration")
@@ -70,7 +72,7 @@ func workspaceCmd(args []string) error {
 	if action != "list" {
 		path += "/" + action + "?" + url.Values{"name": {name}}.Encode()
 		method = http.MethodPost
-		body = struct{}{}
+		body = export
 	}
 	if action == "attach" {
 		disk, err := workspaceDiskInput(diskFile, tokenFile)

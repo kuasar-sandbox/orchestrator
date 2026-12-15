@@ -219,7 +219,7 @@ func TestWorkspaceLiveRetryAndPrivacy(t *testing.T) {
 	if err := o.AttachWorkspace(ctx, sb.ID, key, "ordinary", []byte("{}")); !errors.Is(err, api.ErrNotFound) {
 		t.Fatal(err)
 	}
-	if _, err := o.ExportWorkspace(ctx, sb.ID, key, "project"); !errors.Is(err, api.ErrWorkspaceConflict) {
+	if _, err := o.ExportWorkspace(ctx, sb.ID, key, "project", api.WorkspaceExportOptions{}); !errors.Is(err, api.ErrWorkspaceConflict) {
 		t.Fatal(err)
 	}
 	if err := o.AttachWorkspace(ctx, sb.ID, key, "project", []byte("{}")); !errors.Is(err, api.ErrWorkspaceUnavailable) {

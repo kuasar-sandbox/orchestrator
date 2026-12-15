@@ -37,7 +37,7 @@ func testWorkspaceExportTokenAndReport(t *testing.T, mode string) {
 	report := artifact.DiskReport{Refs: true, DiskRefs: []string{disk.Base, disk.BaseFromRefs[0]}, RemovedRefs: []string{"file://old.overlay@digest:" + strings.Repeat("c", 64) + "@location:archive"}}
 	result := workspacedisk.Result{Disk: &disk, Report: &report}
 	file := installWorkspaceResult(t, o, result)
-	out, err := o.ExportWorkspace(t.Context(), sb.ID, apiKey, "project")
+	out, err := o.ExportWorkspace(t.Context(), sb.ID, apiKey, "project", api.WorkspaceExportOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -73,7 +73,7 @@ func testWorkspaceExportTokenAndReport(t *testing.T, mode string) {
 		if err := os.WriteFile(file, raw, 0600); err != nil {
 			t.Fatal(err)
 		}
-		if got, err := o.ExportWorkspace(t.Context(), sb.ID, apiKey, "project"); !errors.Is(err, api.ErrWorkspaceUnavailable) || got.Result != "" {
+		if got, err := o.ExportWorkspace(t.Context(), sb.ID, apiKey, "project", api.WorkspaceExportOptions{}); !errors.Is(err, api.ErrWorkspaceUnavailable) || got.Result != "" {
 			t.Fatalf("invalid report produced token: %+v, %v", got, err)
 		}
 	}
@@ -126,4 +126,43 @@ func installWorkspaceResult(t *testing.T, o *Orchestrator, result workspacedisk.
 	}
 	o.SetExecutables(configresolve.ExecutablesForNodeCtl(nodeCtl))
 	return file
+}
+
+func TestWorkspaceExportUsesRetainedPairAfterResume(t *testing.T) {
+	o, sb, key := runningWorkspaceFixture(t)
+	ctx := t.Context()
+	sb.State = types.StatePausing
+	if err := o.st.Put(ctx, sb); err != nil {
+		t.Fatal(err)
+	}
+	saved := types.ResumeSource{Kind: types.ResumeSourceSnapshot, Ref: "manifest://" + strings.Repeat("c", 64), SandboxRef: "manifest://" + strings.Repeat("d", 64)}
+	if ok, err := o.st.CommitPaused(ctx, sb.ID, sb.RunID, saved, "saved"); err != nil || !ok {
+		t.Fatalf("capture: %v %v", ok, err)
+	}
+	sb.State = types.StateRunning
+	if err := o.st.Put(ctx, sb); err != nil {
+		t.Fatal(err)
+	}
+	size := int64(8192)
+	disk := rtconfig.DiskV1{Kind: "disk", Version: 1, Size: &size, Base: "manifest://" + strings.Repeat("a", 64)}
+	file := installWorkspaceResult(t, o, workspacedisk.Result{Disk: &disk, Report: &artifact.DiskReport{Refs: true, DiskRefs: []string{disk.Base}, RemovedRefs: []string{}}})
+	for _, tc := range []struct {
+		key, id string
+		want    error
+	}{{"foreign", "saved", api.ErrNotFound}, {key, "unknown", api.ErrNotFound}, {key, "saved", nil}} {
+		if _, err := o.ExportWorkspace(ctx, sb.ID, tc.key, "historical", api.WorkspaceExportOptions{CheckpointID: tc.id}); !errors.Is(err, tc.want) {
+			t.Fatalf("checkpoint %q: %v", tc.id, err)
+		}
+	}
+	raw, err := os.ReadFile(file + ".request")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var req workspacedisk.Request
+	if err := json.Unmarshal(raw, &req); err != nil || req.Source != saved.SandboxRef || req.Name != "historical" {
+		t.Fatalf("request: %s %v", raw, err)
+	}
+	if row, err := o.st.Checkpoint(ctx, sb.ID, "saved"); err != nil || row == nil || row.Source != saved {
+		t.Fatalf("source consumed: %+v %v", row, err)
+	}
 }

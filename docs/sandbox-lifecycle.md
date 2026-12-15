@@ -335,7 +335,7 @@ same DiskV1/report to core; it does not parse a `sandbox-ctl export` envelope.
 source checkpoint. The [report consumption rules](#publication-and-migration)
 also apply to Workspace.
 
-Export captures the complete disk, including unmounted directories. A stays paused and can resume or be deleted after export. For memory pauses, the selected content comes from the paired disk artifact. After attach returns 204, a new access to B’s guest path can trigger the mount even if an earlier access started while the slot was empty. The guest mounts the filesystem on access and reports filesystem or subdirectory errors to the caller.
+Export captures the complete disk, including unmounted directories. By default A stays paused and can resume or be deleted after export. With `--checkpoint <id>`, the disk name and contents come from the retained version, even after A resumes. That version remains available for later exports. For memory pauses, the selected content comes from the paired disk artifact. After attach returns 204, a new access to B’s guest path can trigger the mount even if an earlier access started while the slot was empty. The guest mounts the filesystem on access and reports filesystem or subdirectory errors to the caller.
 
 Workspace export shares the node's publication destination with sandbox export:
 `checkpoint.remote.ref_location_parent` selects a named directory derived from

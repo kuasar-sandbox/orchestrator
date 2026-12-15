@@ -31,7 +31,7 @@ func (o *Orchestrator) workspaceOperation(ctx context.Context) (context.Context,
 	return child, func() { stop(); cancel(); finish() }, nil
 }
 
-func (o *Orchestrator) ExportWorkspace(ctx context.Context, id, apiKey, name string) (types.WorkspaceExportResult, error) {
+func (o *Orchestrator) ExportWorkspace(ctx context.Context, id, apiKey, name string, options api.WorkspaceExportOptions) (types.WorkspaceExportResult, error) {
 	ctx, finish, err := o.workspaceOperation(ctx)
 	if err != nil {
 		return types.WorkspaceExportResult{}, err
@@ -52,11 +52,28 @@ func (o *Orchestrator) ExportWorkspace(ctx context.Context, id, apiKey, name str
 	if !ownsSandbox(sb, apiKey) {
 		return types.WorkspaceExportResult{}, api.ErrNotFound
 	}
-	if !workspaceDeclared(sb, name) && (len(sb.WorkspacePlan) > 0 || sb.State != types.StatePaused) {
-		return types.WorkspaceExportResult{}, api.ErrNotFound
-	}
-	if sb.State != types.StatePaused {
-		return types.WorkspaceExportResult{}, api.ErrWorkspaceConflict
+	if options.CheckpointID != "" {
+		if sb.State == types.StateDeleting {
+			return types.WorkspaceExportResult{}, api.ErrWorkspaceConflict
+		}
+		selected, err := o.st.Checkpoint(guard, id, options.CheckpointID)
+		if err != nil {
+			return types.WorkspaceExportResult{}, err
+		}
+		if selected == nil {
+			return types.WorkspaceExportResult{}, api.ErrNotFound
+		}
+		// The storage helper selects the named disk from the captured E, even
+		// when the current instance has resumed or replaced its workspace plan.
+		sb = cloneSandbox(sb)
+		sb.ResumeSource = selected.Source
+	} else {
+		if !workspaceDeclared(sb, name) && (len(sb.WorkspacePlan) > 0 || sb.State != types.StatePaused) {
+			return types.WorkspaceExportResult{}, api.ErrNotFound
+		}
+		if sb.State != types.StatePaused {
+			return types.WorkspaceExportResult{}, api.ErrWorkspaceConflict
+		}
 	}
 	result, err := o.workspaceArchiveOperation(guard, sb, "export", name)
 	if err != nil {

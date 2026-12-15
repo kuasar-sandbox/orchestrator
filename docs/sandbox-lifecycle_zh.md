@@ -329,7 +329,7 @@ runtime 严格完成 readiness wire→(e2b)直接 `POST /init` 置 env/默认用
 |---|---|
 | 查看设备 | `node-ctl workspace list B --json` |
 | 向运行中沙箱的空盘位接盘 | `node-ctl workspace attach B --name project` 使用默认盘。可用 `--disk-spec FILE` 指定磁盘，或用 `--token-file FILE` 读取迁移 token。 |
-| 从已暂停的沙箱导出具名盘 | `node-ctl workspace export A --name project` 输出一行 token。加 `--json` 返回完整的 API 结果。 |
+| 从已暂停的沙箱导出具名盘 | `node-ctl workspace export A --name project` 输出一行 token。加 `--json` 返回完整的 API 结果。加 `--checkpoint <id>` 按捕获时的盘名和内容导出保留版本，A 恢复运行后仍可使用，且不会消费该版本。 |
 
 命令使用沙箱所有者的 `E2B_API_KEY`。A 同步应用写入并暂停后，可通过标准输入将盘交给 B：
 
