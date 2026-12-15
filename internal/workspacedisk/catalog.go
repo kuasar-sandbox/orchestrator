@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
+	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
 	"github.com/kuasar-sandbox/orchestrator/internal/workspace"
 	"github.com/kuasar-sandbox/sandboxer/pkg/artifact"
 	rtconfig "github.com/kuasar-sandbox/sandboxer/pkg/config"
@@ -52,8 +53,8 @@ func (a *workspaceArchive) catalog(ctx context.Context, snapshot bool) (*Catalog
 
 // VerifyCatalog uses only the selected immutable E and its metadata. A V2
 // credential must not add, hide, resize or reassign a captured device.
-func VerifyCatalog(ctx context.Context, storage *artifact.ProcessStorage, cfg *rtconfig.PortableSandboxConfig, dir string, loc rtconfig.RefLocations, parent string, want []workspace.FrozenStatus) error {
-	a := workspaceArchive{storage: storage, config: cfg, dir: dir, locations: loc, parent: parent}
+func VerifyCatalog(ctx context.Context, storage *artifact.ProcessStorage, root fetch.Stream, cfg *rtconfig.PortableSandboxConfig, dir string, loc rtconfig.RefLocations, parent string, want []workspace.FrozenStatus) error {
+	a := workspaceArchive{storage: storage, root: root, config: cfg, dir: dir, locations: loc, parent: parent}
 	c, err := a.catalog(ctx, false)
 	if err != nil {
 		return err

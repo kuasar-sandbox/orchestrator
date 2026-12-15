@@ -291,7 +291,7 @@ func Prepare(ctx context.Context, spec configsock.ArtifactPrepareSpec) (*Result,
 		sourceStorage := view.Borrow()
 		sandboxCfg, imageConfig, inspectErr := inspectSandboxSource(
 			ctx, selectedSandbox, spec.RelativeDir, sourceStorage, pathLocations,
-			spec.ReadSourceImageConfig, addLocation,
+			spec.ReadSourceImageConfig, addLocation, spec.RefLocationParent, spec.FrozenStatus,
 		)
 		closeErr = sourceStorage.Close()
 		if inspectErr != nil || closeErr != nil {
@@ -335,7 +335,7 @@ func Prepare(ctx context.Context, spec configsock.ArtifactPrepareSpec) (*Result,
 		storage := view.Borrow()
 		sandboxCfg, imageConfig, readErr := inspectSandboxSource(
 			ctx, spec.RootRef, spec.RelativeDir, storage, pathLocations,
-			spec.ReadSourceImageConfig, addLocation,
+			spec.ReadSourceImageConfig, addLocation, spec.RefLocationParent, spec.FrozenStatus,
 		)
 		closeErr := storage.Close()
 		if readErr != nil || closeErr != nil {
@@ -359,11 +359,6 @@ func Prepare(ctx context.Context, spec configsock.ArtifactPrepareSpec) (*Result,
 		}
 		refs = append(refs, spec.RootRef)
 		refs = append(refs, portableArtifactRefs(sandboxCfg)...)
-	}
-	if spec.FrozenStatus != nil {
-		if err := workspacedisk.VerifyCatalog(ctx, view, sourceSandboxConfig, spec.RelativeDir, pathLocations, spec.RefLocationParent, *spec.FrozenStatus); err != nil {
-			return nil, err
-		}
 	}
 	if len(spec.LiveRefs) != 0 {
 		var served []string
@@ -552,6 +547,7 @@ func inspectSandboxSource(
 	locations rtconfig.RefLocations,
 	loadImageConfig bool,
 	addLocation func(string, string) error,
+	parent string, frozen *[]workspace.FrozenStatus,
 ) (*rtconfig.PortableSandboxConfig, []byte, error) {
 	if storage == nil {
 		return nil, nil, errors.New("task artifact prepare: initialize referenced Sandbox reader")
@@ -568,6 +564,12 @@ func inspectSandboxSource(
 	imageConfig := append([]byte(nil), root.ImageConfig...)
 	if err == nil && addLocation != nil {
 		err = addSourceImageRefLocation(portable, addLocation)
+	}
+	// A portable disk may refer to a manifest private to the selected E's
+	// Bundle. Keep both its scoped reader and its relative directory alive.
+	if err == nil && frozen != nil {
+		err = workspacedisk.VerifyCatalog(ctx, storage, stream, portable,
+			sourceRelativeDir(raw, relativeDir, locations), locations, parent, *frozen)
 	}
 	if err == nil && loadImageConfig {
 		var scoped fetch.Fetcher

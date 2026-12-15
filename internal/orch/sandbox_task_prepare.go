@@ -386,6 +386,13 @@ func (o *Orchestrator) launchArtifactSandbox(ctx context.Context, attempt *launc
 		return launchFailed("config_write", err)
 	}
 	final := o.sandboxFinalLaunchSpec(sb, tmpl, preparation.Spec, templateLocations)
+	// A saved empty slot has no Live refs until BindDisk, after the VM is
+	// ready. Preserve the tenant's receiver even for an ordinary root.
+	if sb.Import != nil && slices.ContainsFunc(binds, func(slot workspace.Prepared) bool {
+		return slices.ContainsFunc(sb.Import.Disks, func(d types.LiveDiskBinding) bool { return d.Name == slot.Name })
+	}) {
+		final.Args = append(final.Args, "--live-prestarted")
+	}
 	attempt.PublishFinalSpec(final)
 	finalPublished = true
 	o.logLaunchPhase(attempt, sb, "host_resource_network_prepare_duration", time.Since(hostPrepareStarted))

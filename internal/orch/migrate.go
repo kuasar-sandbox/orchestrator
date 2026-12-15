@@ -141,7 +141,12 @@ func (o *Orchestrator) ExportSandbox(ctx context.Context, apiKey, sid string, to
 			unlock()
 			return types.ExportResult{}, fmt.Errorf("export-sandbox: sandbox profile %q does not match template profile %q", sb.Profile, tmpl.Profile)
 		}
-		if !types.IsPortableRef(savedSource.Ref) {
+		if strings.HasPrefix(savedSource.Ref, "live://") {
+			if err := o.prepareLiveExportGrant(guardCtx, sb, savedSource); err != nil {
+				unlock()
+				return types.ExportResult{}, err
+			}
+		} else if !types.IsPortableRef(savedSource.Ref) {
 			if _, err := o.ownedLocalArtifactDir(sb, savedSource); err != nil {
 				unlock()
 				return types.ExportResult{}, err

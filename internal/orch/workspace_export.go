@@ -77,6 +77,9 @@ func (o *Orchestrator) ExportWorkspace(ctx context.Context, id, apiKey, name str
 		}
 	}
 	if sb.Import.HasLive() && strings.HasPrefix(sb.ResumeSource.Ref, "live://") {
+		if err := o.prepareLiveExportGrant(guard, sb, sb.ResumeSource); err != nil {
+			return types.WorkspaceExportResult{}, err
+		}
 		if err := o.receiveLive(guard, sb, types.TemplateID{}); err != nil {
 			return types.WorkspaceExportResult{}, err
 		}
@@ -151,6 +154,11 @@ func (o *Orchestrator) callWorkspaceStorage(ctx context.Context, key string, req
 	cmd.Stdin = bytes.NewReader(raw)
 	cmd.Stdout = output
 	cmd.Stderr = stderr
+	if req.Operation == "live-receive" {
+		// An independent holder inherits stderr. An os/exec copy pipe would
+		// keep Run waiting for the full transfer and trip WaitDelay.
+		cmd.Stderr = os.Stderr
+	}
 	if err := cmd.Run(); err != nil || output.truncated || ctx.Err() != nil {
 		o.log.Warn("workspace storage helper result unavailable", "err", err, "context_err", ctx.Err(), "stderr", stderr.String(), "output_truncated", output.truncated)
 		if ctx.Err() != nil {

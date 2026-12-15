@@ -22,6 +22,8 @@ import (
 	"github.com/kuasar-sandbox/orchestrator/internal/api"
 	"github.com/kuasar-sandbox/orchestrator/internal/config"
 	"github.com/kuasar-sandbox/orchestrator/internal/configresolve"
+	"github.com/kuasar-sandbox/orchestrator/internal/livesource"
+	"github.com/kuasar-sandbox/orchestrator/internal/nodepath"
 	"github.com/kuasar-sandbox/orchestrator/internal/sandboxcfg"
 	"github.com/kuasar-sandbox/orchestrator/internal/types"
 	"github.com/kuasar-sandbox/sandboxer/pkg/artifact"
@@ -687,4 +689,52 @@ func TestSourceOperationInvalidExportOwnerRejectedBeforePublisher(t *testing.T) 
 			}
 		})
 	}
+}
+
+func TestSourceOperationLiveExportBeforeFirstLaunch(t *testing.T) {
+	f := newSandboxFinalizerFixture(t, "source-not-started")
+	sb := cloneSandbox(f.sb)
+	sb.ID = "unstarted-import"
+	sb.BaseDir = nodepath.SandboxBaseDir(f.o.cfg.Paths.BaseRoot, sb.ID)
+	sb.ResumeSource = types.ResumeSource{Kind: types.ResumeSourceSandbox, Ref: "live://" + strings.Repeat("a", 42) + "A"}
+	sb.Import = &types.ImportState{Root: &livesource.Source{}, Original: sb.ResumeSource}
+	unlock := f.o.lifecycle.Lock(sb.ID)
+	ctx, release, err := f.o.trySourceOperation(t.Context(), sb)
+	if err != nil {
+		unlock()
+		t.Fatal(err)
+	}
+	defer release()
+	if sourceGrant(ctx).file != nil {
+		unlock()
+		t.Fatal("read-only admission created an unstarted receiver")
+	}
+	other := sb.ResumeSource
+	other.Ref = "live://" + strings.Repeat("b", 42) + "A"
+	if err := f.o.prepareLiveExportGrant(ctx, sb, other); err == nil {
+		unlock()
+		t.Fatal("accepted a different root")
+	}
+	if _, err := os.Stat(sb.BaseDir); !os.IsNotExist(err) {
+		unlock()
+		t.Fatal("created a directory for the rejected version")
+	}
+	err = f.o.prepareLiveExportGrant(ctx, sb, sb.ResumeSource)
+	unlock()
+	if err != nil || sourceGrant(ctx).file == nil {
+		t.Fatalf("missing receiver directory grant: %v", err)
+	}
+	_, finish, err := retainSourceOperation(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer finish()
+	release()
+	assertSourceOperationBusy(t, f.o, sb)
+	finish()
+	_, closeNext, err := sourceOperationTry(f.o, sb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	closeNext()
 }

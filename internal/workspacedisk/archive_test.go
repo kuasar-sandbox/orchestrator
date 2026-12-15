@@ -80,6 +80,24 @@ func testWorkspaceSavedDiskHandoff(t *testing.T, mode string) {
 		ref = (manifest.Ref{Scheme: manifest.RefSchemeFile, Path: selected.Path + ".bundle", DigestScheme: "manifest", Digest: selected.Path}).String()
 	}
 	req := Request{Operation: "list", Source: ref, SourceDir: source, ManifestConfig: configPath, RefLocationParent: "file://" + filepath.Join(dir, "node-a"), Publication: "sandbox-a"}
+	t.Run("verify accepted catalog within selected carrier", func(t *testing.T) {
+		a, err := openArchive(ctx, req, key)
+		requireWorkspaceIO(t, err)
+		defer a.close()
+		c, err := a.catalog(ctx, false)
+		requireWorkspaceIO(t, err)
+		if len(c.Status) != 2 || c.Status[0].SizeBytes == nil || *c.Status[0].SizeBytes != int64(len(data)) {
+			t.Fatalf("unexpected catalog: %+v", c.Status)
+		}
+		verify := func() error {
+			return VerifyCatalog(ctx, a.storage, a.root, a.config, a.dir, a.locations, a.parent, c.Status)
+		}
+		requireWorkspaceIO(t, verify())
+		*c.Status[0].SizeBytes += 4096
+		if err := verify(); err == nil {
+			t.Fatal("accepted capacity different from E")
+		}
+	})
 	t.Run("ordinary disk without a Workspace view", func(t *testing.T) {
 		ordinaryConfig := cfg
 		ordinaryConfig.Metadata = nil

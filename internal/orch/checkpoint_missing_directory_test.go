@@ -9,6 +9,8 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
+	"github.com/kuasar-sandbox/orchestrator/internal/livesource"
 	"github.com/kuasar-sandbox/orchestrator/internal/nodepath"
 	"github.com/kuasar-sandbox/orchestrator/internal/types"
 )
@@ -93,5 +95,33 @@ func TestCheckpointInspectionDoesNotSuppressDirectoryIOError(t *testing.T) {
 	}
 	if _, err := f.o.inspectOrCleanupCheckpoint(context.Background(), f.sb, true); !errors.Is(err, syscall.ENOTDIR) {
 		t.Fatalf("invalid directory was accepted as empty: %v", err)
+	}
+}
+
+func TestLiveImportCleanupLeavesReceivingGraphIntact(t *testing.T) {
+	ctx := t.Context()
+	f := newDiskCheckpointFixture(t, "live-cleanup")
+	sb := f.sb
+	sb.State = types.StatePaused
+	sb.ResumeSource = types.ResumeSource{Kind: types.ResumeSourceSandbox, Ref: manifest.NewLiveObjectRef([32]byte{8}).String()}
+	sb.Import = &types.ImportState{Imported: true, Root: &livesource.Source{}, Original: sb.ResumeSource}
+	if err := f.o.st.Put(ctx, sb); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.o.st.SaveImport(ctx, sb); err != nil {
+		t.Fatal(err)
+	}
+	checkpointCleanupTool(t, f.o, "echo should not try to open an unstarted Live root >&2\nexit 93\n")
+	path := filepath.Join(sb.BaseDir, "checkpoint", "receiver")
+	if err := os.WriteFile(path, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, inspect := range []bool{true, false} {
+		if refs, err := f.o.inspectOrCleanupCheckpoint(ctx, sb, inspect); err != nil || len(refs) != 0 {
+			t.Fatal(refs, err)
+		}
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != "keep" {
+		t.Fatal("receiver data changed", err)
 	}
 }
