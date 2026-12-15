@@ -22,6 +22,7 @@ import (
 	"github.com/kuasar-sandbox/orchestrator/internal/manifestkey"
 	"github.com/kuasar-sandbox/orchestrator/internal/sandboxcfg"
 	"github.com/kuasar-sandbox/orchestrator/internal/types"
+	"github.com/kuasar-sandbox/orchestrator/internal/workspace"
 )
 
 const (
@@ -65,9 +66,10 @@ type KeyMaterial struct {
 	ManifestKey string
 }
 
-// MigrationTokenPayloadV1 is the complete kmt1 plaintext contract.
+// MigrationTokenPayloadV1 is the shared kmt1 plaintext envelope. Version selects the admission rules.
 type MigrationTokenPayloadV1 struct {
-	Version uint16 `json:"v"`
+	Version         uint16                   `json:"v"`
+	WorkspaceStatus []workspace.FrozenStatus `json:"workspaceStatus,omitempty"`
 
 	NodeSandboxID string `json:"nodeSandboxID"`
 	StableID      string `json:"stableID"`
@@ -167,7 +169,7 @@ func sealEnvelope(random io.Reader, prefix string, key, plaintext, aad []byte) (
 	return token, nil
 }
 
-// Open authenticates and decrypts token, strictly parses and validates its V1
+// Open authenticates and decrypts token, strictly parses and validates its
 // payload, and verifies both tenant fingerprints against material.
 func Open(material KeyMaterial, token string) (MigrationTokenPayloadV1, error) {
 	return OpenContext(context.Background(), material, token)
@@ -257,8 +259,11 @@ func validatePayload(payload MigrationTokenPayloadV1) error {
 	if err := types.ValidateIdleTimeout(payload.IdleTimeout); err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidPayload, err)
 	}
-	if payload.Version != 1 {
+	if payload.Version != 1 && payload.Version != 2 {
 		return invalidPayload("version")
+	}
+	if payload.WorkspaceStatus != nil && (payload.Version != 2 || workspace.ValidateFrozen(payload.WorkspaceStatus) != nil) {
+		return invalidPayload("workspace status")
 	}
 	if !types.ValidLocalSandboxID(payload.NodeSandboxID) {
 		return invalidPayload("node sandbox ID")
@@ -283,6 +288,12 @@ func validatePayload(payload MigrationTokenPayloadV1) error {
 	}
 	if !validResumeSource(types.ResumeSource{Kind: payload.ResumeSourceKind, Ref: payload.ResumeSourceRef, SandboxRef: payload.ResumeSandboxRef}) {
 		return invalidPayload("resume source")
+	}
+	if payload.Version == 2 && payload.ResumeSourceKind == types.ResumeSourceSnapshot {
+		root, err := types.ParsePortableRef(payload.ResumeSourceRef)
+		if err != nil || root.Runtime.IsZero() || root.Runtime.Digest != payload.RuntimeDigest {
+			return invalidPayload("snapshot runtime declaration")
+		}
 	}
 	if payload.CreatedUnix <= 0 || payload.DeadlineUnix < 0 {
 		return invalidPayload("timestamp")
@@ -400,6 +411,9 @@ func validResumeSource(source types.ResumeSource) bool {
 		return false
 	}
 	ref, err := types.ParsePortableRef(source.Ref)
+	if err == nil && source.Kind != types.ResumeSourceSnapshot && !ref.Runtime.IsZero() {
+		return false
+	}
 	if err != nil || ref.Scheme != "file" {
 		return err == nil
 	}

@@ -6,6 +6,8 @@ import (
 	"io"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/kuasar-sandbox/orchestrator/internal/strictjson"
 )
 
 var requiredPayloadFields = map[string]struct{}{
@@ -88,6 +90,11 @@ func decodePayloadField(payload *MigrationTokenPayloadV1, field string, raw json
 	switch field {
 	case "v":
 		return decodeStrict(raw, &payload.Version)
+	case "workspaceStatus":
+		if strictjson.Decode(raw, &payload.WorkspaceStatus) != nil {
+			return ErrMalformedToken
+		}
+		return nil
 	case "nodeSandboxID":
 		return decodeStrict(raw, &payload.NodeSandboxID)
 	case "stableID":

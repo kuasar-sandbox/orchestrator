@@ -414,3 +414,24 @@ func AdditionalDevices(disks []string, captured []Entry, choices []Prepared) ([]
 	}
 	return added, nil
 }
+
+// FrozenStatus is the public workspace view of an immutable checkpoint.
+// Writeable choices, secrets and host locations never cross this boundary.
+type FrozenStatus struct {
+	Name      string  `json:"name"`
+	Mounts    []Mount `json:"mounts,omitempty"`
+	State     string  `json:"state"`
+	SizeBytes *int64  `json:"sizeBytes,omitempty"`
+}
+
+func ValidateFrozen(status []FrozenStatus) error {
+	entries := make([]Entry, len(status))
+	for i, d := range status {
+		if d.State != "attached" && d.State != "unattached" || d.SizeBytes != nil && *d.SizeBytes <= 0 {
+			return fmt.Errorf("workspace: invalid frozen state at index %d", i)
+		}
+		entries[i] = Entry{Name: d.Name, Mounts: slices.Clone(d.Mounts)}
+	}
+	_, err := validateEntries(entries, true)
+	return err
+}
