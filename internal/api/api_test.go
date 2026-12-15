@@ -797,6 +797,44 @@ func TestPauseRequestPolicyAndStatus(t *testing.T) {
 	}
 }
 
+func TestE2BPauseAndConnectErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name, action string
+		err          error
+		status       int
+		message      string
+	}{
+		{"paused", "pause", ErrAlreadyPaused, http.StatusConflict, "already paused"},
+		{"missing", "connect", ErrNotFound, http.StatusNotFound, "not found"},
+		{"starting", "pause", ErrSandboxStarting, http.StatusConflict, "sandbox starting"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := fmt.Errorf("private details: %w", tc.err)
+			var core Core
+			if tc.action == "pause" {
+				core = &checkpointCoreStub{pause: func(context.Context, string, string, sandboxcfg.CaptureRequest) error {
+					return err
+				}}
+			} else {
+				core = &migrationCoreStub{connect: func(context.Context, string, string, string, ConnectOptions) (*types.Sandbox, error) {
+					return nil, err
+				}}
+			}
+			h, key := newMigrationTestHandler(t, core)
+			res := migrationRequest(t, h, key, http.MethodPost, "/sandboxes/sid/"+tc.action, strings.NewReader("{}"), nil)
+			var body map[string]any
+			want := map[string]any{"message": tc.message}
+			if tc.err != ErrSandboxStarting {
+				want["code"] = float64(tc.status)
+			}
+			if res.Code != tc.status || res.Header().Get("Content-Type") != "application/json" ||
+				json.Unmarshal(res.Body.Bytes(), &body) != nil || !reflect.DeepEqual(body, want) {
+				t.Fatalf("response = %d %s, want %d %v", res.Code, res.Body.String(), tc.status, want)
+			}
+		})
+	}
+}
+
 func TestPauseCheckpointHeaderOverlaysBodyPerField(t *testing.T) {
 	headers := http.Header{}
 	headers.Set(checkpointHeader, `{"merge_ref":false,"drop_caches":null}`)

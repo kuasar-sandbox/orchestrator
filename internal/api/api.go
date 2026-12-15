@@ -763,6 +763,8 @@ func (a *API) connect(w http.ResponseWriter, r *http.Request) {
 			a.failMigrate(w, err) // surface the concrete import error (runtime mismatch, wrong tenant, …)
 		} else if errors.Is(err, ErrResourceUnavailable) {
 			writeE2BError(w, http.StatusServiceUnavailable, ErrResourceUnavailable.Error())
+		} else if errors.Is(err, ErrNotFound) {
+			writeE2BError(w, http.StatusNotFound, "not found")
 		} else {
 			a.fail(w, err)
 		}
@@ -891,10 +893,12 @@ func (a *API) pause(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, err.Error())
 	case errors.Is(err, ErrCheckpointLimit):
 		writeErr(w, http.StatusConflict, err.Error())
-	case errors.Is(err, ErrAlreadyPaused):
-		w.WriteHeader(409)
 	case errors.Is(err, ErrSandboxStarting):
 		writeErr(w, http.StatusConflict, ErrSandboxStarting.Error())
+	case errors.Is(err, ErrAlreadyPaused):
+		// E2B Python 2.7 treats every decoded Pause 409 as success.
+		// Reserve this response shape for a genuinely paused sandbox.
+		writeE2BError(w, http.StatusConflict, ErrAlreadyPaused.Error())
 	case err != nil:
 		a.fail(w, err)
 	default:
