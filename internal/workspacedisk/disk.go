@@ -13,6 +13,7 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
 	"github.com/kuasar-sandbox/orchestrator/internal/difftemplate"
+	"github.com/kuasar-sandbox/orchestrator/internal/livesource"
 	"github.com/kuasar-sandbox/orchestrator/internal/manifestkey"
 	"github.com/kuasar-sandbox/orchestrator/internal/migrationtoken"
 	"github.com/kuasar-sandbox/orchestrator/internal/reflocation"
@@ -28,6 +29,8 @@ var (
 )
 
 type Options struct {
+	// LiveSource is supplied only by node paths that can transfer a session.
+	LiveSource                                         **livesource.Source
 	APISecret, ManifestKey                             string
 	ManifestConfig, RefLocationParent, DefaultTemplate string
 }
@@ -117,7 +120,14 @@ func PlanContext(ctx context.Context, input json.RawMessage, o Options) (rtconfi
 			return disk, nil, false, ErrSelection
 		}
 		var err error
-		disk, err = migrationtoken.OpenWorkspaceContext(ctx, migrationtoken.KeyMaterial{APISecret: o.APISecret, ManifestKey: o.ManifestKey}, token)
+		var source *livesource.Source
+		disk, source, err = migrationtoken.OpenAnyWorkspace(ctx, migrationtoken.KeyMaterial{APISecret: o.APISecret, ManifestKey: o.ManifestKey}, token)
+		if source != nil && o.LiveSource == nil {
+			return disk, nil, false, ErrSelection
+		}
+		if o.LiveSource != nil {
+			*o.LiveSource = source
+		}
 		if err != nil {
 			return disk, nil, false, ErrUnauthorized
 		}
@@ -162,7 +172,7 @@ func PlanContext(ctx context.Context, input json.RawMessage, o Options) (rtconfi
 			continue
 		}
 		r, _ := manifest.ParseBaseRef(raw)
-		if r.Scheme == manifest.RefSchemeFile && (r.Location == "" || r.DigestScheme != "manifest") {
+		if r.Scheme == manifest.RefSchemeLive || r.Scheme == manifest.RefSchemeFile && (r.Location == "" || r.DigestScheme != "manifest") {
 			return disk, nil, false, ErrUnauthorized
 		}
 	}
@@ -170,6 +180,10 @@ func PlanContext(ctx context.Context, input json.RawMessage, o Options) (rtconfi
 }
 
 func OpenLayer(ctx context.Context, s *artifact.ProcessStorage, r manifest.Ref, dir string, loc rtconfig.RefLocations) (fetch.Stream, error) {
+	if r.Scheme == manifest.RefSchemeLive {
+		stream, _, err := s.OpenLive(ctx, r)
+		return stream, err
+	}
 	if r.Scheme == manifest.RefSchemeManifest {
 		if s.Fetcher() == nil {
 			return nil, errors.New("manifest storage is not configured")
@@ -198,7 +212,7 @@ func AuthorizeLayers(ctx context.Context, disk rtconfig.DiskV1, locations rtconf
 	defer st.Close()
 	for _, raw := range append([]string{disk.Base}, disk.BaseFromRefs...) {
 		r, _ := manifest.ParseBaseRef(raw)
-		if r.Scheme == manifest.RefSchemeFile && (r.Location == "" || r.DigestScheme != "manifest") {
+		if r.Scheme == manifest.RefSchemeLive || r.Scheme == manifest.RefSchemeFile && (r.Location == "" || r.DigestScheme != "manifest") {
 			return ErrUnauthorized
 		}
 		layer, err := OpenLayer(ctx, st, r, "", locations)

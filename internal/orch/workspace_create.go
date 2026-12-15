@@ -7,6 +7,7 @@ import (
 	"slices"
 
 	"github.com/kuasar-sandbox/orchestrator/internal/api"
+	"github.com/kuasar-sandbox/orchestrator/internal/livesource"
 	"github.com/kuasar-sandbox/orchestrator/internal/sandboxcfg"
 	"github.com/kuasar-sandbox/orchestrator/internal/types"
 	"github.com/kuasar-sandbox/orchestrator/internal/workspace"
@@ -32,6 +33,9 @@ func (o *Orchestrator) prepareBuildWorkspaces(ctx context.Context, b *types.Buil
 	if err := o.prepareCreateWorkspaces(ctx, sb, entries, false); err != nil {
 		return err
 	}
+	if sb.Import.HasLive() {
+		return api.ErrBadRequest
+	}
 	b.WorkspacePlan = sb.WorkspacePlan
 	return nil
 }
@@ -56,7 +60,10 @@ func (o *Orchestrator) prepareCreateWorkspaces(ctx context.Context, sb *types.Sa
 	for _, e := range entries {
 		p := workspace.Prepared{Name: e.Name, Mounts: e.Mounts, Slot: e.Slot}
 		if e.Disk != nil {
-			d, l, check, err := workspacedisk.PlanContext(ctx, e.Disk, o.workspaceDiskOptions(sb))
+			opts := o.workspaceDiskOptions(sb)
+			var source *livesource.Source
+			opts.LiveSource = &source
+			d, l, check, err := workspacedisk.PlanContext(ctx, e.Disk, opts)
 			if errors.Is(err, workspacedisk.ErrDefaultNeedsSlot) {
 				p.DefaultFromSlot = true
 				sb.WorkspacePlan = append(sb.WorkspacePlan, p)
@@ -71,6 +78,17 @@ func (o *Orchestrator) prepareCreateWorkspaces(ctx context.Context, sb *types.Sa
 			p.AuthorizeLayers = check
 			if err != nil {
 				return err
+			}
+			if source != nil {
+				binding, err := newLiveDisk(e.Name, d, *source, l)
+				if err != nil {
+					return err
+				}
+				if sb.Import == nil {
+					sb.Import = &types.ImportState{}
+				}
+				sb.Import.Disks = append(sb.Import.Disks, binding)
+				d = scopedLiveDisk(binding)
 			}
 			p.Disk = &d
 			p.RefLocations = l

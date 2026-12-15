@@ -1,0 +1,140 @@
+package orch
+
+import (
+	"context"
+	"errors"
+	"os"
+	"slices"
+	"time"
+
+	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
+	"github.com/kuasar-sandbox/orchestrator/internal/api"
+	"github.com/kuasar-sandbox/orchestrator/internal/livesource"
+	"github.com/kuasar-sandbox/orchestrator/internal/types"
+	"github.com/kuasar-sandbox/orchestrator/internal/workspace"
+	rtconfig "github.com/kuasar-sandbox/sandboxer/pkg/config"
+	"github.com/kuasar-sandbox/sandboxer/pkg/ctl"
+)
+
+// Each selected disk has a receiver-local name. The authenticated graph stays
+// unmodified so the entire source response can be checked before handing off.
+func newLiveDisk(name string, d rtconfig.DiskV1, src livesource.Source, loc rtconfig.RefLocations) (types.LiveDiskBinding, error) {
+	if src.Expired(time.Now().UnixMilli()) {
+		return types.LiveDiskBinding{}, api.ErrWorkspaceConflict
+	}
+	return types.LiveDiskBinding{Name: name, Alias: "d" + ctl.NewBindAttemptID(), Disk: d, Source: src, Locations: loc}, nil
+}
+func scopedLiveDisk(b types.LiveDiskBinding) rtconfig.DiskV1 {
+	d := b.Disk
+	scope := func(raw string) string {
+		r, err := manifest.ParseBaseRef(raw)
+		if err != nil || r.Scheme != manifest.RefSchemeLive {
+			return raw
+		}
+		r.Source = b.Alias
+		return r.String()
+	}
+	d.Base = scope(d.Base)
+	d.BaseFromRefs = slices.Clone(d.BaseFromRefs)
+	for i, raw := range d.BaseFromRefs {
+		d.BaseFromRefs[i] = scope(raw)
+	}
+	return d
+}
+func liveBindRequest(b types.LiveDiskBinding) ctl.BindDiskRequest {
+	return ctl.BindDiskRequest{SlotName: b.Name, Disk: scopedLiveDisk(b), RefLocations: b.Locations, ExpectedRunID: b.Run, AttemptID: b.Attempt, LiveFrom: []ctl.LiveBindSource{{Source: b.Alias, FDIndex: new(uint32)}}}
+}
+
+func (o *Orchestrator) saveLiveDisks(ctx context.Context, sb *types.Sandbox) error {
+	if err := o.st.SaveImport(ctx, sb); err != nil {
+		return err
+	}
+	o.cache(sb)
+	return nil
+}
+
+// Caller holds the lifecycle lock. An acknowledgement timeout does not imply
+// rollback. Only the same owner can confirm commit or fence a late transfer.
+func (o *Orchestrator) reconcileLiveDisks(ctx context.Context, sb *types.Sandbox) error {
+	if sb.Import == nil {
+		return nil
+	}
+	for i := len(sb.Import.Disks) - 1; i >= 0; i-- {
+		d := sb.Import.Disks[i]
+		if !d.Pending {
+			continue
+		}
+		if d.Run != sb.RunID || sb.State != types.StateRunning {
+			return api.ErrWorkspaceConflict
+		}
+		probe, cancel := context.WithTimeout(ctx, time.Second)
+		err := ctl.ReconcileLiveDisk(probe, o.diskSocket(sb), liveBindRequest(d))
+		cancel()
+		switch {
+		case err == nil:
+			sb.Import.Disks[i].Pending = false
+		case errors.Is(err, ctl.ErrDiskNotFound):
+			sb.Import.Disks = slices.Delete(sb.Import.Disks, i, i+1)
+		default:
+			return api.ErrWorkspaceUnavailable
+		}
+		if err = o.saveLiveDisks(ctx, sb); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (o *Orchestrator) attachLive(ctx context.Context, sb *types.Sandbox, entry workspace.Prepared, d rtconfig.DiskV1, src livesource.Source, loc rtconfig.RefLocations) error {
+	if sb.Import != nil {
+		for _, saved := range sb.Import.Disks {
+			if saved.Name != entry.Name {
+				continue
+			}
+			if saved.Attempt == "" || saved.Source.ExportID != src.ExportID || saved.Source.DiskName != src.DiskName || saved.Disk.Identity() != d.Identity() {
+				return api.ErrWorkspaceConflict
+			}
+			return o.drainWorkspace(ctx, sb, entry)
+		}
+	}
+	b, err := newLiveDisk(entry.Name, d, src, loc)
+	if err != nil {
+		return err
+	}
+	b.Attempt, b.Run, b.Pending = ctl.NewBindAttemptID(), sb.RunID, true
+	conn, report, err := o.dialLive(ctx, sb, liveInput{source: src, view: "workspace", disk: &b})
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if err = checkLiveDisk(report, &b); err != nil {
+		return err
+	}
+	file, err := conn.File()
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	if sb.Import == nil {
+		sb.Import = &types.ImportState{EverRan: true}
+	}
+	index := len(sb.Import.Disks)
+	sb.Import.Disks = append(sb.Import.Disks, b)
+	if err = o.saveLiveDisks(ctx, sb); err != nil {
+		return err
+	}
+	if err = ctl.BindDiskWithFiles(ctx, o.diskSocket(sb), liveBindRequest(b), []*os.File{file}); err != nil {
+		if e := o.reconcileLiveDisks(ctx, sb); e != nil {
+			return e
+		}
+		if len(sb.Import.Disks) == index {
+			return err
+		}
+	} else {
+		sb.Import.Disks[index].Pending = false
+		if err = o.saveLiveDisks(ctx, sb); err != nil {
+			return err
+		}
+	}
+	return o.drainWorkspace(ctx, sb, entry)
+}

@@ -23,6 +23,7 @@ type LiveDiskBinding struct {
 	Name, Alias  string
 	Source       livesource.Source
 	Disk         rtconfig.DiskV1
+	Locations    rtconfig.RefLocations
 	Attempt, Run string
 	Pending      bool
 }

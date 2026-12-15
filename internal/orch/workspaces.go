@@ -9,6 +9,7 @@ import (
 	"slices"
 
 	"github.com/kuasar-sandbox/orchestrator/internal/api"
+	"github.com/kuasar-sandbox/orchestrator/internal/livesource"
 	"github.com/kuasar-sandbox/orchestrator/internal/nodepath"
 	"github.com/kuasar-sandbox/orchestrator/internal/store"
 	"github.com/kuasar-sandbox/orchestrator/internal/types"
@@ -23,8 +24,10 @@ func (o *Orchestrator) workspaceDiskOptions(sb *types.Sandbox) workspacedisk.Opt
 	return workspacedisk.Options{APISecret: sb.APISecret, ManifestKey: sb.ManifestKey, ManifestConfig: o.cfg.ManifestConfig, DefaultTemplate: o.cfg.Sandbox.Boot.WorkspaceDiffTemplate, RefLocationParent: o.cfg.Checkpoint.Remote.RefLocationParent}
 }
 
-func (o *Orchestrator) resolveWorkspaceDisk(ctx context.Context, sb *types.Sandbox, raw json.RawMessage) (rtconfig.DiskV1, rtconfig.RefLocations, error) {
-	d, l, check, err := workspacedisk.PlanContext(ctx, raw, o.workspaceDiskOptions(sb))
+func (o *Orchestrator) resolveWorkspaceDisk(ctx context.Context, sb *types.Sandbox, raw json.RawMessage, live **livesource.Source) (rtconfig.DiskV1, rtconfig.RefLocations, error) {
+	opts := o.workspaceDiskOptions(sb)
+	opts.LiveSource = live
+	d, l, check, err := workspacedisk.PlanContext(ctx, raw, opts)
 	if err == nil && check {
 		err = o.authorizeWorkspaceLayers(ctx, sb, d, l)
 	}
@@ -55,6 +58,9 @@ func (o *Orchestrator) bindWorkspaceDisk(ctx context.Context, sb *types.Sandbox,
 	if err := ctl.BindDisk(ctx, o.diskSocket(sb), ctl.BindDiskRequest{SlotName: entry.Name, Disk: d, RefLocations: locations}); err != nil {
 		return err
 	}
+	return o.drainWorkspace(ctx, sb, entry)
+}
+func (o *Orchestrator) drainWorkspace(ctx context.Context, sb *types.Sandbox, entry workspace.Prepared) error {
 	targets := make([]string, 0, len(entry.Mounts))
 	for _, mount := range entry.Mounts {
 		targets = append(targets, mount.Path)
@@ -123,6 +129,10 @@ func (o *Orchestrator) AttachWorkspace(ctx context.Context, id, apiKey, name str
 		return api.ErrWorkspaceConflict
 	}
 
+	if err := o.reconcileLiveDisks(ctx, sb); err != nil {
+		return err
+	}
+	var live *livesource.Source
 	var fields map[string]json.RawMessage
 	if json.Unmarshal(input, &fields) != nil || fields == nil {
 		return api.ErrBadRequest
@@ -138,7 +148,7 @@ func (o *Orchestrator) AttachWorkspace(ctx context.Context, id, apiKey, name str
 			return err
 		}
 		if fixed == nil {
-			d, locations, err = o.resolveWorkspaceDisk(ctx, sb, input)
+			d, locations, err = o.resolveWorkspaceDisk(ctx, sb, input, &live)
 			if errors.Is(err, workspacedisk.ErrDefaultNeedsSlot) {
 				d, err = o.workspaceSlotDefault(ctx, sb, name)
 			}
@@ -155,7 +165,7 @@ func (o *Orchestrator) AttachWorkspace(ctx context.Context, id, apiKey, name str
 		}
 		d, locations = fixed.Disk, fixed.Locations
 	} else {
-		d, locations, err = o.resolveWorkspaceDisk(ctx, sb, input)
+		d, locations, err = o.resolveWorkspaceDisk(ctx, sb, input, &live)
 		if err != nil {
 			return err
 		}
@@ -163,7 +173,14 @@ func (o *Orchestrator) AttachWorkspace(ctx context.Context, id, apiKey, name str
 	key := workspaceAttachKey{sb.InstanceID, name}
 	o.workspaceAttaches.Store(key, struct{}{})
 	defer o.workspaceAttaches.Delete(key)
-	err = o.bindWorkspaceDisk(ctx, sb, sb.WorkspacePlan[i], d, locations)
+	if live != nil {
+		err = o.attachLive(ctx, sb, sb.WorkspacePlan[i], d, *live, locations)
+	} else {
+		err = o.bindWorkspaceDisk(ctx, sb, sb.WorkspacePlan[i], d, locations)
+	}
+	if errors.Is(err, api.ErrWorkspaceConflict) || errors.Is(err, api.ErrNotAllowed) || errors.Is(err, api.ErrBadRequest) {
+		return err
+	}
 	if err == nil {
 		return nil
 	}
