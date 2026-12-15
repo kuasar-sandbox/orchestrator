@@ -1,0 +1,161 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/kuasar-sandbox/orchestrator/internal/types"
+)
+
+func liveFixture(t *testing.T, s *Store, id string, limit int) (LivePublication, types.ResumeSource) {
+	t.Helper()
+	ctx := context.Background()
+	sb := sandboxInsertFixture(id, 0)
+	if err := s.InsertSandbox(ctx, sb); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := s.SetPausing(ctx, id, sb.RunID, true); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	source := types.ResumeSource{Kind: types.ResumeSourceSandbox, Ref: "file://first.sandbox"}
+	if ok, err := s.CommitPaused(ctx, id, sb.RunID, source, "same"); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	p := LivePublication{SandboxID: id, CheckpointID: "same", InstanceID: sb.InstanceID, Plan: []byte("frozen")}
+	p, err := p.Next(time.Now().UnixMilli(), 0, limit, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.PublishLive(ctx, p, source); err != nil {
+		t.Fatal(err)
+	}
+	return p, source
+}
+
+func TestLiveGenerationQuotaAndLogicalDeletion(t *testing.T) {
+	ctx, s := context.Background(), testStore(t)
+	p, source := liveFixture(t, s, "left", 1)
+	q, _ := liveFixture(t, s, "right", 1)
+	if p.ExportID == q.ExportID {
+		t.Fatal("checkpoint collision")
+	}
+	if _, err := s.DeleteCheckpoint(ctx, p.SandboxID, p.CheckpointID); !errors.Is(err, ErrLiveProtected) {
+		t.Fatal("active without readers", err)
+	}
+	sb, _ := s.Get(ctx, p.SandboxID)
+	if _, err := s.BeginSandboxDelete(ctx, sb); !errors.Is(err, ErrLiveProtected) {
+		t.Fatal("parent", err)
+	}
+	a, err := s.ReserveLive(ctx, p, "workspace", "data", 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.Boot, a.Invocation, a.PID, a.StartTicks = "boot", "unit", 42, 1
+	if err = s.IdentifyLive(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.WithdrawLive(ctx, p.SandboxID, p.CheckpointID, p.InstanceID); err != nil {
+		t.Fatal(err)
+	}
+	closed, err := s.LiveByExport(ctx, p.ExportID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := closed.Next(time.Now().UnixMilli(), 100000, 1, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reopened.ExportID != p.ExportID || reopened.Generation != 2 {
+		t.Fatal(reopened)
+	}
+	if err = s.PublishLive(ctx, reopened, source); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.AdmitLive(ctx, a); !errors.Is(err, ErrLiveClosed) {
+		t.Fatal("old generation", err)
+	}
+	if _, err = s.ReserveLive(ctx, reopened, "whole", "", 2); !errors.Is(err, ErrLiveBusy) {
+		t.Fatal("starting not counted", err)
+	}
+	if _, err = s.FinishLive(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	b, err := s.ReserveLive(ctx, reopened, "sandbox", "", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.ReserveLive(ctx, q, "whole", "", 1); !errors.Is(err, ErrLiveBusy) {
+		t.Fatal("node limit", err)
+	}
+	b.Boot, b.Invocation, b.PID, b.StartTicks = "boot", "other", 45, 2
+	if err = s.IdentifyLive(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.AdmitLive(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.WithdrawLive(ctx, p.SandboxID, p.CheckpointID, p.InstanceID); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := s.DeleteCheckpoint(ctx, p.SandboxID, p.CheckpointID); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	if cp, err := s.Checkpoint(ctx, p.SandboxID, p.CheckpointID); cp != nil || err != nil {
+		t.Fatal(cp, err)
+	}
+	if roots, err := s.Checkpoints(ctx, p.SandboxID); len(roots) != 1 || err != nil {
+		t.Fatal("lost physical root", err)
+	}
+	if err = s.CheckCheckpointQuota(ctx, p.SandboxID); err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := s.FinishLive(ctx, b); !changed || err != nil {
+		t.Fatal(changed, err)
+	}
+	if changed, err := s.FinishLive(ctx, b); changed || err != nil {
+		t.Fatal(changed, err)
+	}
+	if _, err = s.LiveByExport(ctx, p.ExportID); !errors.Is(err, ErrLiveClosed) {
+		t.Fatal(err)
+	}
+	if q2, err := s.LiveByExport(ctx, q.ExportID); err != nil || q2.SandboxID != "right" {
+		t.Fatal(q2, err)
+	}
+}
+
+func TestLiveRenewExpiryAndProtectedRetention(t *testing.T) {
+	p := LivePublication{}
+	p, _ = p.Next(100, 10, 2, 10)
+	next, _ := p.Next(101, 3, 0, 10)
+	if next.ExpiresAt != 110 || next.Generation != 1 {
+		t.Fatal(next)
+	}
+	if _, err := p.Next(102, 0, 3, 10); err == nil {
+		t.Fatal("limit changed")
+	}
+	next, _ = p.Next(110, 0, 0, 10)
+	next, _ = next.Next(111, 400, 0, 10)
+	if next.Generation != 2 || next.ExpiresAt != 0 || next.ExportID != p.ExportID {
+		t.Fatal(next)
+	}
+	ctx, s := context.Background(), testStore(t)
+	for i := 0; i < 129; i++ {
+		id := fmt.Sprintf("id%03d", i)
+		p, _ := liveFixture(t, s, id, 1)
+		if i == 128 {
+			if err := s.WithdrawLive(ctx, id, "same", p.InstanceID); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := s.Put(ctx, retentionDeadSandbox(id, 1)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows, err := s.DeadSandboxesForRetention(ctx, 2, 128)
+	if err != nil || len(rows) != 1 || rows[0].ID != "id128" {
+		t.Fatalf("retention got %d, %v", len(rows), err)
+	}
+}

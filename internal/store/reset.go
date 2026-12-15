@@ -41,11 +41,14 @@ func (s *Store) BeginSandboxReset(ctx context.Context, sb *types.Sandbox) (bool,
 	if sb == nil || sb.State != types.StateDead || sb.InstanceID == "" || sb.DeadToken == "" {
 		return false, errors.New("store: Reset requires an exact dead parent")
 	}
+	if err := s.CheckLiveProtection(ctx, sb.ID, "", true); err != nil {
+		return false, err
+	}
 	if sb.ResetState == "pending" {
 		return true, nil
 	}
 	r, err := s.db.ExecContext(ctx, `UPDATE sandboxes SET reset_id=?,reset_state='pending',reset_automatic=0,reset_error='',pressure_version=pressure_version+1
-	 WHERE id=? AND instance_id=? AND state='dead' AND dead_token=? AND pressure_version=? AND reset_state<>'pending'`,
+	 WHERE id=? AND instance_id=? AND state='dead' AND dead_token=? AND pressure_version=? AND reset_state<>'pending' AND `+noActiveLive+` AND `+noLiveSessions,
 		randomLifecycleID(), sb.ID, sb.InstanceID, sb.DeadToken, sb.PressureVersion)
 	if err != nil {
 		return false, err

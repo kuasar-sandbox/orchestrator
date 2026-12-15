@@ -90,6 +90,12 @@ func (o *Orchestrator) ExportSandbox(ctx context.Context, apiKey, sid string, to
 			unlock()
 			return types.ExportResult{}, api.ErrNotFound
 		}
+		if checkpointID != "" || !keepSource {
+			if err = o.st.CheckLiveProtection(guardCtx, sid, checkpointID, false); err != nil {
+				unlock()
+				return types.ExportResult{}, err
+			}
+		}
 		if waiting.first != nil {
 			if !waiting.sameInstance(sb) {
 				unlock()

@@ -274,6 +274,10 @@ func Open(path string, box *secretbox.Box) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("store: migrate named checkpoints: %w", err)
 	}
+	if _, err := db.ExecContext(ctx, liveSchema); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("store: migrate Live publication: %w", err)
+	}
 	if err := ensureColumn(ctx, db, "sandboxes", "workspace_plan_enc", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		db.Close()
 		return nil, err
@@ -1410,8 +1414,11 @@ func (s *Store) BeginSandboxDelete(ctx context.Context, sb *types.Sandbox) (bool
 	if sb == nil || sb.ID == "" {
 		return false, errors.New("store: begin sandbox delete requires a sandbox")
 	}
+	if err := s.CheckLiveProtection(ctx, sb.ID, "", false); err != nil {
+		return false, err
+	}
 	result, err := s.db.ExecContext(ctx, `
-		UPDATE sandboxes SET
+  UPDATE sandboxes SET
            pause_checkpoint_id='', delete_shutdown_run_id=CASE
              WHEN state='deleting' THEN delete_shutdown_run_id
              WHEN state='running' AND sandbox_result_run_id='' THEN run_id
@@ -1420,7 +1427,7 @@ func (s *Store) BeginSandboxDelete(ctx context.Context, sb *types.Sandbox) (bool
 		 WHERE id=? AND state=? AND launch_mode=?
 		   AND run_id=? AND floatingip=? AND vswitch_port=? AND inner_ip=? AND port_mac=?
 		   AND run_dir=? AND base_dir=? AND envd_uds=? AND ci_uds=?
-		   AND resume_source_kind=? AND resume_source_ref=? AND resume_sandbox_ref=? AND created_unix=? AND pressure_version=? AND instance_id=? AND dead_token=? AND dead_unix=?`,
+		   AND resume_source_kind=? AND resume_source_ref=? AND resume_sandbox_ref=? AND created_unix=? AND pressure_version=? AND instance_id=? AND dead_token=? AND dead_unix=? AND `+noActiveLive,
 		string(types.StateDeleting), sb.ID, string(sb.State), string(sb.LaunchMode),
 		sb.RunID, sb.FloatingIP, sb.VswitchPort, sb.InnerIP, sb.PortMAC,
 		sb.RunDir, sb.BaseDir, sb.EnvdUDS, sb.CiUDS,

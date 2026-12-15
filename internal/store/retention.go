@@ -27,7 +27,7 @@ func (s *Store) DeadSandboxesForRetention(ctx context.Context, cutoffUnix int64,
 		return nil, nil
 	}
 	rows, err := s.db.QueryContext(ctx, `SELECT `+cols+` FROM sandboxes
-		WHERE state=? AND dead_unix>0 AND dead_unix<=?
+		WHERE state=? AND dead_unix>0 AND dead_unix<=? AND `+noActiveLive+` AND `+noLiveSessions+`
 		ORDER BY dead_unix ASC,id ASC LIMIT ?`,
 		string(types.StateDead), cutoffUnix, retentionBatchLimit(limit))
 	if err != nil {
@@ -61,6 +61,9 @@ func (s *Store) DeleteDeadSandboxForRetention(ctx context.Context, sandbox *type
 	}
 	if sandbox.State != types.StateDead || sandbox.DeadUnix <= 0 || sandbox.DeadUnix > cutoffUnix {
 		return false, nil
+	}
+	if err := s.CheckLiveProtection(ctx, sandbox.ID, "", true); err != nil {
+		return false, err
 	}
 	return s.BeginSandboxDelete(ctx, sandbox)
 }

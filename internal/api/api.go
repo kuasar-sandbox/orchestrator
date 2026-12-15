@@ -823,6 +823,8 @@ func (a *API) failExecSession(w http.ResponseWriter, err error) {
 		writeErr(w, http.StatusServiceUnavailable, ErrResourceUnavailable.Error())
 	case errors.Is(err, ErrExtensionUnavailable):
 		writeErr(w, http.StatusServiceUnavailable, ErrExtensionUnavailable.Error())
+	case errors.Is(err, types.ErrLiveProtected):
+		writeErr(w, http.StatusConflict, types.ErrLiveProtected.Error())
 	case errors.Is(err, ErrSandboxChanged):
 		writeErr(w, http.StatusConflict, ErrSandboxChanged.Error())
 	case errors.Is(err, migrationtoken.ErrAuthentication),
@@ -1614,6 +1616,8 @@ func (a *API) fail(w http.ResponseWriter, err error) {
 		writeErr(w, http.StatusServiceUnavailable, ErrResourceUnavailable.Error())
 	case errors.Is(err, ErrExtensionUnavailable):
 		writeErr(w, http.StatusServiceUnavailable, ErrExtensionUnavailable.Error())
+	case errors.Is(err, types.ErrLiveProtected):
+		writeErr(w, http.StatusConflict, types.ErrLiveProtected.Error())
 	case errors.Is(err, ErrSandboxChanged):
 		writeErr(w, http.StatusConflict, ErrSandboxChanged.Error())
 	case errors.Is(err, ErrBuildChanged):

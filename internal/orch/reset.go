@@ -39,6 +39,10 @@ func (o *Orchestrator) Reset(ctx context.Context, id, apiKey string) error {
 		unlock()
 		return api.ErrNotFound
 	}
+	if err := o.st.CheckLiveProtection(ctx, id, "", true); err != nil {
+		unlock()
+		return err
+	}
 	if sb.State == types.StatePaused && sb.ResumeSource.Kind == types.ResumeSourceSandbox {
 		unlock()
 		return nil
