@@ -528,7 +528,7 @@ func (o *Orchestrator) ImportSandbox(ctx context.Context, apiKey, token, targetI
 	if pair.APISecret == "" {
 		return "", fmt.Errorf("import-sandbox: credential pair is not installed: %w", api.ErrNotAllowed)
 	}
-	sb, err := o.importSandboxWithKey(ctx, pair, token, targetID, migrationtoken.Expectations{}, nil, 0, options)
+	sb, err := o.importSandboxWithKeyOptions(ctx, pair, token, targetID, migrationtoken.Expectations{}, nil, 0, options, standaloneMMDSImport{explicit: true})
 	if err != nil {
 		return "", err
 	}
@@ -554,6 +554,7 @@ func (o *Orchestrator) importSandboxWithKey(
 }
 
 type standaloneMMDSImport struct {
+	explicit      bool
 	routesPresent bool
 	routesJSON    string
 	routesDigest  string
@@ -671,6 +672,15 @@ func (o *Orchestrator) importSandboxWithKeyOptions(
 		Metadata:           metadata,
 		Env:                payload.Env,
 	}
+	if payload.Version == 2 {
+		sb.Import = &types.ImportState{Imported: true, Origin: payload.NodeSandboxID, Original: types.ResumeSource{Kind: payload.ResumeSourceKind, Ref: payload.ResumeSourceRef, SandboxRef: payload.ResumeSandboxRef}, Root: payload.LiveSource, Cold: source.Kind != types.ResumeSourceSnapshot, Status: payload.WorkspaceStatus}
+		for _, d := range payload.WorkspaceStatus {
+			sb.WorkspacePlan = append(sb.WorkspacePlan, workspace.Prepared{Name: d.Name, Mounts: d.Mounts})
+		}
+		if payload.LiveSource != nil && payload.LiveSource.Expired(time.Now().UnixMilli()) {
+			return nil, api.ErrWorkspaceConflict
+		}
+	}
 	if deadlineOverride > 0 {
 		sb.DeadlineUnix = deadlineOverride
 	}
@@ -691,6 +701,17 @@ func (o *Orchestrator) importSandboxWithKeyOptions(
 		defer cancel()
 		if err := o.checkImportedSnapshotRuntime(ctx, sb); err != nil {
 			return nil, err
+		}
+	}
+	if mmdsImport.explicit && payload.LiveSource != nil {
+		unlock := o.lifecycle.Lock(sb.ID)
+		defer unlock()
+		prior, err := o.st.Get(ctx, sb.ID)
+		if err != nil {
+			return nil, err
+		}
+		if prior != nil {
+			return o.refreshImport(ctx, prior, sb)
 		}
 	}
 	unlockEvent := o.lockExtensionSandboxEvent(sb.ID)

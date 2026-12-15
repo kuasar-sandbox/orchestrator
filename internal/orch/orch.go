@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -591,6 +592,12 @@ func (o *Orchestrator) launchSandbox(ctx context.Context, attempt *launchAttempt
 	}
 	if preparation == nil {
 		return launchFailed("prepare", errors.New("orch: launch resources were not preflighted"))
+	}
+	if sb.Import.HasLive() {
+		if err := o.receiveLive(ctx, sb, tmpl); err != nil {
+			return launchFailed("live_source", err)
+		}
+		preparation.Source = sandboxcfg.SourceForLaunch(sb, tmpl)
 	}
 	if sb.ResumeSource.Empty() {
 		if err := o.authorizeWorkspacePlan(ctx, sb); err != nil {
@@ -2072,6 +2079,9 @@ retryAdmission:
 		}
 		return cloneSandbox(sb), attempt, nil
 	case types.StatePaused:
+		if sb.Import != nil && !sb.Import.EverRan && sb.Import.Root != nil && sb.Import.Root.Expired(time.Now().UnixMilli()) {
+			return nil, nil, api.ErrWorkspaceConflict
+		}
 		// A failed resume publishes paused before Finish closes done. During that
 		// intentional terminal-publication window the old attempt still owns the
 		// cleanup fence, so join it and retry admission after the claim is released.
@@ -2638,8 +2648,8 @@ func (o *Orchestrator) SandboxTaskSpecFor(ctx context.Context, sandboxID, runID 
 		response.Prepare.SBXCreateWorkspaces = sb.WorkspacePlan
 		response.Prepare.SBXCreateMounts = cfgSpec.Mounts
 	}
-	if sb.ResumeSource.Empty() && tmpl.Kind == types.KindSnp && sb.LaunchMode == types.LaunchMemory {
-		runtimePath, err := filepath.Abs(o.runtimeFileFor(tmpl.Profile))
+	if (sb.ResumeSource.Empty() && tmpl.Kind == types.KindSnp || sb.Import != nil && !sb.Import.EverRan) && sb.LaunchMode == types.LaunchMemory {
+		runtimePath, err := filepath.Abs(o.runtimeFileFor(sb.Profile))
 		if err != nil {
 			return nil, false, fmt.Errorf("orch: absolute runtime path: %w", err)
 		}
@@ -2649,6 +2659,9 @@ func (o *Orchestrator) SandboxTaskSpecFor(ctx context.Context, sandboxID, runID 
 }
 
 func normalizeSandboxTaskRootRef(raw, relativeDir string) (string, error) {
+	if strings.HasPrefix(raw, "live://") {
+		return raw, nil
+	}
 	if strings.HasPrefix(raw, "manifest://") || strings.HasPrefix(raw, "file://") {
 		return raw, nil
 	}
@@ -3276,6 +3289,16 @@ func cloneSandbox(sb *types.Sandbox) *types.Sandbox {
 		return nil
 	}
 	nb := *sb
+	if sb.Import != nil {
+		m := *sb.Import
+		m.Disks = slices.Clone(m.Disks)
+		m.Status = slices.Clone(m.Status)
+		if m.Root != nil {
+			root := *m.Root
+			m.Root = &root
+		}
+		nb.Import = &m
+	}
 	nb.IdleTimeout = types.CloneIdleTimeout(sb.IdleTimeout)
 	if sb.HoldValue != nil {
 		v := *sb.HoldValue

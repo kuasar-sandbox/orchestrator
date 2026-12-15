@@ -501,7 +501,11 @@ func validatePreparedPair(summary configsock.ArtifactPrepareSummary, expected ty
 // the child E. Authenticate both the original template and that durable child.
 func validateSandboxPreparedPair(summary configsock.ArtifactPrepareSummary, sb *types.Sandbox, tmpl types.TemplateID) error {
 	if sb.State == types.StateRunning && summary.DerivedSandboxRef != "" {
-		if tmpl.Kind != types.KindSbx || summary.RootSource != (types.ResumeSource{Kind: types.ResumeSourceSandbox, Ref: tmpl.Ref}) ||
+		original := types.ResumeSource{Kind: types.ResumeSourceSandbox, Ref: tmpl.Ref}
+		if sb.Import != nil && sb.Import.Template {
+			original = sb.Import.Original
+		}
+		if tmpl.Kind != types.KindSbx || summary.RootSource != original ||
 			!types.IsPreparedSandboxRef(summary.DerivedSandboxRef) || sb.ResumeSource != (types.ResumeSource{Kind: types.ResumeSourceSandbox, Ref: summary.DerivedSandboxRef}) {
 			return errLaunchOwnershipLost
 		}

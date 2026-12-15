@@ -839,6 +839,9 @@ func SourceForLaunch(sb *types.Sandbox, tmpl types.TemplateID) types.ResumeSourc
 	if !sb.ResumeSource.Empty() {
 		return sb.ResumeSource
 	}
+	if sb.State == types.StateStarting && sb.Import != nil && sb.Import.Template && sb.Import.Original.Valid() {
+		return sb.Import.Original
+	}
 	// An external template is an initial preparation input, not a durable
 	// paused source. Only its exact starting runner may confirm the S/E pair.
 	if sb.State != types.StateStarting {

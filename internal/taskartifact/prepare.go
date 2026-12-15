@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/kuasar-sandbox/orchestrator/internal/workspace"
 	"os"
 	"path/filepath"
 	"sort"
@@ -25,6 +24,8 @@ import (
 	"github.com/kuasar-sandbox/orchestrator/internal/sandboxcfg"
 	"github.com/kuasar-sandbox/orchestrator/internal/strictjson"
 	"github.com/kuasar-sandbox/orchestrator/internal/types"
+	"github.com/kuasar-sandbox/orchestrator/internal/workspace"
+	"github.com/kuasar-sandbox/orchestrator/internal/workspacedisk"
 	"github.com/kuasar-sandbox/sandboxer/pkg/artifact"
 	rtconfig "github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/restore"
@@ -207,6 +208,25 @@ func Prepare(ctx context.Context, spec configsock.ArtifactPrepareSpec) (*Result,
 		}
 	}
 
+	// The receiver may already be serving the graph from an independent
+	// holder. Open one consistent view for S, E and any derived E.
+	var base *artifact.ProcessStorage
+	if manifestCfg == nil && strings.HasPrefix(spec.RootRef, "live://") {
+		base, err = workspacedisk.StorageContext(ctx, spec.ManifestConfig, os.Getenv(manifest.CustomerKeyEnv))
+	} else {
+		base, err = artifact.NewProcessStorage(manifestCfg)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer base.Close()
+	view, access, err := base.OpenCheckpointLiveAccess(ctx, spec.RelativeDir)
+	if err != nil {
+		return nil, err
+	}
+	if access != nil {
+		defer access.Close()
+	}
 	rootSource := types.ResumeSource{Kind: sourceKind, Ref: spec.RootRef}
 	readStarted := time.Now()
 	var (
@@ -220,7 +240,7 @@ func Prepare(ctx context.Context, spec configsock.ArtifactPrepareSpec) (*Result,
 	)
 	switch sourceKind {
 	case types.ResumeSourceSnapshot:
-		reader, err := restore.NewSnapshotCfgReader(manifestCfg)
+		reader, err := restore.NewSnapshotCfgReaderWithStorage(view)
 		if err != nil {
 			return nil, fmt.Errorf("task artifact prepare: initialize Snapshot reader: %w", err)
 		}
@@ -256,10 +276,7 @@ func Prepare(ctx context.Context, spec configsock.ArtifactPrepareSpec) (*Result,
 		} else if locationErr := addLocation("selected Sandbox E", name); locationErr != nil {
 			return nil, locationErr
 		}
-		sourceStorage, err := artifact.NewProcessStorage(manifestCfg)
-		if err != nil {
-			return nil, fmt.Errorf("task artifact prepare: initialize referenced Sandbox reader: %w", err)
-		}
+		sourceStorage := view.Borrow()
 		sandboxCfg, imageConfig, inspectErr := inspectSandboxSource(
 			ctx, selectedSandbox, spec.RelativeDir, sourceStorage, pathLocations,
 			spec.ReadSourceImageConfig, addLocation,
@@ -296,10 +313,7 @@ func Prepare(ctx context.Context, spec configsock.ArtifactPrepareSpec) (*Result,
 		if spec.RootSandboxRef != "" {
 			return nil, errors.New("task artifact prepare: E-only source has a Snapshot association")
 		}
-		storage, err := artifact.NewProcessStorage(manifestCfg)
-		if err != nil {
-			return nil, fmt.Errorf("task artifact prepare: initialize Sandbox reader: %w", err)
-		}
+		storage := view.Borrow()
 		sandboxCfg, imageConfig, readErr := inspectSandboxSource(
 			ctx, spec.RootRef, spec.RelativeDir, storage, pathLocations,
 			spec.ReadSourceImageConfig, addLocation,
@@ -369,10 +383,7 @@ func Prepare(ctx context.Context, spec configsock.ArtifactPrepareSpec) (*Result,
 
 	var derivedRef string
 	if len(spec.SBXCreateWorkspaces) != 0 {
-		storage, err := artifact.NewProcessStorage(manifestCfg)
-		if err != nil {
-			return nil, err
-		}
+		storage := view.Borrow()
 		var child *rtconfig.PortableSandboxConfig
 		derivedRef, child, err = prepareWorkspaceSandbox(ctx, spec, topology, storage, pathLocations, bundleRefs)
 		err = errors.Join(err, storage.Close())
@@ -615,6 +626,9 @@ func openArtifactStreamWithFetcher(
 		return nil, err
 	}
 	switch ref.Scheme {
+	case manifest.RefSchemeLive:
+		stream, _, err := storage.OpenLive(ctx, ref)
+		return stream, err
 	case manifest.RefSchemeManifest:
 		if manifestFetcher == nil {
 			manifestFetcher = storage.Fetcher()
@@ -658,7 +672,7 @@ func sourceRelativeDir(raw, fallback string, locations rtconfig.RefLocations) st
 }
 
 func parseArtifactRef(raw, relativeDir string) (manifest.Ref, error) {
-	if strings.HasPrefix(raw, "manifest://") || strings.HasPrefix(raw, "file://") {
+	if strings.HasPrefix(raw, "live://") || strings.HasPrefix(raw, "manifest://") || strings.HasPrefix(raw, "file://") {
 		return manifest.ParseBaseRef(raw)
 	}
 	path := raw
@@ -815,7 +829,7 @@ func pairedSandboxIdentity(root, selected, relativeDir string, locations rtconfi
 // snapshotBaseRef validates a known S before passing its physical reference to
 // the base-only resolution helpers. Its original public reference is retained.
 func snapshotBaseRef(raw string) (string, error) {
-	if !strings.HasPrefix(raw, "manifest://") && !strings.HasPrefix(raw, "file://") {
+	if !strings.HasPrefix(raw, "live://") && !strings.HasPrefix(raw, "manifest://") && !strings.HasPrefix(raw, "file://") {
 		return raw, nil
 	}
 	ref, err := manifest.ParseRef(raw)
@@ -826,7 +840,7 @@ func snapshotBaseRef(raw string) (string, error) {
 }
 
 func validateRootResolution(raw, relativeDir string) error {
-	if strings.HasPrefix(raw, "manifest://") {
+	if strings.HasPrefix(raw, "live://") || strings.HasPrefix(raw, "manifest://") {
 		_, err := manifest.ParseBaseRef(raw)
 		return err
 	}
@@ -881,7 +895,7 @@ func rootCarrier(root, relativeDir string, locations rtconfig.RefLocations) ([]s
 }
 
 func rootFilePath(root, relativeDir string, locations rtconfig.RefLocations) (string, bool, error) {
-	if strings.HasPrefix(root, "manifest://") {
+	if strings.HasPrefix(root, "live://") || strings.HasPrefix(root, "manifest://") {
 		return "", false, nil
 	}
 	if strings.HasPrefix(root, "file://") {

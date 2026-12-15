@@ -241,6 +241,12 @@ func (o *Orchestrator) ListWorkspaces(ctx context.Context, id, apiKey string) (a
 			return out, api.ErrWorkspaceUnavailable
 		}
 		sb = current
+		if sb.Import != nil && sb.Import.Imported && !sb.Import.EverRan {
+			for _, d := range sb.Import.Status {
+				out.Workspaces = append(out.Workspaces, api.WorkspaceStatus{Name: d.Name, State: d.State, Mounts: d.Mounts, SizeBytes: d.SizeBytes})
+			}
+			return out, nil
+		}
 		result, err := o.workspaceArchiveOperation(guard, sb, "list", "")
 		if err != nil {
 			return out, err

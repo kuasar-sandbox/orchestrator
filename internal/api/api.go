@@ -659,7 +659,17 @@ func (a *API) get(w http.ResponseWriter, r *http.Request) {
 		a.fail(w, err)
 		return
 	}
-	writeJSON(w, 200, a.sandboxDetail(sb))
+	detail := a.sandboxDetail(sb)
+	if sb.Import.HasLive() {
+		localized := false
+		if core, ok := a.core.(interface {
+			LiveLocalized(context.Context, *types.Sandbox) bool
+		}); ok {
+			localized = core.LiveLocalized(r.Context(), sb)
+		}
+		detail["liveLocalized"] = localized
+	}
+	writeJSON(w, 200, detail)
 }
 
 func (a *API) resourceStats(w http.ResponseWriter, r *http.Request) {

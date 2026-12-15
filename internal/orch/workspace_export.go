@@ -123,7 +123,7 @@ func (o *Orchestrator) workspaceArchiveOperation(ctx context.Context, sb *types.
 	return o.callWorkspaceStorage(ctx, sb.ManifestKey, req)
 }
 
-func (o *Orchestrator) callWorkspaceStorage(ctx context.Context, key string, req workspacedisk.Request) (workspacedisk.Result, error) {
+func (o *Orchestrator) callWorkspaceStorage(ctx context.Context, key string, req workspacedisk.Request, input ...*os.File) (workspacedisk.Result, error) {
 	var result workspacedisk.Result
 	raw, err := json.Marshal(req)
 	if err != nil {
@@ -131,6 +131,7 @@ func (o *Orchestrator) callWorkspaceStorage(ctx context.Context, key string, req
 	}
 	cmd := helperexec.CommandContext(ctx, o.executables.OrchestratorCtl(), "workspace-storage")
 	cmd.Env = append(os.Environ(), manifest.CustomerKeyEnv+"="+key)
+	cmd.ExtraFiles = input
 	inheritSourceOperation(ctx, cmd)
 	limit := rtconfig.MaxPortableConfigBytes
 	if req.Operation == "live-plan" {

@@ -686,10 +686,14 @@ func workspacePlanAAD(sb *types.Sandbox) []byte {
 }
 
 func (s *Store) encryptWorkspacePlan(sb *types.Sandbox) (string, error) {
-	if len(sb.WorkspacePlan) == 0 {
+	if len(sb.WorkspacePlan) == 0 && sb.Import == nil {
 		return "", nil
 	}
-	data, err := json.Marshal(sb.WorkspacePlan)
+	var value any = sb.WorkspacePlan
+	if sb.Import != nil {
+		value = savedImport{1, sb.WorkspacePlan, sb.Import}
+	}
+	data, err := json.Marshal(value)
 	if err != nil {
 		return "", err
 	}
@@ -1175,6 +1179,12 @@ func (s *Store) CommitPreparedRunning(ctx context.Context, expected *types.Sandb
 		}
 		source.Ref = derived[0]
 	}
+	if expected.Import != nil {
+		next := *expected.Import
+		next.EverRan = true
+		next.Revision++
+		expected.Import = &next
+	}
 	planEnc, err := s.encryptWorkspacePlan(expected)
 	if err != nil {
 		return false, err
@@ -1650,7 +1660,7 @@ func (s *Store) scan(row interface{ Scan(...any) error }) (*types.Sandbox, error
 		if err != nil {
 			return nil, err
 		}
-		if err = json.Unmarshal(plain, &sb.WorkspacePlan); err != nil {
+		if err = decodePlan(plain, &sb); err != nil {
 			return nil, err
 		}
 	}

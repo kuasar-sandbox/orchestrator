@@ -399,7 +399,8 @@ type SandboxCheckpoint struct {
 
 // Sandbox pressure fields are node-owned lifecycle state, never user metadata.
 type Sandbox struct {
-	ManifestKeyFingerprint string `json:"-"` // validated material identity, retained from the existing database column
+	Import                 *ImportState `json:"-"`
+	ManifestKeyFingerprint string       `json:"-"` // validated material identity, retained from the existing database column
 
 	WorkspacePlan []workspace.Prepared `json:"-"`
 	// HoldValue is node-local runtime state. nil means the known initial zero;

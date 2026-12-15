@@ -16,10 +16,13 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 	"github.com/kuasar-sandbox/orchestrator/internal/api"
 	"github.com/kuasar-sandbox/orchestrator/internal/configresolve"
+	"github.com/kuasar-sandbox/orchestrator/internal/configsock"
 	"github.com/kuasar-sandbox/orchestrator/internal/launcher"
 	"github.com/kuasar-sandbox/orchestrator/internal/livesource"
 	"github.com/kuasar-sandbox/orchestrator/internal/livewire"
 	"github.com/kuasar-sandbox/orchestrator/internal/migrationtoken"
+	"github.com/kuasar-sandbox/orchestrator/internal/store"
+	"github.com/kuasar-sandbox/orchestrator/internal/taskartifact"
 	"github.com/kuasar-sandbox/orchestrator/internal/types"
 	"github.com/kuasar-sandbox/orchestrator/internal/workspace"
 	rtconfig "github.com/kuasar-sandbox/sandboxer/pkg/config"
@@ -147,6 +150,58 @@ func TestManagedLiveSystemd(t *testing.T) {
 	if err = o.DeleteCheckpoint(ctx, apiKey, sb.ID, "same"); !errors.Is(err, types.ErrLiveProtected) {
 		t.Fatal("not protected", err)
 	}
+	receiver := migrationOrchestrator(t, t.TempDir(), []byte("runtime"))
+	receiver.SetExecutables(configresolve.ExecutablesForNodeCtl(ctl))
+	token := whole.(types.LiveExportResult).Result
+	pair := store.KeyPair{APISecret: sb.APISecret, ManifestKey: sb.ManifestKey}
+	load := func() *types.Sandbox {
+		target, err := receiver.importSandboxWithKeyOptions(ctx, pair, token, "", migrationtoken.Expectations{}, nil, 0, api.ImportOptions{}, standaloneMMDSImport{explicit: true})
+		if err != nil {
+			t.Fatal("import", err)
+		}
+		return target
+	}
+	bTarget := load()
+	if load().InstanceID != bTarget.InstanceID {
+		t.Fatal("repeated import replaced target")
+	}
+	status, err := receiver.ListWorkspaces(ctx, bTarget.ID, apiKey)
+	if err != nil || len(status.Workspaces) != 2 || receiver.LiveLocalized(ctx, bTarget) {
+		t.Fatal("pre-launch", status, err)
+	}
+	if err = receiver.receiveLive(ctx, bTarget, types.TemplateID{}); err != nil {
+		t.Fatal("receive", err)
+	}
+	t.Setenv("MANIFEST_KEY", sb.ManifestKey)
+	spec := configsock.ArtifactPrepareSpec{RootSourceKind: string(bTarget.ResumeSource.Kind), RootRef: bTarget.ResumeSource.Ref, LaunchMode: string(types.LaunchCold), RelativeDir: filepath.Join(bTarget.BaseDir, "checkpoint")}
+	prepare := func() {
+		result, err := taskartifact.Prepare(ctx, spec)
+		if err != nil || result.Summary.RootSource != bTarget.ResumeSource {
+			t.Fatal("target prepare", err)
+		}
+	}
+	prepare()
+	for !receiver.LiveLocalized(ctx, bTarget) {
+		select {
+		case <-ctx.Done():
+			t.Fatal("target not localized")
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	for {
+		rows, e := o.ListCheckpoints(ctx, apiKey, sb.ID)
+		if e != nil {
+			t.Fatal(e)
+		}
+		if len(rows) == 1 && rows[0].LiveSessions == 0 {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("source not released")
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
 	req := livewire.Request{Authority: route.Address, ExportID: route.ExportID, View: "workspace", Disk: "work"}
 	conn, rawView, err := livewire.Dial(ctx, req, sb.APISecret)
 	if err != nil {
@@ -166,6 +221,10 @@ func TestManagedLiveSystemd(t *testing.T) {
 	if err = o.DeleteCheckpoint(ctx, apiKey, sb.ID, "same"); err != nil {
 		t.Fatal(err)
 	}
+	if err = receiver.receiveLive(ctx, bTarget, types.TemplateID{}); err != nil {
+		t.Fatal("offline recovery", err)
+	}
+	prepare()
 	rows, err := o.ListCheckpoints(ctx, apiKey, sb.ID)
 	if err != nil || len(rows) != 1 || !rows[0].Deleting || rows[0].LiveSessions != 1 {
 		t.Fatal("delete", rows, err)
