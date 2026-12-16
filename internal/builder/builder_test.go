@@ -490,6 +490,9 @@ func TestEnvdYAMLDelegatesCgroupControl(t *testing.T) {
 	if stepsLaunch["systemd"] != "off" {
 		t.Fatal("temporary builder inherited final systemd policy")
 	}
+	if got := stepsLaunch["stop_signal"]; got != "SIGTERM" {
+		t.Fatalf("steps launch.stop_signal = %#v, want SIGTERM", got)
+	}
 	if got := stepsLaunch["cgroup_control"]; got != true {
 		t.Fatalf("steps launch.cgroup_control = %#v, want true", got)
 	}
@@ -627,7 +630,10 @@ func TestSourceStepsYAMLClearsPersistentActions(t *testing.T) {
 	if ephemeral, ok := launch["ephemeral_env"].(map[string]string); !ok || len(ephemeral) != 0 {
 		t.Fatalf("source steps launch.ephemeral_env = %#v", launch["ephemeral_env"])
 	}
-	for _, field := range []string{"workdir", "stop_signal", "stop_grace_period", "start_timeout"} {
+	if got := launch["stop_signal"]; got != "SIGTERM" {
+		t.Fatalf("source steps launch.stop_signal = %#v, want SIGTERM", got)
+	}
+	for _, field := range []string{"workdir", "stop_grace_period", "start_timeout"} {
 		if got, ok := launch[field].(string); !ok || got != "" {
 			t.Fatalf("source steps launch.%s = %#v, want explicit empty string", field, launch[field])
 		}
