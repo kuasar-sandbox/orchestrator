@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -190,6 +191,15 @@ func (s *liveService) admit(ctx context.Context, conn *net.TCPConn, deadline tim
 	if err != nil {
 		return 503
 	}
+	// The planning helper inherits the conductor's cwd. The independent
+	// publisher starts in RunRoot, so resolve the same file before reserving.
+	manifestConfig := o.cfg.ManifestConfig
+	if manifestConfig != "" && !filepath.IsAbs(manifestConfig) {
+		manifestConfig, err = filepath.Abs(manifestConfig)
+		if err != nil {
+			return 503
+		}
+	}
 	root := f.Source.Ref
 	if c.View != "whole" && f.Source.Kind == types.ResumeSourceSnapshot {
 		root = f.Source.SandboxRef
@@ -234,7 +244,7 @@ func (s *liveService) admit(ctx context.Context, conn *net.TCPConn, deadline tim
 	if err = o.st.IdentifyLive(ctx, l); err != nil {
 		return 503
 	}
-	launch := livewire.Launch{Binary: o.executables.SandboxCtl(), Directory: dir, ManifestConfig: o.cfg.ManifestConfig, ManifestKey: sb.ManifestKey, Root: root, Disk: c.Disk}
+	launch := livewire.Launch{Binary: o.executables.SandboxCtl(), Directory: dir, ManifestConfig: manifestConfig, ManifestKey: sb.ManifestKey, Root: root, Disk: c.Disk}
 	selection := live.GateSelection{SandboxID: p.SandboxID, CheckpointID: p.CheckpointID, DiskName: c.Disk}
 	if err = livewire.Transfer(control, conn, launch, selection, deadline); err != nil {
 		return 503

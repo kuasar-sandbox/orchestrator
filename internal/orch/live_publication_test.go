@@ -58,6 +58,13 @@ func TestManagedLiveSystemd(t *testing.T) {
 	o, sb, apiKey := runningWorkspaceFixture(t)
 	ctl := filepath.Join(binaries, "node-ctl")
 	o.SetExecutables(configresolve.ExecutablesForNodeCtl(ctl))
+	// Only the conductor and its planning helper run in this directory.
+	// The transient publisher has its own systemd working directory.
+	t.Chdir(t.TempDir())
+	o.cfg.ManifestConfig = "manifest.yaml"
+	if err := os.WriteFile(o.cfg.ManifestConfig, []byte("chunker: {mode: fixed, fixed: {size: 4KiB}}\ncrypto: {chunk: aes, manifest: aes}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	system, err := launcher.NewSystemd(ctx)
 	if err != nil {
 		t.Fatal(err)
