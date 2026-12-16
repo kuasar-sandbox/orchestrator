@@ -12,6 +12,7 @@ import (
 	"github.com/kuasar-sandbox/orchestrator/internal/difftemplate"
 	"github.com/kuasar-sandbox/orchestrator/internal/helperexec"
 	"github.com/kuasar-sandbox/orchestrator/internal/reflocation"
+	"github.com/kuasar-sandbox/orchestrator/internal/sandboxcfg"
 	"github.com/kuasar-sandbox/orchestrator/internal/workspace"
 	rtconfig "github.com/kuasar-sandbox/sandboxer/pkg/config"
 )
@@ -186,6 +187,7 @@ func (p *buildPipeline) stepsYAML(plan []workspace.Prepared) (map[string]any, er
 			"args":           []string{"-isnotfc", "-port", "49983"},
 			"user":           "0:0",
 			"restart":        "always",
+			"stop_signal":    sandboxcfg.EnvdStopSignal,
 			"cgroup_control": true,
 			// Share sandbox-init's PID namespace (as production does) so orphaned
 			// descendants of RUN steps are reaped by PID 1 rather than zombie-ing
@@ -247,7 +249,8 @@ func (p *buildPipeline) sourceStepsYAML() (map[string]any, error) {
 			"exec":    "/opt/sandbox-runtime/bin/envd", "args": []string{"-isnotfc", "-port", "49983"},
 			"env": map[string]string{}, "ephemeral_env": map[string]string{}, "workdir": "", "plugin": []any{},
 			"user": "0:0", "restart": "always", "cgroup_control": true,
-			"placeholder": false, "pid_namespace": "shared", "stop_signal": "", "stop_grace_period": "", "start_timeout": "",
+			"placeholder": false, "pid_namespace": "shared",
+			"stop_signal": sandboxcfg.EnvdStopSignal, "stop_grace_period": "", "start_timeout": "",
 		},
 	}
 	if s.BootCmdline != nil {

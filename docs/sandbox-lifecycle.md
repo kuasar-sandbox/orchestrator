@@ -1222,7 +1222,7 @@ Each instance receives configuration through reserved e2b metadata namespaces `k
 | resource | Strict partial patch for capacity, allocatable, startup, DiffCOW cache limits and cold-start discard policy ([resource schema](node-resource.md#request-resources)) |
 | traffic | Host-only explicit per-Sandbox max_inflight total/forward/e2b:envd/e2b:code-interpreter/exec; never guest configuration |
 | network | hostname/nexthop to guest; inner_ip/transit_* to vswitch Attach; dns to resolv.conf |
-| launch | `systemd: off/auto/runtime/provided` for both profiles; bare also accepts its existing exec/args/env/workdir/restart/user/stop_signal/plugin/cgroup_control fields. E2B accepts only the actual `systemd` key. See [Guest systemd launch](node.md#guest-systemd-launch). |
+| launch | `systemd: off/auto/runtime/provided` for both profiles; bare also accepts its existing exec/args/env/workdir/restart/user/stop_signal/plugin/cgroup_control fields. E2B accepts only the `systemd` key. New E2B definitions and temporary build steps use `SIGTERM` for `envd` regardless of the image’s `StopSignal`. Existing Sandbox and Snapshot launches retain their saved settings. See [Guest systemd launch](node.md#guest-systemd-launch). |
 | init / mounts / files | Typed init[]/mounts[]/files[] forwarding |
 | metadata | Runtime SANDBOX_CONFIG metadata, e.g. e2b.start_cmd |
 | restore | Current host prefetch policy: optional, explicit off/memory only |
