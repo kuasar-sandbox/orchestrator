@@ -80,30 +80,39 @@ func workspaceDeclared(sb *types.Sandbox, name string) bool {
 // Only the owner knows whether the target is still an unbound fixed slot.
 // Workspace metadata deliberately carries presentation, not device geometry.
 func (o *Orchestrator) workspaceSlotDefault(ctx context.Context, sb *types.Sandbox, name string) (rtconfig.DiskV1, error) {
+	size, err := o.unboundSlotSize(ctx, sb, name)
+	if err != nil {
+		return rtconfig.DiskV1{}, err
+	}
+	if size == nil {
+		return rtconfig.DiskV1{}, fmt.Errorf("%w: workspace %q requires a template or an explicit disk size", api.ErrBadRequest, name)
+	}
+	selected, err := (workspace.Prepared{Name: name, DefaultFromSlot: true}).ResolveDefault(*size)
+	if err != nil {
+		return rtconfig.DiskV1{}, fmt.Errorf("%w: %v", api.ErrBadRequest, err)
+	}
+	return *selected.Disk, nil
+}
+
+// A nil size is a dynamic slot. The owner rechecks the inventory at bind.
+func (o *Orchestrator) unboundSlotSize(ctx context.Context, sb *types.Sandbox, name string) (*int64, error) {
 	report, err := ctl.ListDataDisks(ctx, o.diskSocket(sb))
 	if err != nil {
 		if ctx.Err() != nil {
-			return rtconfig.DiskV1{}, ctx.Err()
+			return nil, ctx.Err()
 		}
-		return rtconfig.DiskV1{}, api.ErrWorkspaceUnavailable
+		return nil, api.ErrWorkspaceUnavailable
 	}
 	for _, slot := range report.Disks {
 		if slot.Name != name {
 			continue
 		}
 		if slot.State != "unbound" {
-			return rtconfig.DiskV1{}, api.ErrWorkspaceConflict
+			return nil, api.ErrWorkspaceConflict
 		}
-		if slot.SizeBytes == nil {
-			return rtconfig.DiskV1{}, fmt.Errorf("%w: workspace %q requires a template or an explicit disk size", api.ErrBadRequest, name)
-		}
-		selected, err := (workspace.Prepared{Name: name, DefaultFromSlot: true}).ResolveDefault(*slot.SizeBytes)
-		if err != nil {
-			return rtconfig.DiskV1{}, fmt.Errorf("%w: %v", api.ErrBadRequest, err)
-		}
-		return *selected.Disk, nil
+		return slot.SizeBytes, nil
 	}
-	return rtconfig.DiskV1{}, api.ErrWorkspaceConflict
+	return nil, api.ErrWorkspaceConflict
 }
 
 func (o *Orchestrator) AttachWorkspace(ctx context.Context, id, apiKey, name string, input json.RawMessage) error {

@@ -166,6 +166,15 @@ func (o *Orchestrator) attachLive(ctx context.Context, sb *types.Sandbox, entry 
 	if err != nil {
 		return err
 	}
+	if d.Size != nil {
+		size, err := o.unboundSlotSize(ctx, sb, entry.Name)
+		if err != nil {
+			return err
+		}
+		if size != nil && *size != *d.Size {
+			return api.ErrWorkspaceConflict
+		}
+	}
 	b.Attempt, b.Run, b.Pending = ctl.NewBindAttemptID(), sb.RunID, true
 	conn, report, err := o.dialLive(ctx, sb, liveInput{source: src, view: "workspace", disk: &b})
 	if err != nil {
