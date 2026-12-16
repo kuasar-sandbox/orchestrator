@@ -3,10 +3,12 @@ package sandboxcfg
 import (
 	"encoding/json"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/kuasar-sandbox/orchestrator/internal/types"
 	rtconfig "github.com/kuasar-sandbox/sandboxer/pkg/config"
+	rtsandbox "github.com/kuasar-sandbox/sandboxer/pkg/sandbox"
 	"gopkg.in/yaml.v3"
 )
 
@@ -14,7 +16,7 @@ func TestSystemdLaunchRequestPermissionsSurviveJSON(t *testing.T) {
 	for _, raw := range []string{
 		`{"systemd":"auto","exec":""}`, `{"systemd":"auto","args":[]}`,
 		`{"systemd":"auto","plugin":[]}`, `{"systemd":"auto","cgroup_control":false}`,
-		`{"systemd":"auto","unknown":null}`, `{"placeholder":false}`,
+		`{"systemd":"auto","unknown":null}`, `{"placeholder":false}`, `{"stop_signal":"SIGINT"}`,
 	} {
 		t.Run(raw, func(t *testing.T) {
 			spec, err := ParseSpec(map[string]string{NsLaunch: raw})
@@ -79,7 +81,7 @@ func TestNewE2BLaunchKeepsEnvdPrimary(t *testing.T) {
 			launch := cfg.Launch
 			if launch.Placeholder || launch.Exec != envdExec || !launch.CgroupControl ||
 				launch.PIDNamespace != "shared" || len(launch.Plugin) != 0 || launch.User != "0:0" ||
-				launch.Restart != "always" || launch.Env["PRODUCT"] != "value" {
+				launch.Restart != "always" || launch.StopSignal != "SIGTERM" || launch.Env["PRODUCT"] != "value" {
 				t.Fatalf("new E2B topology changed: %+v", launch)
 			}
 			args := strings.Join(launch.Args, " ")
@@ -100,6 +102,36 @@ func TestNewE2BLaunchKeepsEnvdPrimary(t *testing.T) {
 	}
 }
 
+func TestImageStopSignalFollowsPrimary(t *testing.T) {
+	for _, tc := range []struct {
+		profile         types.Profile
+		image, override string
+		want            syscall.Signal
+	}{
+		{types.ProfileE2B, "SIGRTMIN+3", "", syscall.SIGTERM},
+		{types.ProfileE2B, "SIGQUIT", "", syscall.SIGTERM},
+		{types.ProfileBare, "SIGQUIT", "", syscall.SIGQUIT},
+		{types.ProfileBare, "SIGQUIT", "SIGINT", syscall.SIGINT},
+	} {
+		p := baseParams(tc.profile)
+		if tc.override != "" {
+			p.Spec.Launch = &rtconfig.LaunchConfig{StopSignal: tc.override}
+		}
+		cfg, err := p.buildImageColdConfig()
+		if err != nil {
+			t.Fatal(err)
+		}
+		image := &rtsandbox.ImageConfig{Cmd: []string{"/app"}, StopSignal: tc.image}
+		spec, err := rtsandbox.MergeLaunch(image, cfg.Launch)
+		if err != nil {
+			t.Fatalf("%+v: %v", tc, err)
+		}
+		if spec.StopSignal != int(tc.want) {
+			t.Errorf("%+v: got stop signal %d", tc, spec.StopSignal)
+		}
+	}
+}
+
 func TestPreparedSourceProjectOnlyRewritesKnownEnvdPrimary(t *testing.T) {
 	for _, mode := range []string{"", "off", "auto", "runtime", "provided"} {
 		source := rendererPortableConfig()
@@ -107,6 +139,7 @@ func TestPreparedSourceProjectOnlyRewritesKnownEnvdPrimary(t *testing.T) {
 		source.Launch.Exec = envdExec
 		source.Launch.Args = []string{"-port", "49983", "-cgroup-root", systemdCgroupRoot}
 		source.Launch.PIDNamespace = "shared"
+		source.Launch.StopSignal = "3"
 		source.Launch.CgroupControl = false // raw saved setting must survive
 		source.Launch.Env = map[string]string{"ARTIFACT": "yes", "PATH": "/chosen/bin:/bin"}
 		before, _ := json.Marshal(source)
@@ -139,7 +172,7 @@ func TestPreparedSourceProjectOnlyRewritesKnownEnvdPrimary(t *testing.T) {
 		}
 		if !presence.Has("launch.systemd") || host.Launch.Systemd != want ||
 			host.Launch.Exec != envdExec || host.Launch.Placeholder || len(host.Launch.Plugin) != 0 ||
-			host.Launch.CgroupControl || host.Launch.Env["ARTIFACT"] != "yes" ||
+			host.Launch.StopSignal != "3" || host.Launch.CgroupControl || host.Launch.Env["ARTIFACT"] != "yes" ||
 			host.Launch.Env["INSTANCE"] != "yes" || host.Launch.Env["PATH"] != "/chosen/bin:/bin" {
 			t.Fatalf("source projection: %+v", host.Launch)
 		}
@@ -194,6 +227,7 @@ func TestBuildSourceModePrecedesE2BLaunch(t *testing.T) {
 		source := rendererPortableConfig()
 		source.Launch.Systemd = "runtime"
 		source.Launch.Exec = envdExec
+		source.Launch.StopSignal = "3"
 		source.Launch.Env = map[string]string{"ARTIFACT": "yes", "PATH": "/image/bin:/usr/bin"}
 		p := BuildColdParams{Profile: types.ProfileE2B, ImageRef: base.Template.Ref, Kernel: base.Kernel,
 			Runtime: base.Runtime, Source: source, Resources: base.Resources, EnvVars: map[string]string{"INSTANCE": "yes"}}
@@ -225,7 +259,7 @@ func TestBuildSourceModePrecedesE2BLaunch(t *testing.T) {
 		if err := yaml.Unmarshal(raw, &decoded); err != nil {
 			t.Fatal(err)
 		}
-		if decoded.Launch.Systemd != want || decoded.Launch.Exec != envdExec {
+		if decoded.Launch.Systemd != want || decoded.Launch.Exec != envdExec || decoded.Launch.StopSignal != "SIGTERM" {
 			t.Fatal("C0 differs from E")
 		}
 	}
