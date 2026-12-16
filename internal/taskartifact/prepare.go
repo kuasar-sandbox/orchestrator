@@ -362,12 +362,15 @@ func Prepare(ctx context.Context, spec configsock.ArtifactPrepareSpec) (*Result,
 	}
 	if len(spec.LiveRefs) != 0 {
 		var served []string
-		for _, raw := range refs {
+		for i, raw := range refs {
 			if !strings.HasPrefix(raw, "live://") {
 				continue
 			}
 			r, err := manifest.ParseRef(raw)
-			if err != nil || r.Source != "" {
+			// Only the local launch root may carry the cold binding. Never
+			// accept an alias embedded in a publisher's disk or S graph.
+			localRoot := i == 0 && sourceKind == types.ResumeSourceSandbox && launchMode == types.LaunchCold && raw == spec.RootRef && r.Source == types.LiveColdAlias
+			if err != nil || r.Source != "" && !localRoot {
 				return nil, errors.New("task artifact prepare: private Live dependency")
 			}
 			served = append(served, r.Service().String())
@@ -552,7 +555,18 @@ func inspectSandboxSource(
 	if storage == nil {
 		return nil, nil, errors.New("task artifact prepare: initialize referenced Sandbox reader")
 	}
-	stream, err := openArtifactStream(ctx, raw, relativeDir, storage, locations)
+	// Unqualified children of a named E inherit its exact local binding.
+	var stream fetch.Stream
+	var err error
+	if strings.HasPrefix(raw, "live://") {
+		ref, e := manifest.ParseBaseRef(raw)
+		if e != nil {
+			return nil, nil, e
+		}
+		stream, storage, err = storage.OpenLive(ctx, ref)
+	} else {
+		stream, err = openArtifactStream(ctx, raw, relativeDir, storage, locations)
+	}
 	if err != nil {
 		return nil, nil, fmt.Errorf("task artifact prepare: referenced Sandbox E: %w", err)
 	}

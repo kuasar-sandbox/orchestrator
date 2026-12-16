@@ -257,7 +257,7 @@ func TestLiveColdCommitFencesImportedPair(t *testing.T) {
 	if err := st.InsertSandbox(ctx, sb); err != nil {
 		t.Fatal(err)
 	}
-	cold := types.ResumeSource{Kind: types.ResumeSourceSandbox, Ref: pair.SandboxRef}
+	cold := sb.Import.ColdSource()
 	for _, bad := range []types.ResumeSource{pair, {Kind: types.ResumeSourceSandbox, Ref: pair.Ref}} {
 		if ok, err := st.CommitPreparedRunning(ctx, sb, bad); ok || err == nil {
 			t.Fatal("accepted other root", ok, err)

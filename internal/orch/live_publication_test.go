@@ -27,6 +27,7 @@ import (
 	"github.com/kuasar-sandbox/orchestrator/internal/taskartifact"
 	"github.com/kuasar-sandbox/orchestrator/internal/types"
 	"github.com/kuasar-sandbox/orchestrator/internal/workspace"
+	"github.com/kuasar-sandbox/orchestrator/internal/workspacedisk"
 	rtconfig "github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/live"
 	"github.com/kuasar-sandbox/sandboxer/pkg/sandboxfile"
@@ -193,6 +194,14 @@ func TestManagedLiveSystemd(t *testing.T) {
 	if err != nil || len(status.Workspaces) != 2 || receiver.LiveLocalized(ctx, bTarget) {
 		t.Fatal("pre-launch", status, err)
 	}
+	// E and its only bound workspace must share one slot. Reuse this
+	// inventory on the subsequent whole-E receiver.
+	workspaceRequest := func(target *types.Sandbox) *workspacedisk.Request {
+		return &workspacedisk.Request{Name: "work", Source: target.ResumeSource.Ref, SourceDir: filepath.Join(target.BaseDir, "checkpoint")}
+	}
+	if err = receiver.receiveWorkspace(ctx, bTarget, workspaceRequest(bTarget)); err != nil {
+		t.Fatal("one-slot export", err)
+	}
 	if err = receiver.receiveLive(ctx, bTarget, types.TemplateID{}); err != nil {
 		t.Fatal("receive", err)
 	}
@@ -288,6 +297,11 @@ func TestManagedLiveSystemd(t *testing.T) {
 	}
 	if _, _, err = livewire.Dial(ctx, req, sb.APISecret); !errors.Is(err, livewire.ErrBusy) {
 		t.Fatal("limit", err)
+	}
+	other := cloneSandbox(bTarget)
+	other.ID, other.BaseDir = "independent", t.TempDir()
+	if err = receiver.receiveWorkspace(ctx, other, workspaceRequest(other)); !errors.Is(err, livewire.ErrBusy) {
+		t.Fatal("workspace bypassed independent reader", err)
 	}
 	// The data connection belongs to the independent unit. A listener
 	// restart must preserve that unit's reservation and reject a second
@@ -470,14 +484,14 @@ func TestLiveFirstDialFailureKeepsRefresh(t *testing.T) {
 func TestLiveColdViewAtFirstConnect(t *testing.T) {
 	s, e := manifest.NewLiveObjectRef([32]byte{1}).String(), manifest.NewLiveObjectRef([32]byte{2}).String()
 	pair := types.ResumeSource{Kind: types.ResumeSourceSnapshot, Ref: s, SandboxRef: e}
-	cold := types.ResumeSource{Kind: types.ResumeSourceSandbox, Ref: e}
+	cold := (&types.ImportState{Original: pair}).ColdSource()
 	for _, atImport := range []bool{false, true} {
 		sb := &types.Sandbox{LaunchMode: types.LaunchCold, State: types.StateStarting, ResumeSource: pair, Import: &types.ImportState{Imported: true, Original: pair, Cold: atImport, Root: &livesource.Source{Refs: []string{s, e}, SandboxIndexes: []int{1}}}}
 		if atImport {
 			sb.ResumeSource = cold
 		}
 		in := liveInputs(sb)[0]
-		if in.view != "sandbox" || len(in.refs()) != 1 || in.refs()[0] != e || sb.LaunchSource() != cold {
+		if in.view != "sandbox" || len(in.refs()) != 1 || in.alias != types.LiveColdAlias || in.refs()[0] != cold.Ref || cold.Ref == e || sb.LaunchSource() != cold {
 			t.Fatal("not E only", atImport)
 		}
 		if err := validateSandboxPreparedPair(configsock.ArtifactPrepareSummary{RootSource: cold}, sb, types.TemplateID{}); err != nil {
@@ -488,7 +502,8 @@ func TestLiveColdViewAtFirstConnect(t *testing.T) {
 		}
 		if !atImport {
 			sb.LaunchMode = types.LaunchMemory
-			if sb.LaunchSource() != pair || liveInputs(sb)[0].view != "whole" {
+			retry := liveInputs(sb)[0]
+			if sb.LaunchSource() != pair || retry.view != "whole" || retry.alias == in.alias || retry.refs()[1] != e {
 				t.Fatal("lost S/E for retry")
 			}
 		}

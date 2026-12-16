@@ -70,7 +70,11 @@ func openArchive(ctx context.Context, req Request, key string) (_ *workspaceArch
 	if err != nil {
 		return nil, err
 	}
-	a.root, err = OpenLayer(ctx, a.storage, r, a.dir, a.locations)
+	if r.Scheme == manifest.RefSchemeLive {
+		a.root, a.storage, err = a.storage.OpenLive(ctx, r)
+	} else {
+		a.root, err = OpenLayer(ctx, a.storage, r, a.dir, a.locations)
+	}
 	if err != nil {
 		return nil, err
 	}

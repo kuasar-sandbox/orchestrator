@@ -239,6 +239,31 @@ func (o *Orchestrator) issueLive(ctx context.Context, sb *types.Sandbox, f froze
 			source.SandboxIndexes = append(source.SandboxIndexes, i)
 		}
 	}
+	if !req.ToTemplate {
+		// Use the frozen disk recipes, not the current workspace plan. Store
+		// positions only, so a receiver can request E and the named layers in
+		// one fixed FD inventory without duplicating object IDs in the token.
+		members := source.SandboxRefs()
+		for _, w := range f.Workspaces {
+			if w.State != "attached" {
+				continue
+			}
+			_, disk, err := f.Plan.SelectDisk(w.Name)
+			if err != nil {
+				return nil, err
+			}
+			for _, ref := range disk.LiveRefs {
+				i, ok := slices.BinarySearch(members, ref)
+				if !ok {
+					return nil, api.ErrWorkspaceUnavailable
+				}
+				if source.WorkspaceIndexes == nil {
+					source.WorkspaceIndexes = make(map[string][]int)
+				}
+				source.WorkspaceIndexes[w.Name] = append(source.WorkspaceIndexes[w.Name], i)
+			}
+		}
+	}
 	if err = source.CheckRoots(report.SnapshotRef, report.SandboxRef, rt.Digest); err != nil {
 		return nil, err
 	}

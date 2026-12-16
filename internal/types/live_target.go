@@ -44,11 +44,25 @@ func (sb *Sandbox) LiveSandboxOnly() bool {
 		(m.Cold || m.FirstLiveImport() && sb.LaunchMode == LaunchCold && sb.ResumeSource == m.Original)
 }
 
+// LiveColdAlias is local to the E-only projection of an imported S/E pair.
+// A provisional cold launch can leave a complete or interrupted holder even
+// after rollback. It must never claim the default whole-machine binding.
+const LiveColdAlias = "cold"
+
+func (m *ImportState) ColdSource() ResumeSource {
+	e, err := livesource.Object(m.Original.SandboxRef)
+	if err != nil {
+		return ResumeSource{}
+	}
+	e.Source = LiveColdAlias
+	return ResumeSource{Kind: ResumeSourceSandbox, Ref: e.String()}
+}
+
 // LaunchSource projects only a first cold Live restore. The unprojected
 // durable source remains the ownership fence for commit, refresh and retry.
 func (sb *Sandbox) LaunchSource() ResumeSource {
 	if sb.LiveSandboxOnly() && sb.ResumeSource.Kind == ResumeSourceSnapshot && sb.ResumeSource == sb.Import.Original {
-		return ResumeSource{Kind: ResumeSourceSandbox, Ref: sb.ResumeSource.SandboxRef}
+		return sb.Import.ColdSource()
 	}
 	return sb.ResumeSource
 }

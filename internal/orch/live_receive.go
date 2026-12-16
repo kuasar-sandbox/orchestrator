@@ -53,11 +53,16 @@ type liveInput struct {
 	disk                   *types.LiveDiskBinding
 }
 
-func (in liveInput) refs() []string {
-	refs := in.source.Refs
+func (in liveInput) publicRefs() []string {
 	if in.view == "sandbox" {
-		refs = in.source.SandboxRefs()
+		return in.source.SandboxRefs()
 	}
+	return in.source.Refs
+}
+
+func (in liveInput) refs() []string { return in.localRefs(in.publicRefs()) }
+
+func (in liveInput) localRefs(refs []string) []string {
 	if in.alias == "" {
 		return refs
 	}
@@ -98,11 +103,11 @@ func liveInputs(sb *types.Sandbox) []liveInput {
 		return nil
 	}
 	if m.Root != nil {
-		kind := "whole"
+		root := liveInput{source: *m.Root, dir: dir, view: "whole"}
 		if sb.LiveSandboxOnly() {
-			kind = "sandbox"
+			root.view, root.alias = "sandbox", types.LiveColdAlias
 		}
-		out = append(out, liveInput{source: *m.Root, dir: dir, view: kind})
+		out = append(out, root)
 	}
 	for i := range m.Disks {
 		d := &m.Disks[i]
@@ -150,7 +155,7 @@ func (o *Orchestrator) currentLiveInputs(ctx context.Context, sb *types.Sandbox)
 	if len(result.LiveRefs) == 0 {
 		return inputs[1:], nil
 	}
-	if err = inputs[0].selectRefs(result.LiveRefs); err != nil {
+	if err = inputs[0].selectRefs(inputs[0].localRefs(result.LiveRefs)); err != nil {
 		return nil, err
 	}
 	return inputs, nil
@@ -283,7 +288,7 @@ func (in *liveInput) checkReport(raw []byte, sb *types.Sandbox, tmpl types.Templ
 	if in.view == "sandbox" {
 		expected = types.ResumeSource{Kind: types.ResumeSourceSandbox, Ref: expected.SandboxRef}
 	}
-	if root != expected || !slices.Equal(report.LiveRefs, in.refs()) {
+	if root != expected || !slices.Equal(report.LiveRefs, in.publicRefs()) {
 		return livesource.ErrInvalid
 	}
 	return nil

@@ -30,6 +30,9 @@ type Source struct {
 	Refs           []string `json:"liveRefs,omitempty"`
 	SandboxIndexes []int    `json:"sandboxLiveIndexes,omitempty"`
 	DiskName       string   `json:"diskName,omitempty"`
+	// Positions in SandboxRefs, never in the memory inventory. Only whole
+	// migration tokens need these to bootstrap an ordinary single-disk export.
+	WorkspaceIndexes map[string][]int `json:"workspaceLiveIndexes,omitempty"`
 }
 
 func Authority(raw string) (string, uint16, error) {
@@ -105,7 +108,7 @@ func (s Source) Validate() error {
 		}
 		prev = i
 	}
-	if s.DiskName != "" && (!ValidDiskName(s.DiskName) || s.SandboxIndexes != nil) {
+	if s.DiskName != "" && (!ValidDiskName(s.DiskName) || s.SandboxIndexes != nil || s.WorkspaceIndexes != nil) {
 		return ErrInvalid
 	}
 	return nil
@@ -129,6 +132,19 @@ func (s Source) CheckRoots(snapshot, sandbox, digest string) error {
 	e, err := Object(sandbox)
 	if err != nil || !e.Runtime.IsZero() || !slices.Contains(s.SandboxRefs(), sandbox) {
 		return ErrInvalid
+	}
+	members := s.SandboxRefs()
+	for name, indexes := range s.WorkspaceIndexes {
+		if !ValidDiskName(name) || len(indexes) == 0 {
+			return ErrInvalid
+		}
+		prev := -1
+		for _, i := range indexes {
+			if i <= prev || i >= len(members) || members[i] == sandbox {
+				return ErrInvalid
+			}
+			prev = i
+		}
 	}
 	if snapshot == "" {
 		if s.SandboxIndexes != nil {

@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
+	"github.com/kuasar-sandbox/orchestrator/internal/types"
 	"github.com/kuasar-sandbox/orchestrator/internal/workspace"
 	"github.com/kuasar-sandbox/sandboxer/pkg/artifact"
 	rtconfig "github.com/kuasar-sandbox/sandboxer/pkg/config"
@@ -130,10 +131,13 @@ func (a *workspaceArchive) liveDependencies(ctx context.Context, name, snap stri
 	}
 	// A capture can name a private binding instead of the original unqualified
 	// source. Independently attached disks have their own receiver and lifetime.
-	var root string
+	var root, cold string
 	if owner := a.storage.LiveOwner(); owner != nil {
 		if id, ok := owner.BindingID(""); ok {
 			root = "b" + id
+		}
+		if id, ok := owner.BindingID(types.LiveColdAlias); ok {
+			cold = "b" + id
 		}
 	}
 	var liveRefs []string
@@ -145,7 +149,7 @@ func (a *workspaceArchive) liveDependencies(ctx context.Context, name, snap stri
 		if err != nil {
 			return nil, err
 		}
-		if ref.Source != "" && ref.Source != root {
+		if ref.Source != "" && ref.Source != root && ref.Source != cold {
 			if name != "" {
 				return nil, ErrSelection
 			}

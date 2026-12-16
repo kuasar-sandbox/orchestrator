@@ -410,7 +410,7 @@ func (o *Orchestrator) ownedLocalArtifactDir(sb *types.Sandbox, source types.Res
 	if sb.Import != nil && sb.Import.Root != nil && strings.HasPrefix(source.Ref, "live://") {
 		original := sb.Import.Original
 		if sb.Import.Cold && original.Kind == types.ResumeSourceSnapshot {
-			original = types.ResumeSource{Kind: types.ResumeSourceSandbox, Ref: original.SandboxRef}
+			original = sb.Import.ColdSource()
 		}
 		if original != source {
 			return "", api.ErrWorkspaceConflict
@@ -731,6 +731,9 @@ func (o *Orchestrator) importSandboxWithKeyOptions(
 	}
 	if payload.Version == 2 {
 		sb.Import = &types.ImportState{Imported: true, Origin: payload.NodeSandboxID, Original: types.ResumeSource{Kind: payload.ResumeSourceKind, Ref: payload.ResumeSourceRef, SandboxRef: payload.ResumeSandboxRef}, Root: payload.LiveSource, Cold: source.Kind != types.ResumeSourceSnapshot, Status: payload.WorkspaceStatus}
+		if sb.LiveSandboxOnly() {
+			sb.ResumeSource = sb.Import.ColdSource()
+		}
 		for _, d := range payload.WorkspaceStatus {
 			sb.WorkspacePlan = append(sb.WorkspacePlan, workspace.Prepared{Name: d.Name, Mounts: d.Mounts})
 		}

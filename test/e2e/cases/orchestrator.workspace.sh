@@ -40,6 +40,7 @@ ROOT=$(MANIFEST_KEY="$MK" "$BIN/manifest-ctl" store --manifest-config "$WORK/man
 [[ "$ROOT" =~ ^[[:xdigit:]]{64}$ ]] || fail "invalid image root"
 export WORKSPACE_IMAGE_ROOT="$ROOT" E2B_API_KEY="$AK" NODE_CTL_SOCKET="$WORK/node-ctl.socket" BUILDER_CPU
 export WORKSPACE_MANIFEST_CONFIG="$WORK/manifest.yaml" MANIFEST_KEY="$MK"
+export LIVE_TAPFD_SOCKET="$TAPFD_SOCKET"
 LIVE_SANDBOX_ROOT="$CHECKPOINT_ROOT" WORKSPACE_TEST_LIVE=1 python3 "$SCRIPT_DIR/workspace_handoff.py" "$PORT" "$DOMAIN" "$BIN" "$PROXY_PORT" "$CASE_OUT"
 stop_orchestrator
 write_orchestrator_config unset static

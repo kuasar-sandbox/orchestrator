@@ -6,11 +6,13 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
 	"github.com/kuasar-sandbox/orchestrator/internal/api"
 	"github.com/kuasar-sandbox/orchestrator/internal/helperexec"
+	"github.com/kuasar-sandbox/orchestrator/internal/livesource"
 	"github.com/kuasar-sandbox/orchestrator/internal/migrationtoken"
 	"github.com/kuasar-sandbox/orchestrator/internal/store"
 	"github.com/kuasar-sandbox/orchestrator/internal/strictjson"
@@ -132,9 +134,9 @@ func (o *Orchestrator) workspaceArchiveOperation(ctx context.Context, sb *types.
 	return o.callWorkspaceStorage(ctx, sb.ManifestKey, req)
 }
 
-// Resolve a workspace from the frozen E, including remote-only disks. A
-// missing local E requires exactly one metadata object, never S or all of E's
-// layers. Validate the complete source report on each connection.
+// Use the authenticated projection only when E is missing. The holder's FD
+// inventory is fixed at launch, so E and the selected layers must share one
+// admission. Recheck the selection against E itself before publishing.
 func (o *Orchestrator) receiveWorkspace(ctx context.Context, sb *types.Sandbox, req *workspacedisk.Request) error {
 	if sb.Import == nil || sb.Import.Root == nil {
 		return api.ErrWorkspaceConflict
@@ -147,6 +149,7 @@ func (o *Orchestrator) receiveWorkspace(ctx context.Context, sb *types.Sandbox, 
 	if err != nil {
 		return err
 	}
+	var selected []string
 	if status.NeedsSource {
 		if sb.ResumeSource.Kind == types.ResumeSourceSnapshot {
 			// The S/E and E-only scopes differ. Keep the reusable workspace view
@@ -154,9 +157,16 @@ func (o *Orchestrator) receiveWorkspace(ctx context.Context, sb *types.Sandbox, 
 			root.view = "sandbox"
 			root.dir = filepath.Join(sb.BaseDir, "workspace-receiver")
 			req.SourceDir = root.dir
-			if err = root.selectRefs([]string{req.Source}); err != nil {
-				return err
+		}
+		inventory := root.source.SandboxRefs()
+		for _, i := range root.source.WorkspaceIndexes[req.Name] {
+			if i < 0 || i >= len(inventory) {
+				return livesource.ErrInvalid
 			}
+			selected = append(selected, inventory[i])
+		}
+		if err = root.selectRefs(append([]string{req.Source}, root.localRefs(selected)...)); err != nil {
+			return err
 		}
 		if err = os.MkdirAll(root.dir, 0700); err != nil {
 			return err
@@ -168,10 +178,19 @@ func (o *Orchestrator) receiveWorkspace(ctx context.Context, sb *types.Sandbox, 
 	probe := *req
 	probe.Operation = "live-dependencies"
 	members, err := o.callWorkspaceStorage(ctx, sb.ManifestKey, probe)
-	if err != nil || len(members.LiveRefs) == 0 {
+	if err != nil {
 		return err
 	}
-	if err = root.selectRefs(members.LiveRefs); err != nil {
+	if status.NeedsSource {
+		if !slices.Equal(selected, members.LiveRefs) {
+			return livesource.ErrInvalid
+		}
+		return nil
+	}
+	if len(members.LiveRefs) == 0 {
+		return nil
+	}
+	if err = root.selectRefs(root.localRefs(members.LiveRefs)); err != nil {
 		return err
 	}
 	return o.receiveOne(ctx, sb, types.TemplateID{}, root)

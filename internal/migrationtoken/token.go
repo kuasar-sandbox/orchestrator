@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -297,6 +298,11 @@ func validatePayload(payload MigrationTokenPayloadV1) error {
 		}
 		if payload.Version != 2 || payload.LiveSource.CheckRoots(snapshot, sandbox, payload.RuntimeDigest) != nil {
 			return invalidPayload("Live inventory")
+		}
+		for name := range payload.LiveSource.WorkspaceIndexes {
+			if !slices.ContainsFunc(payload.WorkspaceStatus, func(w workspace.FrozenStatus) bool { return w.Name == name && w.State == "attached" }) {
+				return invalidPayload("Live workspace projection")
+			}
 		}
 	} else if template.Live() || !validResumeSource(types.ResumeSource{Kind: payload.ResumeSourceKind, Ref: payload.ResumeSourceRef, SandboxRef: payload.ResumeSandboxRef}) {
 		return invalidPayload("resume source")

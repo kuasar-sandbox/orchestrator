@@ -447,6 +447,7 @@ def live_handoff():
     entries[1]["disk"] = disk_spec
     source = create(image, entries, "live-source", 2)
     guest(source, "echo frozen > /data/value; echo separate > /workspace-1/test; sync")
+    boot_id = guest(source, "cat /proc/sys/kernel/random/boot_id", capture=True)
     saved = request("POST", f"/sandboxes/{source}/pause", {"checkpoint": True})["checkpointID"]
     path = f"/sandboxes/{source}/checkpoints/{saved}"
     try:
@@ -470,6 +471,27 @@ def live_handoff():
             if start is not None:
                 record("live_localized_observed", start, source=label)
 
+        # A first ordinary export needs E and exactly one of two modified
+        # disks. It must fit one slot, even before the session is reaped.
+        single = export("single-slot", "export-sandbox", source, "--max-sessions", "1")
+        one = request("POST", "/sandboxes/import",
+                      {"token": single, "sandboxID": "single-" + os.urandom(10).hex()})["sandboxID"]
+        live.add(one)
+        assert control(one, "project", "export", {})["result"].startswith("kwt1.")
+        assert sorted(obj["metadata"]["role"] for obj in objects(one)) == ["E", "overlay"]
+        delete(one)
+        deadline = time.monotonic() + 60
+        while True:
+            listing = request("GET", f"/sandboxes/{source}/checkpoints")["checkpoints"]
+            item = next(row for row in listing if row["checkpointID"] == saved)
+            assert item["liveMaxSessions"] == 1
+            if item["liveSessions"] == item["liveStarting"] == 0:
+                break
+            if time.monotonic() > deadline:
+                raise TimeoutError("single-slot export did not release its publisher")
+            time.sleep(.2)
+        request("DELETE", path + "/live", status=204)
+
         disk = export("initial-disk", "workspace", "export", source, "--name", "project")
         export("repeat-disk", "workspace", "export", source, "--name", "project")
         token = export("whole", "export-sandbox", source)
@@ -482,6 +504,32 @@ def live_handoff():
         request("POST", f"/sandboxes/{source}/connect", {"timeout": 600})
         wait_running(source, "resume-source", time.monotonic())
         guest(source, "echo newer > /data/value; sync")
+        # Fail network attachment after preparing E. Only the private
+        # switch socket of this test is unavailable, for one cold attempt.
+        retry = request("POST", "/sandboxes/import",
+                        {"token": token, "sandboxID": "retry-" + os.urandom(10).hex()})["sandboxID"]
+        live.add(retry)
+        tap = Path(os.environ["LIVE_TAPFD_SOCKET"])
+        held = tap.rename(tap.with_suffix(".held"))
+        try:
+            request("POST", f"/sandboxes/{retry}/connect", {"timeout": 600, "memory": False})
+            deadline = time.monotonic() + 60
+            while True:
+                state = request("GET", f"/sandboxes/{retry}")["state"]
+                if state == "paused" and list(objects(retry)):
+                    break
+                if state == "dead" or time.monotonic() > deadline:
+                    raise RuntimeError(f"cold rollback failed with state {state}")
+                time.sleep(.1)
+            assert sorted(obj["metadata"]["role"] for obj in objects(retry)) == ["E", "overlay", "overlay"]
+        finally:
+            held.rename(tap)
+        request("POST", f"/sandboxes/{retry}/connect", {"timeout": 600})
+        wait_running(retry, "memory-after-cold-rollback", time.monotonic())
+        assert guest(retry, "cat /proc/sys/kernel/random/boot_id", capture=True) == boot_id
+        check(retry)
+        delete(retry)
+
         for label, imported, connected in (
                 ("live-disk", {"memory": False}, {}),
                 ("live-connect-cold", {}, {"memory": False}),
