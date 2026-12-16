@@ -1138,6 +1138,13 @@ exact parent/terminal/operation commit publishes E-only ResumeSource and paused.
 belong to the parent; Reset neither consumes a user checkpoint nor occupies its long-term quota.
 The configured sandbox-ctl must come from the declared sandboxer dependency version.
 
+Reset can replace the current disks while a retained checkpoint is published. Both manual
+and automatic Reset preserve that checkpoint, its frozen publication and its readers. A
+repeated Reset on a disk-only paused sandbox still succeeds. Expiry cannot dispose of a
+protected parent. Withdrawing a version stops new admissions. If the version is then
+deleted with a reader still present, the last reader's departure triggers cleanup against
+the current paused root and the remaining retained versions.
+
 For a Live root or disk the tenant's workspace storage helper opens the checkpoint's private
 bindings and calls the same SDK. After fencing the terminated run, Reset compares each pending
 attach with the slot in the recovered E. An empty slot drops the intent. A matching disk keeps

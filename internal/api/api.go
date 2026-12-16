@@ -1651,6 +1651,8 @@ func isoUnix(sec int64) string { return time.Unix(sec, 0).UTC().Format(time.RFC3
 
 func (a *API) fail(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, migrationtoken.ErrIncompatible):
+		writeErr(w, http.StatusConflict, "target environment incompatible")
 	case errors.Is(err, ErrAlreadyExists):
 		writeErr(w, http.StatusConflict, ErrAlreadyExists.Error())
 	case errors.Is(err, conductorextension.ErrRejected):

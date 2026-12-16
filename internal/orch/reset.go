@@ -41,10 +41,6 @@ func (o *Orchestrator) Reset(ctx context.Context, id, apiKey string) error {
 		unlock()
 		return api.ErrNotFound
 	}
-	if err := o.st.CheckLiveProtection(ctx, id, "", true); err != nil {
-		unlock()
-		return err
-	}
 	if sb.State == types.StatePaused && sb.ResumeSource.Kind == types.ResumeSourceSandbox {
 		unlock()
 		return nil
@@ -172,19 +168,22 @@ func (o *Orchestrator) completeSandboxResetOnce(ctx context.Context, expected *t
 	if sb.State != types.StateDead || sb.DeadToken != expected.DeadToken || sb.ResetID != expected.ResetID || sb.ResetState != "pending" {
 		return false, api.ErrSandboxChanged
 	}
-	if err := o.st.CheckLiveProtection(ctx, sb.ID, "", true); err != nil {
-		return true, err
-	}
 	// Manual admission sets this flag under the same lifecycle fence. Read it
 	// here, after waiting for that fence, so an admitted join cannot be lost.
 	if !manual() && sb.ResetAutomatic && sb.DeadUnix > 0 && !o.resetTime().Before(time.Unix(sb.DeadUnix, 0).Add(o.cfg.Sandbox.DeadTTLDur())) {
-		// Expired terminal data belongs to the deleting finalizer, not a late
-		// automatic preparation. Acceptance uses the exact current incarnation.
-		_, err := o.acceptSandboxDeleteLocked(ctx, sb)
-		if err != nil {
+		// Only disposal can lose a retained publication. While it is
+		// protected, proceed with the already accepted non-destructive
+		// Reset instead of waiting forever for an unlimited lease.
+		err := o.st.CheckLiveProtection(ctx, sb.ID, "", true)
+		if err == nil {
+			if _, err = o.acceptSandboxDeleteLocked(ctx, sb); err != nil {
+				return true, err
+			}
+			return false, api.ErrSandboxChanged
+		}
+		if !errors.Is(err, types.ErrLiveProtected) {
 			return true, err
 		}
-		return false, api.ErrSandboxChanged
 	}
 	ctx, release, err := o.trySourceOperation(ctx, sb)
 	if err != nil {

@@ -12,6 +12,10 @@ import (
 	"github.com/kuasar-sandbox/orchestrator/internal/nodepath"
 )
 
+// Reserve both fixed SDK descriptors before Go can allocate its poller.
+// The script is constant. The executable and session ID are separate arguments.
+const livePublisherExec = `exec "$@" 3</dev/null 4</dev/null`
+
 // InstallUnits generates and installs the systemd template units (+ slices)
 // node-ctl drives, then daemon-reloads if anything changed. When
 // units.install=false, the operator manages unit files out of band and this
@@ -44,10 +48,10 @@ CollectMode=inactive-or-failed
 [Service]
 Type=exec
 WorkingDirectory=%s
-ExecStart=%s serve-live %%i
+ExecStart=:/bin/sh -c '%s' publisher %s serve-live %%i
 Restart=no
 KillMode=control-group
-`, o.cfg.Paths.RunRoot, o.executables.OrchestratorCtl())
+`, o.cfg.Paths.RunRoot, livePublisherExec, o.executables.OrchestratorCtl())
 	}
 	for _, kind := range []struct {
 		pools   []config.RunPoolConfig

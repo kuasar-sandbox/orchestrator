@@ -608,6 +608,8 @@ def live_handoff():
             endpoint = f"/sandboxes/{child}/export"
             issued = request("POST", endpoint, {**view, "ttl": "10m"})["result"]
             try:
+                if not memory:
+                    request("POST", f"/sandboxes/{child}/reset", status=204)
                 tid = request("POST", endpoint, {**view, "toTemplate": True})["result"]
                 hop = request("POST", "/sandboxes/import",
                                {"token": issued, "sandboxID": "hop-" + os.urandom(10).hex()})["sandboxID"]

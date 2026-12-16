@@ -2,11 +2,16 @@ package api
 
 import (
 	"context"
+	"fmt"
+
 	"net/http"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
+	"github.com/kuasar-sandbox/orchestrator/internal/livesource"
+	"github.com/kuasar-sandbox/orchestrator/internal/migrationtoken"
 	"github.com/kuasar-sandbox/orchestrator/internal/types"
 )
 
@@ -77,4 +82,21 @@ type protectedAPI struct{ Core }
 
 func (*protectedAPI) ExportSandbox(context.Context, string, string, bool, bool, string) (types.ExportResult, error) {
 	return types.ExportResult{}, types.ErrLiveProtected
+}
+
+func TestCreateLiveIncompatibleRuntime(t *testing.T) {
+	c := &checkpointCoreStub{create: func(context.Context, CreateReq) (*types.Sandbox, error) {
+		return nil, fmt.Errorf("private runtime path: %w", migrationtoken.ErrIncompatible)
+	}}
+	h, key := newMigrationTestHandler(t, c)
+	route := livesource.Route{Address: "127.0.0.1:8000", ExportID: "50000000-0000-4000-8000-000000000000"}
+	ref, err := route.Locator(manifest.RuntimeIdentity{Basename: "guest.bundle", Digest: strings.Repeat("b", 64)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := types.TemplateID{Profile: types.ProfileBare, Kind: types.KindSnp, Ref: ref}
+	r := migrationRequest(t, h, key, http.MethodPost, "/sandboxes", strings.NewReader(fmt.Sprintf(`{"templateID":%q}`, id.String())), nil)
+	if r.Code != http.StatusConflict || r.Body.String() != "{\"message\":\"target environment incompatible\"}\n" {
+		t.Fatal(r.Code, r.Body.String())
+	}
 }

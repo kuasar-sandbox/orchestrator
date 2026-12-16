@@ -98,7 +98,7 @@ node-ctl workspace export "$sid" --name project --live --checkpoint "$cid" --jso
 
 **下线源节点。** 先让所需的目标全部启动或接盘。用 `node-ctl withdraw-live "$sid" --checkpoint "$cid"` 或 `DELETE /sandboxes/{id}/checkpoints/{checkpointID}/live` 撤回发布。撤回和到期只阻止新连接。逐个检查目标 `GET /sandboxes/{id}` 的 `liveLocalized:true`，再检查源端 checkpoint 列表的 `liveStarting` 和 `liveSessions` 都为零。字段缺失或只看到零连接都不能证明已收齐。普通远程父层仍依赖原存储。`liveState`、`liveExpiresAt` 和 `liveMaxSessions` 描述发布状态、有限期限和上限。开放时删除版本或父沙箱返回 **409**。撤回后删除可先标记 `deleting`，保留现有读者所需内容直到释放。
 
-**部署。** 先在所有接收节点部署兼容的 V2 读取端和 Sandboxer。升级短引用格式前先排空旧 Live 依赖。仅独立源节点需要开启监听，使用受控的加密互联网络，确保目标可达 `advertised_addr`。外层用 APISecret 认证，内层使用 Manifest key。Conductor 安装 `sandbox-live-publish@.service`，每条准入连接使用独立 systemd 实例。握手超时只约束外层连接与交接。监听和普通整机 V2 签发开关均默认关闭，可分别启用。
+**部署。** 先在所有接收节点部署兼容的 V2 读取端和 Sandboxer。升级短引用格式前先排空旧 Live 依赖。仅独立源节点需要开启监听，使用受控的加密互联网络，确保目标可达 `advertised_addr`。外层用 APISecret 认证，内层使用 Manifest key。Conductor 安装 `sandbox-live-publish@.service`，每条准入连接使用独立 systemd 实例。生成的单元通过 `/bin/sh` 在启动 `node-ctl` 前用 `/dev/null` 预留文件描述符 3 和 4。若设置 `units.install=false`，请采用与生成模板一致的 `ExecStart`。两次 exec 均保持 systemd 主进程 PID 不变。握手超时只约束外层连接与交接。监听和普通整机 V2 签发开关均默认关闭，可分别启用。
 
 ```yaml
 checkpoint:

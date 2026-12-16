@@ -237,7 +237,12 @@ func (o *Orchestrator) ExportSandbox(ctx context.Context, apiKey, sid string, to
 
 	var states []workspace.FrozenStatus
 	version := uint16(1)
-	if o.cfg.Checkpoint.MigrationV2 && !toTemplate {
+	v2 := o.cfg.Checkpoint.MigrationV2 && !toTemplate
+	if v2 && matchesPortableImport(source.Import, artifact) {
+		// The authenticated snapshot root already carries the runtime.
+		// Reissuing the same portable view must not require opening E.
+		version, states = 2, source.Import.Status
+	} else if v2 {
 		catalog, err := o.workspaceArchiveOperation(opCtx, source, "catalog", "")
 		if err != nil {
 			return types.ExportResult{}, err
@@ -444,6 +449,19 @@ func (o *Orchestrator) ownedLocalArtifactDir(sb *types.Sandbox, source types.Res
 		}
 	}
 	return dir, nil
+}
+
+// Only an unstarted ordinary V2 import has authenticated status for this
+// exact portable pair (or the disk-only projection selected at import).
+func matchesPortableImport(m *types.ImportState, selected types.ResumeSource) bool {
+	if m == nil || !m.Imported || m.Root != nil || m.EverRan || !types.IsPortableRef(selected.Ref) {
+		return false
+	}
+	want := m.Original
+	if m.Cold && want.Kind == types.ResumeSourceSnapshot {
+		want = types.ResumeSource{Kind: types.ResumeSourceSandbox, Ref: want.SandboxRef}
+	}
+	return selected == want
 }
 
 func exportPreemptedError(sid string) error {

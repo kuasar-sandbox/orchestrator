@@ -170,8 +170,10 @@ func (s *Store) PublishLive(ctx context.Context, p LivePublication, source types
 	if !p.Active(now) {
 		return ErrLiveStale
 	}
+	// Reset replaces the current resume source, never this retained
+	// checkpoint. Keep the exact retained pair and parent as the fence.
 	var valid bool
-	err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sandbox_checkpoints c JOIN sandboxes s ON s.id=c.sandbox_id WHERE c.sandbox_id=? AND c.checkpoint_id=? AND s.instance_id=? AND s.state<>'deleting' AND s.reset_state<>'pending' AND c.source_kind=? AND c.source_ref=? AND c.sandbox_ref=?)`, p.SandboxID, p.CheckpointID, p.InstanceID, source.Kind, source.Ref, source.SandboxRef).Scan(&valid)
+	err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sandbox_checkpoints c JOIN sandboxes s ON s.id=c.sandbox_id WHERE c.sandbox_id=? AND c.checkpoint_id=? AND s.instance_id=? AND s.state<>'deleting' AND c.source_kind=? AND c.source_ref=? AND c.sandbox_ref=?)`, p.SandboxID, p.CheckpointID, p.InstanceID, source.Kind, source.Ref, source.SandboxRef).Scan(&valid)
 	if err != nil {
 		return err
 	}

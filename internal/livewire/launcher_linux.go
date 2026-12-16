@@ -130,6 +130,23 @@ func receive(c *net.UnixConn) (Launch, *os.File, error) {
 	return spec, os.NewFile(uintptr(fds[0]), "live-data"), nil
 }
 
+// The unit reserves slots 3 and 4 with /dev/null before the Go runtime
+// starts. Never overwrite arbitrary descriptors in a running process:
+// either one could be the network poller or its wakeup eventfd.
+func checkPublisherSlots() error {
+	var null unix.Stat_t
+	if err := unix.Stat("/dev/null", &null); err != nil {
+		return err
+	}
+	for fd := 3; fd <= 4; fd++ {
+		var slot unix.Stat_t
+		if err := unix.Fstat(fd, &slot); err != nil || slot.Dev != null.Dev || slot.Ino != null.Ino {
+			return errors.New("Live publisher unit must reserve descriptors 3 and 4 with /dev/null")
+		}
+	}
+	return nil
+}
+
 // ServeLauncher runs only inside the systemd publication unit. exec keeps
 // MainPID and the systemd invocation stable through the handoff.
 func ServeLauncher(args []string) error {
@@ -143,6 +160,9 @@ func ServeLauncher(args []string) error {
 	invocation, err := hex.DecodeString(os.Getenv("INVOCATION_ID"))
 	if err != nil || len(invocation) != 16 {
 		return ErrDenied
+	}
+	if err := checkPublisherSlots(); err != nil {
+		return err
 	}
 	c, err := net.DialUnix("unix", nil, Socket(args[0]))
 	if err != nil {
@@ -180,20 +200,12 @@ func ServeLauncher(args []string) error {
 		}
 	}
 	env = append(env, manifest.CustomerKeyEnv+"="+spec.ManifestKey, "KUASAR_LIVE_PREPARE_TYPE=1")
-	// Duplicate both originals above 4 before replacing either inherited FD.
-	var high []int
-	for _, f := range []*os.File{file, control} {
-		fd, e := unix.FcntlInt(f.Fd(), unix.F_DUPFD_CLOEXEC, 5)
-		if e != nil {
-			return e
-		}
-		defer unix.Close(fd)
-		high = append(high, fd)
+	// Both connections were acquired after checking the inherited slots.
+	if err = unix.Dup3(int(file.Fd()), 3, 0); err != nil {
+		return err
 	}
-	for i, fd := range high {
-		if err = unix.Dup3(fd, 3+i, 0); err != nil {
-			return err
-		}
+	if err = unix.Dup3(int(control.Fd()), 4, 0); err != nil {
+		return err
 	}
 	if err = unix.Exec(spec.Binary, argv, env); err != nil {
 		return errors.New("cannot execute Live publisher")

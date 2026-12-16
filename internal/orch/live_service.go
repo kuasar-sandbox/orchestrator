@@ -127,19 +127,32 @@ func (s *liveService) reconcile(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		changed, err := s.o.st.FinishLive(ctx, l)
-		if err != nil {
+		if err := s.o.finishLiveSession(ctx, p.SandboxID, l); err != nil {
 			return err
 		}
-		if changed {
-			sb, err := s.o.st.Get(ctx, p.SandboxID)
-			if err != nil {
-				return err
-			}
-			if sb != nil && sb.InstanceID == l.InstanceID && sb.State != types.StateDeleting {
-				s.o.requestDiskCheckpointRelease(sb.ID)
-			}
-		}
+	}
+	return nil
+}
+
+// A logical delete may already have swept the paused directory while the
+// reader pinned its root. Losing the last reader needs a fresh selection.
+// Serialize the state check and cleanup handoff with pause and resume.
+func (o *Orchestrator) finishLiveSession(ctx context.Context, sid string, l store.LiveSession) error {
+	unlock := o.lifecycle.Lock(sid)
+	defer unlock()
+	sb, err := o.st.Get(ctx, sid)
+	if err != nil {
+		return err
+	}
+	removed, err := o.st.FinishLive(ctx, l)
+	if err != nil || !removed || sb == nil || sb.InstanceID != l.InstanceID {
+		return err
+	}
+	switch sb.State {
+	case types.StatePaused:
+		o.startPausedCleanupRetry(sid)
+	case types.StateRunning:
+		o.requestDiskCheckpointRelease(sid)
 	}
 	return nil
 }

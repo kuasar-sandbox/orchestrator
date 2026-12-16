@@ -45,7 +45,7 @@ type transientPublisher struct {
 
 func (u *transientPublisher) Start(ctx context.Context, unit string) error {
 	id := strings.TrimSuffix(strings.TrimPrefix(unit, "sandbox-live-publish@"), ".service")
-	return exec.CommandContext(ctx, "systemd-run", "--quiet", "--collect", "--service-type=exec", "--unit="+unit, u.binary, "serve-live", id).Run()
+	return exec.CommandContext(ctx, "systemd-run", "--quiet", "--collect", "--service-type=exec", "--unit="+unit, "/bin/sh", "-c", livePublisherExec, "publisher", u.binary, "serve-live", id).Run()
 }
 
 func TestManagedLiveSystemd(t *testing.T) {

@@ -39,7 +39,10 @@ func (o *Orchestrator) selectLiveTemplate(ctx context.Context, sb *types.Sandbox
 		}
 		ref := manifest.Ref{Scheme: manifest.RefSchemeFile, Path: runtime.Basename, DigestScheme: "digest", Digest: runtime.Digest}
 		if _, err = restore.ResolveRuntimeBinding(ctx, "file://"+path, ref.String()); err != nil {
-			return migrationtoken.ErrIncompatible
+			if errors.Is(err, restore.ErrRuntimeIncompatible) {
+				return migrationtoken.ErrIncompatible
+			}
+			return err
 		}
 	}
 	sb.Import = &types.ImportState{Template: true, Root: &livesource.Source{Route: route}}
