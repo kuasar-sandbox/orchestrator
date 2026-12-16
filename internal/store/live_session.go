@@ -10,12 +10,12 @@ import (
 // LiveSession identifies a single independently supervised publisher. Counters
 // are derived from rows, including rows left behind by older generations.
 type LiveSession struct {
-	ID, ExportID, InstanceID           string
-	Generation                         int64
-	View, Disk, Unit, Invocation, Boot string
-	PID                                int
-	StartTicks                         int64
-	Admitted                           bool
+	ID, ExportID, InstanceID, SandboxID string
+	Generation                          int64
+	View, Disk, Unit, Invocation, Boot  string
+	PID                                 int
+	StartTicks                          int64
+	Admitted                            bool
 }
 
 const sessionFields = `session_id,export_id,instance_id,generation,view,disk,unit,invocation,boot,pid,start_ticks,admitted`
@@ -44,7 +44,7 @@ func (s *Store) ReserveLive(ctx context.Context, p LivePublication, view, disk s
 	if count >= limit || current.Starting+current.Sessions >= current.MaxSessions {
 		return l, ErrLiveBusy
 	}
-	l = LiveSession{ID: uuid.NewString(), ExportID: p.ExportID, InstanceID: p.InstanceID, Generation: p.Generation, View: view, Disk: disk}
+	l = LiveSession{SandboxID: current.SandboxID, ID: uuid.NewString(), ExportID: p.ExportID, InstanceID: p.InstanceID, Generation: p.Generation, View: view, Disk: disk}
 	l.Unit = "sandbox-live-publish@" + l.ID + ".service"
 	_, err = tx.ExecContext(ctx, `INSERT INTO live_sessions(`+sessionFields+`) VALUES(?,?,?,?,?,?,?,'','',0,0,0)`, l.ID, l.ExportID, l.InstanceID, l.Generation, view, disk, l.Unit)
 	if err != nil {
@@ -82,7 +82,11 @@ func (s *Store) AdmitLive(ctx context.Context, l LiveSession) error {
 }
 
 func (s *Store) LiveSessions(ctx context.Context) ([]LiveSession, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+sessionFields+` FROM live_sessions`)
+	// Reaping an exited publisher must work even if its plan is damaged.
+	// The foreign key keeps this metadata alive through session removal.
+	rows, err := s.db.QueryContext(ctx, `SELECT `+sessionFields+`,
+ (SELECT p.sandbox_id FROM live_publications p WHERE p.export_id=live_sessions.export_id)
+ FROM live_sessions`)
 	if err != nil {
 		return nil, err
 	}
@@ -90,7 +94,7 @@ func (s *Store) LiveSessions(ctx context.Context) ([]LiveSession, error) {
 	var out []LiveSession
 	for rows.Next() {
 		var l LiveSession
-		if err = rows.Scan(&l.ID, &l.ExportID, &l.InstanceID, &l.Generation, &l.View, &l.Disk, &l.Unit, &l.Invocation, &l.Boot, &l.PID, &l.StartTicks, &l.Admitted); err != nil {
+		if err = rows.Scan(&l.ID, &l.ExportID, &l.InstanceID, &l.Generation, &l.View, &l.Disk, &l.Unit, &l.Invocation, &l.Boot, &l.PID, &l.StartTicks, &l.Admitted, &l.SandboxID); err != nil {
 			return nil, err
 		}
 		out = append(out, l)

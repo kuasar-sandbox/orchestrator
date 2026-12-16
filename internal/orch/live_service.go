@@ -132,11 +132,7 @@ func (s *liveService) reconcile(ctx context.Context) error {
 		if !gone {
 			continue
 		}
-		p, err := s.o.st.LiveByExport(ctx, l.ExportID)
-		if err != nil {
-			return err
-		}
-		if err := s.finishLiveSession(ctx, p.SandboxID, l); err != nil {
+		if err := s.finishLiveSession(ctx, l.SandboxID, l); err != nil {
 			return err
 		}
 	}
