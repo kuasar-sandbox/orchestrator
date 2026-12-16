@@ -478,19 +478,42 @@ def live_handoff():
                       {"token": single, "sandboxID": "single-" + os.urandom(10).hex()})["sandboxID"]
         live.add(one)
         assert control(one, "project", "export", {})["result"].startswith("kwt1.")
-        assert sorted(obj["metadata"]["role"] for obj in objects(one)) == ["E", "overlay"]
-        delete(one)
+        staged = {obj["id"]: obj["metadata"]["role"] for obj in objects(one)}
+        assert sorted(staged.values()) == ["E", "overlay"]
+
+        def wait_publisher():
+            deadline = time.monotonic() + 60
+            while True:
+                listing = request("GET", f"/sandboxes/{source}/checkpoints")["checkpoints"]
+                item = next(row for row in listing if row["checkpointID"] == saved)
+                assert item["liveMaxSessions"] == 1
+                if item["liveSessions"] == item["liveStarting"] == 0:
+                    break
+                if time.monotonic() > deadline:
+                    raise TimeoutError("single-slot export did not release its publisher")
+                time.sleep(.2)
+
+        wait_publisher()
+        request("POST", f"/sandboxes/{one}/connect", {"timeout": 600})
+        wait_running(one, "staged-memory", time.monotonic())
+        assert guest(one, "cat /proc/sys/kernel/random/boot_id", capture=True) == boot_id
+        check(one)
+        pause(one, False)
         deadline = time.monotonic() + 60
         while True:
-            listing = request("GET", f"/sandboxes/{source}/checkpoints")["checkpoints"]
-            item = next(row for row in listing if row["checkpointID"] == saved)
-            assert item["liveMaxSessions"] == 1
-            if item["liveSessions"] == item["liveStarting"] == 0:
+            active = {obj["id"]: obj["metadata"]["role"] for obj in objects(one) if not obj.get("deleted")}
+            if staged.keys().isdisjoint(active) and list(active.values()).count("overlay") == 2:
                 break
             if time.monotonic() > deadline:
-                raise TimeoutError("single-slot export did not release its publisher")
+                raise TimeoutError("Workspace staging objects retained after successor")
             time.sleep(.2)
+        wait_publisher()
         request("DELETE", path + "/live", status=204)
+        request("POST", f"/sandboxes/{one}/connect", {"timeout": 600})
+        wait_running(one, "staged-offline", time.monotonic())
+        check(one)
+        guest(one, 'test "$(cat /workspace-1/test)" = separate')
+        delete(one)
 
         disk = export("initial-disk", "workspace", "export", source, "--name", "project")
         export("repeat-disk", "workspace", "export", source, "--name", "project")

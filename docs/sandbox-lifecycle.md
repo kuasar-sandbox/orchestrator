@@ -1130,13 +1130,19 @@ cancellation stops waiting, not an accepted Reset operation. Retries join the sa
 ID until success or a definitive failure has committed.
 
 The parent persists one Reset operation ID per automatic terminal opportunity in the same dead
-transaction. The worker uses the shared SDK through `sandbox-ctl reset --checkpoint-dir ...
+transaction. For ordinary disks the worker uses the shared SDK through `sandbox-ctl reset --checkpoint-dir ...
 --sandbox-id ... --instance-id ... --run-id ... --operation-id ... --json`. Under exclusive source
 ownership it validates every disk's identity/capacity/readiness/dependencies, fixes all versions with
 one operation identity, validates/replays partial output and creates standard Sandbox E. Only an
 exact parent/terminal/operation commit publishes E-only ResumeSource and paused. Outputs always
 belong to the parent; Reset neither consumes a user checkpoint nor occupies its long-term quota.
 The configured sandbox-ctl must come from the declared sandboxer dependency version.
+
+For a Live root or disk the tenant's workspace storage helper opens the checkpoint's private
+bindings and calls the same SDK. After fencing the terminated run, Reset compares each pending
+attach with the slot in the recovered E. An empty slot drops the intent. A matching disk keeps
+its dependencies. A different source or capacity fails Reset. The resolved plan and E become
+visible together, without sending another descriptor or contacting a replacement runner.
 
 Manual requests join pending automatic work. Definitive failure durably marks failed and keeps original
 deadAt/result/data; automatic operations also record autoResetError. Duplicates, scans and restart never automatically retry

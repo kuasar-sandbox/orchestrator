@@ -13,6 +13,7 @@ import (
 	"github.com/kuasar-sandbox/orchestrator/internal/workspace"
 	"github.com/kuasar-sandbox/sandboxer/pkg/artifact"
 	rtconfig "github.com/kuasar-sandbox/sandboxer/pkg/config"
+	"github.com/kuasar-sandbox/sandboxer/pkg/ctl"
 	"github.com/kuasar-sandbox/sandboxer/pkg/live"
 	"github.com/kuasar-sandbox/sandboxer/pkg/snapshot"
 	"github.com/kuasar-sandbox/sandboxer/pkg/snapshotfile"
@@ -57,6 +58,76 @@ func liveStorage(ctx context.Context, req Request, key string) (out Result, retE
 		return out, err
 	}
 	return out, owner.Close()
+}
+
+// The normal reset launcher opens bare storage. A run with received roots
+// or hot-attached disks needs its checkpoint-scoped Live access first.
+func resetLiveStorage(ctx context.Context, req Request, key string) (out Result, retErr error) {
+	if !filepath.IsAbs(req.SourceDir) || req.ResetRun == nil || req.ResetRun.Validate() != nil || req.ResetID == "" {
+		return out, ErrSelection
+	}
+	base, err := StorageContext(ctx, req.ManifestConfig, key)
+	if err != nil {
+		return out, err
+	}
+	defer func() { retErr = errors.Join(retErr, base.Close()) }()
+	storage, access, err := base.OpenCheckpointLiveAccess(ctx, req.SourceDir)
+	if err != nil {
+		return out, err
+	}
+	if access != nil {
+		defer func() { retErr = errors.Join(retErr, access.Close()) }()
+	}
+	out.ResetRef, err = storage.ResetCurrentDisks(ctx, req.SourceDir, *req.ResetRun, req.ResetID)
+	return out, err
+}
+
+// Reset has fenced the old run. Its recovered E is now the authority for
+// whether a lost hot-bind reply actually published a medium. Recover the
+// same private source identity that the runner pinned in SlotBinding.
+func (a *workspaceArchive) resetLiveBind(ctx context.Context, req *ctl.BindDiskRequest) (ctl.DiskState, error) {
+	var result ctl.DiskState
+	if req == nil || !req.ReconcileOnly || req.ValidateLive(0) != nil || req.Disk.Size == nil || len(req.LiveFrom) != 1 {
+		return result, ErrSelection
+	}
+	for _, d := range a.config.Boot.Disks {
+		if d.Name != req.SlotName || d.Slot == nil {
+			continue
+		}
+		result.Name = d.Name
+		if d.Unbound() {
+			result.State = "unbound"
+			return result, nil
+		}
+		if d.Binding.SizeBytes != *req.Disk.Size {
+			return result, artifact.ErrDiskLayout
+		}
+		owner, err := a.base.OpenLiveCheckpoint(ctx, filepath.Join(a.dir, ".live", "binds", req.AttemptID))
+		if err != nil {
+			return result, err
+		}
+		defer owner.Close()
+		if _, ok := owner.BindingID(req.LiveFrom[0].Source); !ok {
+			return result, artifact.ErrDiskLayout
+		}
+		access := a.base.WithLiveOwner(owner)
+		disk := req.Disk
+		disk.BaseFromRefs = slices.Clone(disk.BaseFromRefs)
+		if disk.Base, err = access.ScopeLiveRef(disk.Base); err != nil {
+			return result, err
+		}
+		for i, raw := range disk.BaseFromRefs {
+			if disk.BaseFromRefs[i], err = access.ScopeLiveRef(raw); err != nil {
+				return result, err
+			}
+		}
+		if d.Binding.SourceID != disk.Identity() {
+			return result, artifact.ErrDiskLayout
+		}
+		result.State = "ready"
+		return result, nil
+	}
+	return result, artifact.ErrDiskLayout
 }
 
 // PortableArtifactRefs enumerates the disk dependencies of a frozen E for

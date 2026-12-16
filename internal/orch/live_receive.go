@@ -223,6 +223,10 @@ func (o *Orchestrator) dialLive(ctx context.Context, sb *types.Sandbox, in liveI
 	switch {
 	case errors.Is(err, livewire.ErrClosed):
 		return nil, nil, api.ErrWorkspaceConflict
+	case errors.Is(err, context.DeadlineExceeded):
+		return nil, nil, errors.Join(api.ErrWorkspaceUnavailable, livewire.ErrUnreached, context.DeadlineExceeded)
+	case errors.Is(err, context.Canceled):
+		return nil, nil, context.Canceled
 	case errors.Is(err, livewire.ErrUnreached):
 		return nil, nil, errors.Join(api.ErrWorkspaceUnavailable, livewire.ErrUnreached)
 	case errors.Is(err, livewire.ErrBusy):

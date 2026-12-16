@@ -18,6 +18,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -103,6 +104,9 @@ func header(r *bufio.Reader) (string, http.Header, error) {
 	h := http.Header{}
 	for total := 0; total < maxHeader; {
 		raw, err := r.ReadSlice('\n')
+		if errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, net.ErrClosed) {
+			return "", nil, err
+		}
 		total += len(raw)
 		if err != nil || total > maxHeader || !bytes.HasSuffix(raw, []byte("\r\n")) {
 			return "", nil, ErrProtocol
@@ -257,6 +261,13 @@ func Dial(ctx context.Context, r Request, secret string) (*net.TCPConn, []byte, 
 		conn.SetDeadline(until)
 	}
 	raw, err := exchange(conn, r, secret)
+	// The socket deadline and the context's close callback can race.
+	// Neither timeout has delivered an authenticated connection to a caller.
+	if errors.Is(err, net.ErrClosed) && ctx.Err() != nil {
+		err = ctx.Err()
+	} else if errors.Is(err, os.ErrDeadlineExceeded) {
+		err = context.DeadlineExceeded
+	}
 	if err == nil && !stop() {
 		err = ctx.Err()
 	}

@@ -10,6 +10,7 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
 	"github.com/kuasar-sandbox/orchestrator/internal/livesource"
 	"github.com/kuasar-sandbox/orchestrator/internal/types"
+	rtconfig "github.com/kuasar-sandbox/sandboxer/pkg/config"
 )
 
 func liveFixture(t *testing.T, s *Store, id string, limit int) (LivePublication, types.ResumeSource) {
@@ -202,6 +203,51 @@ func TestLiveSchemaUpgradePreservesExistingRows(t *testing.T) {
 		if e = next.Close(); e != nil {
 			t.Fatal(e)
 		}
+	}
+}
+
+func TestLiveResetCommitsResolvedBindingsWithRoot(t *testing.T) {
+	st, ctx := testStore(t), t.Context()
+	sb := sandboxInsertFixture("live-reset", 0)
+	sb.AutoReset = true
+	disk := rtconfig.DiskV1{Kind: "disk", Version: 1, Base: manifest.NewLiveObjectRef([32]byte{3}).String()}
+	sb.Import = &types.ImportState{Revision: 5, EverRan: true, Disks: []types.LiveDiskBinding{
+		{Name: "empty", Run: sb.RunID, Disk: disk, Pending: true},
+		{Name: "bound", Run: sb.RunID, Disk: disk, Pending: true, Alias: "disk"},
+	}}
+	if err := st.InsertSandbox(ctx, sb); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := st.CommitSandboxDead(ctx, sb); !ok || err != nil {
+		t.Fatal("terminal", ok, err)
+	}
+	dead, err := st.Get(ctx, sb.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := types.ResumeSource{Kind: types.ResumeSourceSandbox, Ref: "file://recovered.sandbox"}
+	if ok, err := st.CommitSandboxReset(ctx, dead, src); ok || !errors.Is(err, ErrLiveStale) {
+		t.Fatal("unresolved", ok, err)
+	}
+	dead.Import.Disks = dead.Import.Disks[1:]
+	dead.Import.Disks[0].Pending = false
+	stale := *dead
+	stale.DeadToken += "-old"
+	if ok, err := st.CommitSandboxReset(ctx, &stale, src); ok || err != nil {
+		t.Fatal("stale", ok, err)
+	}
+	got, err := st.Get(ctx, sb.ID)
+	if err != nil || got.State != types.StateDead || got.ResumeSource == src || got.Import.Revision != 5 ||
+		len(got.Import.Disks) != 2 || !got.Import.Disks[0].Pending || !got.Import.Disks[1].Pending {
+		t.Fatal("stale commit mutated pending state", err)
+	}
+	if ok, err := st.CommitSandboxReset(ctx, dead, src); !ok || err != nil {
+		t.Fatal("commit", ok, err)
+	}
+	got, err = st.Get(ctx, sb.ID)
+	if err != nil || got.State != types.StatePaused || got.ResumeSource != src || got.Import.Revision != 6 ||
+		len(got.Import.Disks) != 1 || got.Import.Disks[0].Pending || got.Import.Disks[0].Alias != "disk" {
+		t.Fatal("root and disk resolution not committed together", err)
 	}
 }
 

@@ -62,11 +62,30 @@ func (s *Store) CommitSandboxReset(ctx context.Context, sb *types.Sandbox, sourc
 	if sb == nil || sb.State != types.StateDead || sb.ResetState != "pending" || sb.ResetID == "" || source.Kind != types.ResumeSourceSandbox || !source.Valid() {
 		return false, errors.New("store: invalid reset commit")
 	}
-	r, err := s.db.ExecContext(ctx, `UPDATE sandboxes SET state='paused',resume_source_kind=?,resume_source_ref=?,resume_sandbox_ref='',
+	// The dead token and pending Reset fence this incarnation. Publish the
+	// resolved disk intent and the recovered root in the same guarded write.
+	var plan any
+	if sb.Import != nil {
+		for _, disk := range sb.Import.Disks {
+			if disk.Pending {
+				return false, ErrLiveStale
+			}
+		}
+		next := *sb.Import
+		next.Revision++
+		prepared := *sb
+		prepared.Import = &next
+		encrypted, err := s.encryptWorkspacePlan(&prepared)
+		if err != nil {
+			return false, err
+		}
+		plan = encrypted
+	}
+	r, err := s.db.ExecContext(ctx, `UPDATE sandboxes SET state='paused',resume_source_kind=?,resume_source_ref=?,resume_sandbox_ref='',workspace_plan_enc=COALESCE(?,workspace_plan_enc),
 	 dead_unix=0,dead_token='',dead_run_id='',sandbox_result_run_id='',sandbox_result_json='',
 	 reset_state='succeeded',reset_automatic=0,reset_error='',auto_reset_error='',pressure_version=pressure_version+1
 	 WHERE id=? AND instance_id=? AND state='dead' AND dead_token=? AND pressure_version=? AND reset_id=? AND reset_state='pending'`,
-		string(source.Kind), source.Ref, sb.ID, sb.InstanceID, sb.DeadToken, sb.PressureVersion, sb.ResetID)
+		string(source.Kind), source.Ref, plan, sb.ID, sb.InstanceID, sb.DeadToken, sb.PressureVersion, sb.ResetID)
 	if err != nil {
 		return false, err
 	}

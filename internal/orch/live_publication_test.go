@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -29,6 +30,7 @@ import (
 	"github.com/kuasar-sandbox/orchestrator/internal/workspace"
 	"github.com/kuasar-sandbox/orchestrator/internal/workspacedisk"
 	rtconfig "github.com/kuasar-sandbox/sandboxer/pkg/config"
+	diskctl "github.com/kuasar-sandbox/sandboxer/pkg/ctl"
 	"github.com/kuasar-sandbox/sandboxer/pkg/live"
 	"github.com/kuasar-sandbox/sandboxer/pkg/sandboxfile"
 	"github.com/kuasar-sandbox/sandboxer/pkg/snapshot"
@@ -267,10 +269,11 @@ func TestManagedLiveSystemd(t *testing.T) {
 		t.Fatal("template not durable", err)
 	}
 	waitReleased()
-	binding, err := newLiveDisk("another", d, *origin, nil)
+	binding, err := newLiveDisk("reserved", d, *origin, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	binding.Attempt, binding.Run = diskctl.NewBindAttemptID(), fresh.RunID
 	fresh.Import.Disks = append(fresh.Import.Disks, binding)
 	if err = receiver.st.SaveImport(ctx, fresh); err != nil {
 		t.Fatal("add dependency", err)
@@ -285,6 +288,9 @@ func TestManagedLiveSystemd(t *testing.T) {
 	if !receiver.LiveLocalized(ctx, fresh) {
 		t.Fatal("disk not localized")
 	}
+	// Use real private receiver metadata with a recovered E. Neither
+	// reconciliation nor a conflicting identity may dial the publisher.
+	testLiveResetSlots(t, receiver, fresh, binding, portable, data)
 	req := livewire.Request{Authority: route.Address, ExportID: route.ExportID, View: "workspace", Disk: "work"}
 	conn, rawView, err := livewire.Dial(ctx, req, sb.APISecret)
 	if err != nil {
@@ -374,6 +380,8 @@ func TestLiveFirstLaunchFailurePolicy(t *testing.T) {
 	}{
 		{"live_source", errors.Join(api.ErrWorkspaceUnavailable, livewire.ErrBusy), false},
 		{"live_source", api.ErrNotAllowed, true},
+		{"live_source", livewire.ErrDenied, true},
+		{"live_source", livewire.ErrProtocol, true},
 		{"live_source", livesource.ErrInvalid, true},
 		{"artifact_prepare", errors.New("wrong S/E pair"), true},
 		{"runtime", errors.New("guest launch failed"), true},
@@ -507,5 +515,150 @@ func TestLiveColdViewAtFirstConnect(t *testing.T) {
 				t.Fatal("lost S/E for retry")
 			}
 		}
+	}
+}
+
+func TestLiveHandshakeTimeoutAllowsSameImportRetry(t *testing.T) {
+	o, sb, _ := runningWorkspaceFixture(t)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	route := livesource.Route{Address: listener.Addr().String(), ExportID: "50000000-0000-4000-8000-000000000000"}
+	sb.APISecret = strings.Repeat("1", 64)
+	sb.Import = &types.ImportState{Imported: true, Root: &livesource.Source{Route: route}}
+	in := liveInputs(sb)[0]
+	// Withhold the first response after accepting the client's proof. The
+	// second exchange uses the exact same import and publication.
+	serve := func(reply bool) error {
+		conn, err := listener.Accept()
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		conn.SetDeadline(time.Now().Add(5 * time.Second))
+		ch, err := livewire.Accept(conn, route.Address)
+		if err != nil {
+			return err
+		}
+		if err = ch.Authenticate(conn, sb.APISecret); err != nil {
+			return err
+		}
+		if !reply {
+			_, err = conn.Read(make([]byte, 1))
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return livewire.ErrProtocol
+		}
+		data, err := ch.Success(sb.APISecret, []byte("{}"))
+		if err != nil {
+			return err
+		}
+		_, err = conn.Write(data)
+		return err
+	}
+	done := make(chan error, 1)
+	go func() {
+		if err := serve(false); err != nil {
+			done <- err
+			return
+		}
+		done <- serve(true)
+	}()
+	o.cfg.Checkpoint.LiveListen.HandshakeTimeout = "500ms"
+	conn, _, err := o.dialLive(t.Context(), sb, in)
+	if conn != nil {
+		conn.Close()
+		t.Fatal("handoff on timeout")
+	}
+	if !errors.Is(err, api.ErrWorkspaceUnavailable) || !errors.Is(err, context.DeadlineExceeded) || failedFirstLiveImport(sb, launchFailed("live_source", err)) {
+		t.Fatal("terminal handshake timeout", err)
+	}
+	o.cfg.Checkpoint.LiveListen.HandshakeTimeout = "5s"
+	conn, raw, err := o.dialLive(t.Context(), sb, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
+	if err = <-done; err != nil || string(raw) != "{}" {
+		t.Fatal("retry", err)
+	}
+}
+
+func testLiveResetSlots(t *testing.T, o *Orchestrator, sb *types.Sandbox, binding types.LiveDiskBinding, cfg rtconfig.PortableSandboxConfig, data []byte) {
+	t.Helper()
+	ctx := t.Context()
+	dir := filepath.Join(sb.BaseDir, "checkpoint")
+	st, err := workspacedisk.StorageContext(ctx, o.cfg.ManifestConfig, sb.ManifestKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	owner, err := st.OpenLiveCheckpoint(ctx, filepath.Join(dir, ".live", "binds", binding.Attempt))
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, ok := owner.BindingID(binding.Alias)
+	if err := owner.Close(); err != nil || !ok {
+		t.Fatal("private disk binding", err)
+	}
+	pinned := binding.Disk
+	r, err := manifest.ParseBaseRef(pinned.Base)
+	if err != nil || pinned.Size == nil {
+		t.Fatal("disk graph", err)
+	}
+	r.Source = "b" + id
+	pinned.Base = r.String()
+	for _, state := range []string{"empty", "committed", "conflict"} {
+		t.Run("reset-"+state, func(t *testing.T) {
+			old := cloneSandbox(sb)
+			old.DeadRunID = binding.Run
+			intent := binding
+			intent.Pending = true
+			old.Import.Disks = []types.LiveDiskBinding{intent}
+			slot := &cfg.Boot.Disks[1]
+			if state != "empty" {
+				slot.PureBlock, slot.Base = true, pinned.Base
+				slot.Binding = &rtconfig.SlotBinding{ID: "medium", SizeBytes: *pinned.Size, SourceID: pinned.Identity()}
+				if state == "conflict" {
+					slot.Binding.SourceID = "another-medium"
+				}
+			}
+			raw, err := rtconfig.MarshalPortableSandboxConfig(&cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			e, err := sandboxfile.BuildSource(sparse.Dense(bytes.NewReader(data), uint64(len(data))), nil, raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sink := snapshot.NewFileSink(dir, sb.ID, nil, false, nil)
+			defer sink.Close()
+			ref, path, err := sink.AbsorbSandbox(ctx, e)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = sink.CommitSandbox(ctx, ref, path); err != nil {
+				t.Fatal(err)
+			}
+			err = o.reconcileResetLiveDisks(ctx, old, types.ResumeSource{Kind: types.ResumeSourceSandbox, Ref: ref})
+			got := old.Import.Disks
+			switch state {
+			case "empty":
+				if err != nil || len(got) != 0 {
+					t.Fatal("undelivered intent", err)
+				}
+			case "committed":
+				if err != nil || len(got) != 1 || got[0].Pending || got[0].Attempt != binding.Attempt {
+					t.Fatal("lost reply", err)
+				}
+			case "conflict":
+				if !errors.Is(err, api.ErrWorkspaceConflict) || len(got) != 1 || !got[0].Pending {
+					t.Fatal("unexpected medium", err)
+				}
+			}
+		})
 	}
 }

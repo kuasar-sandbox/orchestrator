@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 
@@ -152,11 +151,10 @@ func (o *Orchestrator) receiveWorkspace(ctx context.Context, sb *types.Sandbox, 
 	var selected []string
 	if status.NeedsSource {
 		if sb.ResumeSource.Kind == types.ResumeSourceSnapshot {
-			// The S/E and E-only scopes differ. Keep the reusable workspace view
-			// separate so a later memory launch can bind the primary receiver.
-			root.view = "sandbox"
-			root.dir = filepath.Join(sb.BaseDir, "workspace-receiver")
-			req.SourceDir = root.dir
+			// Share the cold binding, never the default whole-machine scope.
+			// Both are owned by checkpoint GC and its persistent reader pins.
+			root.view, root.alias = "sandbox", types.LiveColdAlias
+			req.Source = sb.Import.ColdSource().Ref
 		}
 		inventory := root.source.SandboxRefs()
 		for _, i := range root.source.WorkspaceIndexes[req.Name] {
@@ -223,14 +221,21 @@ func (o *Orchestrator) callWorkspaceStorage(ctx context.Context, key string, req
 		// keep Run waiting for the full transfer and trip WaitDelay.
 		cmd.Stderr = os.Stderr
 	}
+	reset := req.Operation == "live-reset" || req.Operation == "reset-live-bind"
 	if err := cmd.Run(); err != nil || output.truncated || ctx.Err() != nil {
 		o.log.Warn("workspace storage helper result unavailable", "err", err, "context_err", ctx.Err(), "stderr", stderr.String(), "output_truncated", output.truncated)
 		if ctx.Err() != nil {
 			return result, ctx.Err()
 		}
+		if reset && (output.truncated || cmd.ProcessState != nil && (cmd.ProcessState.ExitCode() < 0 || cmd.ProcessState.ExitCode() == 75)) {
+			return result, errResetInterrupted
+		}
 		return result, api.ErrWorkspaceUnavailable
 	}
 	if err := strictjson.Decode(output.Bytes(), &result); err != nil {
+		if reset {
+			return result, errResetInterrupted
+		}
 		return result, api.ErrWorkspaceUnavailable
 	}
 	switch result.Error {

@@ -79,6 +79,10 @@ func main() {
 		err = livewire.ServeLauncher(os.Args[2:])
 	case "workspace-storage":
 		err = workspaceStorageCmd(os.Stdin, os.Stdout)
+		if errors.Is(err, context.Canceled) {
+			// Preserve a handled termination as a retryable interruption for Reset.
+			os.Exit(75)
+		}
 	case "check-snapshot-runtime":
 		err = checkSnapshotRuntimeCmd(os.Stdin, os.Stdout)
 	case "checkpoint-capture":

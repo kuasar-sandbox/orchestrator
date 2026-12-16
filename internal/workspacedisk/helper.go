@@ -30,10 +30,13 @@ const MaxExportResultBytes = (rtconfig.MaxPortableLayerRefs+1)*(6*(rtconfig.MaxP
 // Request is a private, bounded conductor-to-child request. No tenant key is
 // serialized; only this short-lived process receives the selected manifest key.
 type Request struct {
-	LiveRefs                             []string `json:",omitempty"`
-	HolderExecutable                     string   `json:",omitempty"`
-	DataFD                               int      `json:",omitempty"`
-	SandboxID, CheckpointID, Snapshot    string   `json:",omitempty"`
+	ResetRun                             *artifact.CurrentRun `json:",omitempty"`
+	ResetID                              string               `json:",omitempty"`
+	ResetBind                            *ctl.BindDiskRequest `json:",omitempty"`
+	LiveRefs                             []string             `json:",omitempty"`
+	HolderExecutable                     string               `json:",omitempty"`
+	DataFD                               int                  `json:",omitempty"`
+	SandboxID, CheckpointID, Snapshot    string               `json:",omitempty"`
 	Operation                            string
 	Source, SourceDir, Name, Publication string
 	ManifestConfig, RefLocationParent    string
@@ -42,6 +45,7 @@ type Request struct {
 	Locations                            rtconfig.RefLocations `json:",omitempty"`
 }
 type Result struct {
+	ResetRef   string                   `json:",omitempty"`
 	LiveRefs   []string                 `json:",omitempty"`
 	Catalog    *Catalog                 `json:",omitempty"`
 	LiveStatus *artifact.LiveReadiness  `json:",omitempty"`
@@ -55,6 +59,7 @@ type Result struct {
 
 func (r *Result) UnmarshalJSON(raw []byte) error {
 	var wire struct {
+		ResetRef   string
 		LiveRefs   []string
 		Catalog    *Catalog
 		LiveStatus *artifact.LiveReadiness
@@ -68,7 +73,7 @@ func (r *Result) UnmarshalJSON(raw []byte) error {
 	if err := strictjson.Decode(raw, &wire); err != nil {
 		return err
 	}
-	out := Result{LiveRefs: wire.LiveRefs, Catalog: wire.Catalog, LiveStatus: wire.LiveStatus, LivePlan: wire.LivePlan, Error: wire.Error, Entries: wire.Entries, States: wire.States, Disk: wire.Disk}
+	out := Result{ResetRef: wire.ResetRef, LiveRefs: wire.LiveRefs, Catalog: wire.Catalog, LiveStatus: wire.LiveStatus, LivePlan: wire.LivePlan, Error: wire.Error, Entries: wire.Entries, States: wire.States, Disk: wire.Disk}
 	if wire.Report != nil {
 		report, err := artifact.DecodeDiskReport(wire.Report)
 		if err != nil {
@@ -133,6 +138,9 @@ func Serve(ctx context.Context, in io.Reader, out io.Writer) error {
 }
 
 func execute(ctx context.Context, req Request, key string) (out Result, retErr error) {
+	if req.Operation == "live-reset" {
+		return resetLiveStorage(ctx, req, key)
+	}
 	if req.Operation == "live-receive" || req.Operation == "live-status" {
 		return liveStorage(ctx, req, key)
 	}
@@ -142,7 +150,7 @@ func execute(ctx context.Context, req Request, key string) (out Result, retErr e
 		}
 		return out, AuthorizeLayers(ctx, *req.Disk, req.Locations, Options{ManifestConfig: req.ManifestConfig, ManifestKey: key})
 	}
-	if req.Operation != "live-dependencies" && req.Operation != "catalog" && req.Operation != "list" && req.Operation != "export" && req.Operation != "live-plan" {
+	if req.Operation != "reset-live-bind" && req.Operation != "live-dependencies" && req.Operation != "catalog" && req.Operation != "list" && req.Operation != "export" && req.Operation != "live-plan" {
 		return out, ErrSelection
 	}
 	a, err := openArchive(ctx, req, key)
@@ -150,6 +158,14 @@ func execute(ctx context.Context, req Request, key string) (out Result, retErr e
 		return out, err
 	}
 	defer func() { retErr = errors.Join(retErr, a.close()) }()
+	if req.Operation == "reset-live-bind" {
+		slot, err := a.resetLiveBind(ctx, req.ResetBind)
+		if err != nil {
+			return out, err
+		}
+		out.States = []ctl.DiskState{slot}
+		return out, nil
+	}
 	if req.Operation == "live-dependencies" {
 		out.LiveRefs, err = a.liveDependencies(ctx, req.Name, req.Snapshot)
 		return out, err

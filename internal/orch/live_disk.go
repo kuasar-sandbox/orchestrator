@@ -12,6 +12,7 @@ import (
 	"github.com/kuasar-sandbox/orchestrator/internal/livesource"
 	"github.com/kuasar-sandbox/orchestrator/internal/types"
 	"github.com/kuasar-sandbox/orchestrator/internal/workspace"
+	"github.com/kuasar-sandbox/orchestrator/internal/workspacedisk"
 	rtconfig "github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/ctl"
 )
@@ -80,6 +81,49 @@ func (o *Orchestrator) reconcileLiveDisks(ctx context.Context, sb *types.Sandbox
 		}
 		if err = o.saveLiveDisks(ctx, sb); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+// Work on the detached Reset row. Only CommitSandboxReset may publish the
+// result, alongside the recovered E. Never ask a new run to reconcile an
+// attempt belonging to its predecessor or send it another descriptor.
+func (o *Orchestrator) reconcileResetLiveDisks(ctx context.Context, sb *types.Sandbox, source types.ResumeSource) error {
+	if sb.Import == nil {
+		return nil
+	}
+	for i := len(sb.Import.Disks) - 1; i >= 0; i-- {
+		disk := sb.Import.Disks[i]
+		if !disk.Pending {
+			continue
+		}
+		if disk.Run == "" || disk.Run != sb.DeadRunID {
+			return api.ErrWorkspaceConflict
+		}
+		dir, err := o.ownedLocalArtifactDir(sb, source)
+		if err != nil {
+			return err
+		}
+		bind := liveBindRequest(disk)
+		bind.ReconcileOnly = true
+		result, err := o.callWorkspaceStorage(ctx, sb.ManifestKey, workspacedisk.Request{
+			Operation: "reset-live-bind", SourceDir: dir, Source: checkpointFile(source.Ref),
+			ManifestConfig: o.cfg.ManifestConfig, ResetBind: &bind,
+		})
+		if err != nil {
+			return err
+		}
+		if len(result.States) != 1 || result.States[0].Name != disk.Name {
+			return api.ErrWorkspaceConflict
+		}
+		switch result.States[0].State {
+		case "unbound":
+			sb.Import.Disks = slices.Delete(sb.Import.Disks, i, i+1)
+		case "ready":
+			sb.Import.Disks[i].Pending = false
+		default:
+			return api.ErrWorkspaceConflict
 		}
 	}
 	return nil
