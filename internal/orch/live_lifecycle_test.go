@@ -503,8 +503,18 @@ func TestLiveDeletingParentHidesUnpublishedSibling(t *testing.T) {
 	if ok, err := o.st.BeginSandboxDelete(ctx, sb); err != nil || !ok {
 		t.Fatal(ok, err)
 	}
-	after, err := o.ListCheckpoints(ctx, key, sb.ID)
-	if err != nil || len(after) != 1 || after[0].CheckpointID != "held" || !after[0].Deleting || after[0].DeletingAt == 0 || after[0].LiveSessions != 1 {
-		t.Fatal("draining", after, err)
+	for _, enabled := range []bool{true, false} {
+		o.cfg.Checkpoint.LiveListen.Enabled = enabled
+		after, err := o.ListCheckpoints(ctx, key, sb.ID)
+		if err != nil || len(after) != 1 || after[0].CheckpointID != "held" || !after[0].Deleting || after[0].DeletingAt == 0 || after[0].LiveSessions != 1 {
+			t.Fatal("draining", enabled, after, err)
+		}
+	}
+	if removed, err := o.st.FinishLive(ctx, l); err != nil || !removed {
+		t.Fatal(removed, err)
+	}
+	o.cfg.Checkpoint.LiveListen.Enabled = true
+	if after, err := o.ListCheckpoints(ctx, key, sb.ID); err != nil || len(after) != 0 {
+		t.Fatal("after last release", after, err)
 	}
 }

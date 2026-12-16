@@ -33,13 +33,16 @@ func (o *Orchestrator) ListCheckpoints(ctx context.Context, apiKey, sid string) 
 	if current.InstanceID != sb.InstanceID {
 		return nil, api.ErrNotFound
 	}
+	// Keep the ordinary durable list on nodes without Live publication.
+	// A listener may be disabled while old publications are draining.
+	draining := current.State == types.StateDeleting && (o.cfg.Checkpoint.LiveListen.Enabled || len(states) > 0)
 	out := make([]api.CheckpointInfo, 0, len(checkpoints))
 	for _, checkpoint := range checkpoints {
 		p := states[checkpoint.ID]
 		// The parent has logically removed all its checkpoints. Keep
 		// reporting draining publications with their original tombstone
 		// time, never advertise an unpinned sibling as selectable.
-		if current.State == types.StateDeleting && p.DeletingAt == 0 {
+		if draining && p.DeletingAt == 0 {
 			continue
 		}
 		if p.ExportID == "" && !o.cfg.Checkpoint.LiveListen.Enabled {
