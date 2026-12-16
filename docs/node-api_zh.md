@@ -72,6 +72,8 @@ curl --fail-with-body -X POST "${E2B_API_URL}/sandboxes/${SANDBOX_ID}/export" \
 
 Live Export 允许目标节点按需读源节点的冻结版本，同时在本机后台接收。每个目标都要接收自己的副本。签发时不会向共享存储上传新制品。若签发后就要关闭源节点，请先完成普通导出。
 
+带内存恢复建议使用低延迟链路。Guest 访问仍由源节点提供的内存页时，缺页处理可能需要等待一次网络往返。连续缺页会延迟首次握手，严重时可能超时。评估耗时请从 Import 计到第一条 Guest 命令成功。慢链路优先选普通导出。只需要磁盘内容时，可在 Import 指定 `memory:false` 冷启动，原进程状态不会恢复。
+
 在源节点调用 `POST /sandboxes/{id}/pause`，请求体为 `{"checkpoint":true}`。从响应或 `GET /sandboxes/{id}/checkpoints` 取得 `checkpointID`。下列操作共用同一个沙箱和 checkpoint 的冻结内容、有效期与连接名额。父沙箱可以继续运行。
 
 ```sh

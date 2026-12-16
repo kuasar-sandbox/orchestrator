@@ -72,6 +72,8 @@ When ordinary export finishes on the current paused source with `keepSource:fals
 
 Live Export lets a target read the frozen version on demand while receiving its own copy in the background. Signing a result uploads no new artifacts to shared storage. Use ordinary export if the source must be taken offline immediately after signing.
 
+For memory restore, use a low-latency link. When a guest touches a page that is still served by the source, it can block on a network round trip. Repeated faults can delay the first guest handshake or cause it to time out. Measure from Import through the first successful guest command. Prefer ordinary export on slow links. If you only need disk state, set `memory:false` on Import to boot without the saved process state.
+
 Call `POST /sandboxes/{id}/pause` with `{"checkpoint":true}`. Get the `checkpointID` from the response or `GET /sandboxes/{id}/checkpoints`. All three commands share the frozen content, admission deadline and connection limit of that sandbox and checkpoint. The parent can resume independently.
 
 ```sh
