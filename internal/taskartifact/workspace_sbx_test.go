@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
+	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 	"github.com/kuasar-sandbox/orchestrator/internal/configsock"
 	"github.com/kuasar-sandbox/orchestrator/internal/types"
@@ -369,6 +370,42 @@ func checkAppendedSavedArtifacts(t *testing.T, childRef string, child *rtconfig.
 		copy(want[4096:8192], bytes.Repeat([]byte{c.marker}, 4096))
 		if e != nil || !bytes.Equal(out, want) {
 			t.Fatalf("wrong exported child bytes from %s: %v", c.mode, e)
+		}
+	}
+}
+
+// Any attempt to read the original (still remote) payload fails the test.
+type coldWorkspaceRoot struct{ fetch.Stream }
+
+func (*coldWorkspaceRoot) Size() uint64 { return 8 << 20 }
+
+func TestWorkspaceLivePayloadKeepsDataCold(t *testing.T) {
+	for _, overlay := range []bool{false, true} {
+		cfg := &rtconfig.PortableSandboxConfig{}
+		disk := &cfg.Boot.Root
+		disk.Base = "self"
+		lower := &disk.BaseFromRefs
+		if overlay {
+			disk.Base = "image"
+			disk.Overlay = &rtconfig.PortableOverlayConfig{Base: "self"}
+			lower = &disk.Overlay.BaseFromRefs
+		}
+		*lower = []string{"older", "oldest"}
+		root := &sandboxfile.Root{Portable: cfg, Payload: &coldWorkspaceRoot{}}
+		child, err := workspaceLivePayload(root, "parent")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if child.Size() != root.Payload.Size() || !reflect.DeepEqual(*lower, []string{"parent", "older", "oldest"}) {
+			t.Fatal("parent size or precedence", child.Size(), *lower)
+		}
+		run, err := child.RunAt(0, child.Size())
+		if err != nil || run.Kind() != sparse.Hole || run.End() != child.Size() {
+			t.Fatal("self must fall through over its full size", err)
+		}
+		*lower = make([]string, rtconfig.MaxPortableLayerRefs)
+		if payload, err := workspaceLivePayload(root, "parent"); err != nil || payload != root.Payload || len(*lower) != rtconfig.MaxPortableLayerRefs {
+			t.Fatal("full chain changed", err)
 		}
 	}
 }
