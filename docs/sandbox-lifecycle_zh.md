@@ -1135,7 +1135,7 @@ JSON 对象字符串)注入,零 SDK/API 改动。这些独立的 typed 租户 sc
 | `resource` | 按叶子合并的严格资源 patch，支持 capacity、allocatable、startup、DiffCOW 缓存限制与冷启动 discard 策略（[资源 schema](node-resource_zh.md#request-resources)） |
 | `traffic` | host-only 的 per-Sandbox `max_inflight.{total,forward,e2b:envd,e2b:code-interpreter,exec}` 显式 patch;不进入 guest |
 | `network` | 拆分:`hostname`/`nexthop`→guest;`inner_ip`/`transit_*`→`vswitch.Attach`;`dns`→`/etc/resolv.conf` |
-| `launch` | 两种 profile 均允许 `systemd: off/auto/runtime/provided`；bare 继续允许既有 exec、args、env、workdir、restart、user、stop_signal、plugin、cgroup_control 等字段。E2B 只允许实际出现的 systemd 键。见 [Guest systemd 启动](node_zh.md#guest-systemd-启动)。 |
+| `launch` | 两种 profile 均允许 `systemd: off/auto/runtime/provided`；bare 继续允许既有 exec、args、env、workdir、restart、user、stop_signal、plugin、cgroup_control 等字段。E2B 只允许 `systemd` 键。新建的 E2B 定义和临时构建步骤均使用 `SIGTERM` 停止 `envd`，忽略镜像的 `StopSignal`。从已有 Sandbox 或 Snapshot 启动时沿用保存的设置。见 [Guest systemd 启动](node_zh.md#guest-systemd-启动)。 |
 | `init` / `mounts` / `files` | 直透 `init[]` / `mounts[]` / `files[]` |
 | `metadata` | `SANDBOX_CONFIG.metadata` 透传(如 `e2b.start_cmd`) |
 | `restore` | 本次 host restore 的 `prefetch` 策略;可省略,显式值只允许 `off`/`memory` |
