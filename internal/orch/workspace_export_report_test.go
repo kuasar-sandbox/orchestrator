@@ -166,3 +166,18 @@ func TestWorkspaceExportUsesRetainedPairAfterResume(t *testing.T) {
 		t.Fatalf("source consumed: %+v %v", row, err)
 	}
 }
+
+func TestLiveReceiveDoesNotHoldDiagnosticPipe(t *testing.T) {
+	o, sb, _ := runningWorkspaceFixture(t)
+	nodeCtl := filepath.Join(t.TempDir(), "node-ctl")
+	// The receiver may leave an independently running holder. Its stderr
+	// must be the service's own descriptor, never the helper's copy pipe.
+	script := "#!/bin/sh\nset -eu\ncat >/dev/null\ntest /proc/self/fd/2 -ef /proc/$PPID/fd/2\necho '{}'\n"
+	if err := os.WriteFile(nodeCtl, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	o.SetExecutables(configresolve.ExecutablesForNodeCtl(nodeCtl))
+	if _, err := o.callWorkspaceStorage(t.Context(), sb.ManifestKey, workspacedisk.Request{Operation: "live-receive"}); err != nil {
+		t.Fatal(err)
+	}
+}

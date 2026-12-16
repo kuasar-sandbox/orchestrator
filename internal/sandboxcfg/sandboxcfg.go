@@ -805,6 +805,9 @@ func RestoreRefFor(sb *types.Sandbox, tmpl types.TemplateID) string {
 		return sb.ResumeSource.Ref
 	}
 	if sb != nil && sb.LaunchMode == types.LaunchMemory && sb.ResumeSource.Empty() && tmpl.Kind == types.KindSnp {
+		if tmpl.Live() {
+			return SourceForLaunch(sb, tmpl).Ref
+		}
 		return tmpl.Ref
 	}
 	return ""
@@ -825,6 +828,9 @@ func (p Params) FromRef() string {
 		return p.Sandbox.ResumeSource.Ref
 	}
 	if p.Sandbox.ResumeSource.Empty() && p.Template.Kind == types.KindSbx {
+		if p.Template.Live() {
+			return SourceForLaunch(p.Sandbox, p.Template).Ref
+		}
 		return p.Template.Ref
 	}
 	return ""
@@ -837,7 +843,10 @@ func SourceForLaunch(sb *types.Sandbox, tmpl types.TemplateID) types.ResumeSourc
 		return types.ResumeSource{}
 	}
 	if !sb.ResumeSource.Empty() {
-		return sb.ResumeSource
+		return sb.LaunchSource()
+	}
+	if sb.State == types.StateStarting && sb.Import != nil && sb.Import.Template && sb.Import.Original.Valid() {
+		return sb.Import.Original
 	}
 	// An external template is an initial preparation input, not a durable
 	// paused source. Only its exact starting runner may confirm the S/E pair.

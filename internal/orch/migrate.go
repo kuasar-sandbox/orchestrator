@@ -15,11 +15,13 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
 	"github.com/kuasar-sandbox/orchestrator/internal/api"
+	"github.com/kuasar-sandbox/orchestrator/internal/livesource"
 	"github.com/kuasar-sandbox/orchestrator/internal/migrationtoken"
 	"github.com/kuasar-sandbox/orchestrator/internal/nodepath"
 	"github.com/kuasar-sandbox/orchestrator/internal/sandboxcfg"
@@ -90,6 +92,12 @@ func (o *Orchestrator) ExportSandbox(ctx context.Context, apiKey, sid string, to
 			unlock()
 			return types.ExportResult{}, api.ErrNotFound
 		}
+		if checkpointID != "" || !keepSource {
+			if err = o.st.CheckLiveProtection(guardCtx, sid, checkpointID, false); err != nil {
+				unlock()
+				return types.ExportResult{}, err
+			}
+		}
 		if waiting.first != nil {
 			if !waiting.sameInstance(sb) {
 				unlock()
@@ -133,7 +141,12 @@ func (o *Orchestrator) ExportSandbox(ctx context.Context, apiKey, sid string, to
 			unlock()
 			return types.ExportResult{}, fmt.Errorf("export-sandbox: sandbox profile %q does not match template profile %q", sb.Profile, tmpl.Profile)
 		}
-		if !types.IsPortableRef(savedSource.Ref) {
+		if strings.HasPrefix(savedSource.Ref, "live://") {
+			if err := o.prepareLiveExportGrant(guardCtx, sb, savedSource); err != nil {
+				unlock()
+				return types.ExportResult{}, err
+			}
+		} else if !types.IsPortableRef(savedSource.Ref) {
 			if _, err := o.ownedLocalArtifactDir(sb, savedSource); err != nil {
 				unlock()
 				return types.ExportResult{}, err
@@ -196,6 +209,11 @@ func (o *Orchestrator) ExportSandbox(ctx context.Context, apiKey, sid string, to
 		if _, err := o.ownedLocalArtifactDir(source, artifact); err != nil {
 			return types.ExportResult{}, err
 		}
+		if strings.HasPrefix(artifact.Ref, "live://") {
+			if err := o.receiveLive(opCtx, source, tmpl); err != nil {
+				return types.ExportResult{}, err
+			}
+		}
 		publish := o.promote
 		if o.artifactPublisher != nil {
 			publish = o.artifactPublisher
@@ -217,6 +235,39 @@ func (o *Orchestrator) ExportSandbox(ctx context.Context, apiKey, sid string, to
 		}
 	}
 
+	var states []workspace.FrozenStatus
+	version := uint16(1)
+	v2 := o.cfg.Checkpoint.MigrationV2 && !toTemplate
+	if v2 && matchesPortableImport(source.Import, artifact) {
+		// The authenticated snapshot root already carries the runtime.
+		// Reissuing the same portable view must not require opening E.
+		version, states = 2, source.Import.Status
+	} else if v2 {
+		catalog, err := o.workspaceArchiveOperation(opCtx, source, "catalog", "")
+		if err != nil {
+			return types.ExportResult{}, err
+		}
+		if catalog.Catalog == nil {
+			return types.ExportResult{}, api.ErrWorkspaceUnavailable
+		}
+		version, states = 2, catalog.Catalog.Status
+		if artifact.Kind == types.ResumeSourceSnapshot {
+			ref, err := manifest.ParseRef(artifact.Ref)
+			captured := catalog.Catalog.Runtime
+			if err != nil || captured.IsZero() || !ref.Runtime.IsZero() && ref.Runtime != captured {
+				return types.ExportResult{}, migrationtoken.ErrInvalidPayload
+			}
+			ref.Runtime = captured
+			for i, r := range report.SnapshotRefs {
+				if r == artifact.Ref {
+					report.SnapshotRefs[i] = ref.String()
+				}
+			}
+			slices.Sort(report.SnapshotRefs)
+			artifact.Ref = ref.String()
+			report.SnapshotRef = artifact.Ref
+		}
+	}
 	if err := report.Validate(artifactRole(artifact.Kind)); err != nil {
 		return types.ExportResult{}, err
 	}
@@ -239,7 +290,7 @@ func (o *Orchestrator) ExportSandbox(ctx context.Context, apiKey, sid string, to
 		}
 	} else {
 		var err error
-		result, err = o.mintSandboxTokenContext(opCtx, source, artifact)
+		result, err = o.mintVersionedToken(opCtx, source, artifact, nil, states, version)
 		if err != nil {
 			if o.exports.State(attempt) == exportPreempted {
 				return types.ExportResult{}, exportPreemptedError(sid)
@@ -361,6 +412,16 @@ func (o *Orchestrator) ownedLocalArtifactDir(sb *types.Sandbox, source types.Res
 	if !source.Valid() {
 		return "", fmt.Errorf("export-sandbox: incomplete local source")
 	}
+	if sb.Import != nil && sb.Import.Root != nil && strings.HasPrefix(source.Ref, "live://") {
+		original := sb.Import.Original
+		if sb.Import.Cold && original.Kind == types.ResumeSourceSnapshot {
+			original = sb.Import.ColdSource()
+		}
+		if original != source {
+			return "", api.ErrWorkspaceConflict
+		}
+		return dir, nil
+	}
 	check := func(raw string, role types.ResumeSourceKind) error {
 		if types.IsPortableRef(raw) {
 			return nil
@@ -390,6 +451,19 @@ func (o *Orchestrator) ownedLocalArtifactDir(sb *types.Sandbox, source types.Res
 	return dir, nil
 }
 
+// Only an unstarted ordinary V2 import has authenticated status for this
+// exact portable pair (or the disk-only projection selected at import).
+func matchesPortableImport(m *types.ImportState, selected types.ResumeSource) bool {
+	if m == nil || !m.Imported || m.Root != nil || m.EverRan || !types.IsPortableRef(selected.Ref) {
+		return false
+	}
+	want := m.Original
+	if m.Cold && want.Kind == types.ResumeSourceSnapshot {
+		want = types.ResumeSource{Kind: types.ResumeSourceSandbox, Ref: want.SandboxRef}
+	}
+	return selected == want
+}
+
 func exportPreemptedError(sid string) error {
 	return fmt.Errorf("export-sandbox: resume accepted for %s: %w", sid, api.ErrExportPreempted)
 }
@@ -401,10 +475,14 @@ func (o *Orchestrator) mintSandboxToken(sb *types.Sandbox, source types.ResumeSo
 }
 
 func (o *Orchestrator) mintSandboxTokenContext(ctx context.Context, sb *types.Sandbox, source types.ResumeSource) (string, error) {
+	return o.mintVersionedToken(ctx, sb, source, nil, nil, 1)
+}
+
+func (o *Orchestrator) mintVersionedToken(ctx context.Context, sb *types.Sandbox, source types.ResumeSource, live *livesource.Source, states []workspace.FrozenStatus, version uint16) (string, error) {
 	if sb == nil {
 		return "", fmt.Errorf("mint migration token: sandbox is required")
 	}
-	if !source.Valid() || !types.IsPortableRef(source.Ref) {
+	if !source.Valid() || live == nil && !types.IsPortableRef(source.Ref) {
 		return "", fmt.Errorf("mint migration token: portable resume source is required")
 	}
 	tmpl, err := types.ParseTemplateID(sb.TemplateID)
@@ -414,9 +492,36 @@ func (o *Orchestrator) mintSandboxTokenContext(ctx context.Context, sb *types.Sa
 	if sb.Profile != tmpl.Profile {
 		return "", fmt.Errorf("mint migration token: sandbox profile %q does not match template profile %q", sb.Profile, tmpl.Profile)
 	}
-	dig, err := sha256File(o.runtimeFileFor(tmpl.Profile))
+	templateID := sb.TemplateID
+	if tmpl.Live() && live == nil {
+		kind := types.KindSbx
+		if source.Kind == types.ResumeSourceSnapshot {
+			kind = types.KindSnp
+		}
+		templateID = types.TemplateID{Profile: sb.Profile, Kind: kind, Ref: source.Ref}.String()
+	}
+	var dig string
+	var rt manifest.RuntimeIdentity
+	if version == 2 && source.Kind == types.ResumeSourceSnapshot {
+		ref, e := manifest.ParseRef(source.Ref)
+		if e != nil || ref.Runtime.IsZero() {
+			return "", migrationtoken.ErrInvalidPayload
+		}
+		rt = ref.Runtime
+		dig = rt.Digest
+	} else if live != nil {
+		dig, err = o.liveRuntime.sum(o.runtimeFileFor(tmpl.Profile), sha256Reader)
+	} else {
+		dig, err = sha256File(o.runtimeFileFor(tmpl.Profile))
+	}
 	if err != nil {
 		return "", fmt.Errorf("mint migration token: hash runtime: %w", err)
+	}
+	if tmpl.Live() && live != nil {
+		templateID, err = liveTemplateID(sb.Profile, live.Route, rt)
+		if err != nil {
+			return "", err
+		}
 	}
 	apiFingerprint, err := store.APISecretHash(sb.APISecret)
 	if err != nil {
@@ -426,7 +531,14 @@ func (o *Orchestrator) mintSandboxTokenContext(ctx context.Context, sb *types.Sa
 	if err != nil {
 		return "", fmt.Errorf("mint migration token: manifest key fingerprint: %w", err)
 	}
-	metadata, err := sandboxcfg.NormalizeResourceMetadata(workspace.SetTopology(sb.Metadata, sb.WorkspacePlan))
+	plan := sb.WorkspacePlan
+	if version == 2 {
+		plan = nil
+		for _, state := range states {
+			plan = append(plan, workspace.Prepared{Name: state.Name, Mounts: state.Mounts})
+		}
+	}
+	metadata, err := sandboxcfg.NormalizeResourceMetadata(workspace.SetTopology(sb.Metadata, plan))
 	if err != nil {
 		return "", fmt.Errorf("mint migration token: portable resource metadata: %w", err)
 	}
@@ -444,12 +556,12 @@ func (o *Orchestrator) mintSandboxTokenContext(ctx context.Context, sb *types.Sa
 	return migrationtoken.SealContext(ctx,
 		material,
 		migrationtoken.MigrationTokenPayloadV1{
-			Version:                1,
+			Version: version, LiveSource: live, WorkspaceStatus: states,
 			NodeSandboxID:          sb.ID,
 			StableID:               sb.StableID(),
 			APISecretFingerprint:   apiFingerprint,
 			ManifestKeyFingerprint: pair.ManifestKeyFingerprint,
-			TemplateID:             sb.TemplateID,
+			TemplateID:             templateID,
 			Profile:                string(sb.Profile),
 			RuntimeDigest:          dig,
 			ResumeSourceKind:       source.Kind,
@@ -501,7 +613,7 @@ func (o *Orchestrator) ImportSandbox(ctx context.Context, apiKey, token, targetI
 	if pair.APISecret == "" {
 		return "", fmt.Errorf("import-sandbox: credential pair is not installed: %w", api.ErrNotAllowed)
 	}
-	sb, err := o.importSandboxWithKey(ctx, pair, token, targetID, migrationtoken.Expectations{}, nil, 0, options)
+	sb, err := o.importSandboxWithKeyOptions(ctx, pair, token, targetID, migrationtoken.Expectations{}, nil, 0, options, standaloneMMDSImport{explicit: true})
 	if err != nil {
 		return "", err
 	}
@@ -527,6 +639,7 @@ func (o *Orchestrator) importSandboxWithKey(
 }
 
 type standaloneMMDSImport struct {
+	explicit      bool
 	routesPresent bool
 	routesJSON    string
 	routesDigest  string
@@ -644,6 +757,18 @@ func (o *Orchestrator) importSandboxWithKeyOptions(
 		Metadata:           metadata,
 		Env:                payload.Env,
 	}
+	if payload.Version == 2 {
+		sb.Import = &types.ImportState{Imported: true, Origin: payload.NodeSandboxID, Original: types.ResumeSource{Kind: payload.ResumeSourceKind, Ref: payload.ResumeSourceRef, SandboxRef: payload.ResumeSandboxRef}, Root: payload.LiveSource, Cold: source.Kind != types.ResumeSourceSnapshot, Status: payload.WorkspaceStatus}
+		if sb.LiveSandboxOnly() {
+			sb.ResumeSource = sb.Import.ColdSource()
+		}
+		for _, d := range payload.WorkspaceStatus {
+			sb.WorkspacePlan = append(sb.WorkspacePlan, workspace.Prepared{Name: d.Name, Mounts: d.Mounts})
+		}
+		if payload.LiveSource != nil && payload.LiveSource.Expired(time.Now().UnixMilli()) {
+			return nil, api.ErrWorkspaceConflict
+		}
+	}
 	if deadlineOverride > 0 {
 		sb.DeadlineUnix = deadlineOverride
 	}
@@ -664,6 +789,17 @@ func (o *Orchestrator) importSandboxWithKeyOptions(
 		defer cancel()
 		if err := o.checkImportedSnapshotRuntime(ctx, sb); err != nil {
 			return nil, err
+		}
+	}
+	if mmdsImport.explicit && payload.LiveSource != nil {
+		unlock := o.lifecycle.Lock(sb.ID)
+		defer unlock()
+		prior, err := o.st.Get(ctx, sb.ID)
+		if err != nil {
+			return nil, err
+		}
+		if prior != nil {
+			return o.refreshImport(ctx, prior, sb)
 		}
 	}
 	unlockEvent := o.lockExtensionSandboxEvent(sb.ID)
@@ -785,8 +921,12 @@ func sha256File(path string) (string, error) {
 		return "", err
 	}
 	defer f.Close()
+	return sha256Reader(f)
+}
+
+func sha256Reader(r io.Reader) (string, error) {
 	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
+	if _, err := io.Copy(h, r); err != nil {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil

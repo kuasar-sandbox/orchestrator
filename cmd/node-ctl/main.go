@@ -25,6 +25,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/kuasar-sandbox/orchestrator/internal/livewire"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -74,8 +75,14 @@ func main() {
 		err = runBuilder(os.Args[2:], log)
 	case "config":
 		err = configCmd(os.Args[2:], log)
+	case "serve-live":
+		err = livewire.ServeLauncher(os.Args[2:])
 	case "workspace-storage":
 		err = workspaceStorageCmd(os.Stdin, os.Stdout)
+		if errors.Is(err, context.Canceled) {
+			// Preserve a handled termination as a retryable interruption for Reset.
+			os.Exit(75)
+		}
 	case "check-snapshot-runtime":
 		err = checkSnapshotRuntimeCmd(os.Stdin, os.Stdout)
 	case "checkpoint-capture":
@@ -92,6 +99,8 @@ func main() {
 		err = workspaceCmd(os.Args[2:])
 	case "group":
 		err = groupCmd(os.Args[2:], os.Stdout)
+	case "withdraw-live":
+		err = withdrawLiveCmd(os.Args[2:])
 	case "export-sandbox":
 		err = exportSandboxCmd(os.Args[2:], log)
 	case "import-sandbox":
@@ -110,7 +119,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: node-ctl {conductor|proxy|telemetry|run-sandbox|run-builder|config|manifest-key|workspace|group|export-sandbox|import-sandbox|checkpoint-cleanup|resource|builder} [args]\n       node-ctl --version")
+	fmt.Fprintln(os.Stderr, "usage: node-ctl {conductor|proxy|telemetry|run-sandbox|run-builder|config|manifest-key|workspace|group|export-sandbox|withdraw-live|import-sandbox|checkpoint-cleanup|resource|builder} [args]\n       node-ctl --version")
 	os.Exit(2)
 }
 

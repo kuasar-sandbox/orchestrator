@@ -1052,12 +1052,26 @@ guest 使用磁盘前，共享 sandboxer 启动路径在 BaseDir/checkpoint 持�
 描述，也不等待已退出 runtime 初始化磁盘。请求取消只停止等待，不撤销已接纳的 Reset；
 重试加入同一持久 operation ID，直到成功或明确失败已提交。
 
-每轮自动机会的 Reset operation ID 与 dead 在同一事务持久提交。worker 通过共享 SDK 薄封装
+每轮自动机会的 Reset operation ID 与 dead 在同一事务持久提交。普通磁盘由 worker 通过共享 SDK 薄封装
 `sandbox-ctl reset --checkpoint-dir ... --sandbox-id ... --instance-id ... --run-id ...
 --operation-id ... --json` 取得独占来源归属，校验完整盘集身份、容量、就绪状态和依赖，以同一
 操作身份固定多盘版本、核验并续作部分产物、生成标准 Sandbox E。精确父实例/终止实例/操作
 提交才发布 E-only ResumeSource 与 paused。全部输出归父对象；不消费用户 checkpoint，不占
 长期 checkpoint 配额。配置的 sandbox-ctl 必须来自声明的 sandboxer 依赖版本。
+
+发布保留版本期间仍可手动或自动 Reset。Reset 只更新当前恢复来源，保留版本、冻结的发布内容和
+已有读者不受影响。已暂停且只保留磁盘的沙箱重复 Reset 仍成功。到期回收也会保护发布中的父对象。
+撤回发布后停止接入新读者。此时删除仍有读者的版本，最后一个读者退出后会按当前暂停版本和
+其余保留版本重新选择可清理的文件。
+
+含 Live 根或磁盘时，租户的工作区存储助手先打开检查点的私有绑定，再调用相同的 SDK。
+旧运行已隔离后，Reset 根据恢复出的 E 逐个核对未收到回执的挂盘操作。空槽位清除挂盘意图，
+来源和容量一致的磁盘保留其依赖，冲突则 Reset 失败。核对后的计划与 E 一起提交，无需向
+新运行重复发送文件描述符。
+
+如果首次运行在提交 running 前退出，Reset 成功后即结束首启校验。Connect 根据恢复的 E
+判断剩余依赖，并沿用实际选择的纯磁盘绑定。仅依赖本地数据时，旧凭据过期不再阻止连接。
+如果新建操作在分配 RunID 之前失败，只回收本次新建且未共享的接收任务，保留已有绑定和共享接收器。
 
 手动请求加入 pending 自动操作；明确失败持久 failed，保留原 deadAt、结果、数据；自动操作
 另记 autoResetError。重复事件、扫描、重启不自动重试；后续手动请求可登记新操作。结果未知的中断

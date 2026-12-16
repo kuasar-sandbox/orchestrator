@@ -15,6 +15,8 @@ import (
 	"github.com/kuasar-sandbox/orchestrator/internal/api"
 	"github.com/kuasar-sandbox/orchestrator/internal/helperexec"
 	"github.com/kuasar-sandbox/orchestrator/internal/types"
+	"github.com/kuasar-sandbox/orchestrator/internal/workspacedisk"
+	"github.com/kuasar-sandbox/sandboxer/pkg/artifact"
 )
 
 type sandboxResetWork struct {
@@ -169,13 +171,19 @@ func (o *Orchestrator) completeSandboxResetOnce(ctx context.Context, expected *t
 	// Manual admission sets this flag under the same lifecycle fence. Read it
 	// here, after waiting for that fence, so an admitted join cannot be lost.
 	if !manual() && sb.ResetAutomatic && sb.DeadUnix > 0 && !o.resetTime().Before(time.Unix(sb.DeadUnix, 0).Add(o.cfg.Sandbox.DeadTTLDur())) {
-		// Expired terminal data belongs to the deleting finalizer, not a late
-		// automatic preparation. Acceptance uses the exact current incarnation.
-		_, err := o.acceptSandboxDeleteLocked(ctx, sb)
-		if err != nil {
+		// Only disposal can lose a retained publication. While it is
+		// protected, proceed with the already accepted non-destructive
+		// Reset instead of waiting forever for an unlimited lease.
+		err := o.st.CheckLiveProtection(ctx, sb.ID, "", true)
+		if err == nil {
+			if _, err = o.acceptSandboxDeleteLocked(ctx, sb); err != nil {
+				return true, err
+			}
+			return false, api.ErrSandboxChanged
+		}
+		if !errors.Is(err, types.ErrLiveProtected) {
 			return true, err
 		}
-		return false, api.ErrSandboxChanged
 	}
 	ctx, release, err := o.trySourceOperation(ctx, sb)
 	if err != nil {
@@ -196,6 +204,9 @@ func (o *Orchestrator) completeSandboxResetOnce(ctx context.Context, expected *t
 		err = errors.New("current disks unavailable for this terminated run")
 	} else if err = o.validateSandboxCleanupPaths(sb); err == nil {
 		source, err = prepare(ctx, sb)
+		if err == nil {
+			err = o.reconcileResetLiveDisks(ctx, sb, source)
+		}
 	}
 	unlock = o.lifecycle.Lock(expected.ID)
 	locked = true
@@ -203,7 +214,7 @@ func (o *Orchestrator) completeSandboxResetOnce(ctx context.Context, expected *t
 		var exited *exec.ExitError
 		// sandbox-ctl reset preserves handled SIGTERM/SIGINT and lost result
 		// delivery as EX_TEMPFAIL (75); signal.NotifyContext otherwise exits 1.
-		if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &exited) && (exited.ExitCode() < 0 || exited.ExitCode() == 75)) {
+		if ctx.Err() != nil || errors.Is(err, errResetInterrupted) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &exited) && (exited.ExitCode() < 0 || exited.ExitCode() == 75)) {
 			return true, err // no durable outcome; reopen the same operation
 		}
 		changed, commitErr := o.st.FailSandboxReset(ctx, sb, err.Error())
@@ -236,10 +247,23 @@ func (o *Orchestrator) completeSandboxResetOnce(ctx context.Context, expected *t
 	return false, nil
 }
 
-// The configured SDK-backed CLI owns disk algorithms and tenant storage access.
-// Its inherited source lock remains live if conductor exits while the child is
+var errResetInterrupted = errors.New("Reset helper interrupted before delivering its result")
+
+// Both launchers use the same SDK and tenant-scoped storage access.
+// The inherited source lock remains live if conductor exits while the child is
 // preparing, so a new process cannot launch, export or delete its source early.
 func (o *Orchestrator) prepareCurrentDisks(ctx context.Context, sb *types.Sandbox) (types.ResumeSource, error) {
+	if sb.Import.HasLive() {
+		result, err := o.callWorkspaceStorage(ctx, sb.ManifestKey, workspacedisk.Request{
+			Operation: "live-reset", SourceDir: filepath.Join(sb.BaseDir, "checkpoint"),
+			ResetRun: &artifact.CurrentRun{SandboxID: sb.ID, InstanceID: sb.InstanceID, RunID: sb.DeadRunID},
+			ResetID:  sb.ResetID, ManifestConfig: o.cfg.ManifestConfig,
+		})
+		if err != nil {
+			return types.ResumeSource{}, err
+		}
+		return o.validateResetSource(sb, result.ResetRef)
+	}
 	args := []string{"reset", "--checkpoint-dir", filepath.Join(sb.BaseDir, "checkpoint"), "--sandbox-id", sb.ID,
 		"--instance-id", sb.InstanceID, "--run-id", sb.DeadRunID, "--operation-id", sb.ResetID, "--json", "--manifest-config", o.cfg.ManifestConfig}
 	cmd := helperexec.CommandContext(ctx, o.executables.SandboxCtl(), args...)
@@ -256,7 +280,11 @@ func (o *Orchestrator) prepareCurrentDisks(ctx context.Context, sb *types.Sandbo
 	if err := json.Unmarshal(out.Bytes(), &result); err != nil {
 		return types.ResumeSource{}, err
 	}
-	source := types.ResumeSource{Kind: types.ResumeSourceSandbox, Ref: result.SandboxRef}
+	return o.validateResetSource(sb, result.SandboxRef)
+}
+
+func (o *Orchestrator) validateResetSource(sb *types.Sandbox, ref string) (types.ResumeSource, error) {
+	source := types.ResumeSource{Kind: types.ResumeSourceSandbox, Ref: ref}
 	if !source.Valid() {
 		return types.ResumeSource{}, errors.New("invalid Reset E result")
 	}

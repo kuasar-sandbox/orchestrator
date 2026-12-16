@@ -29,11 +29,13 @@ func workspaceCmd(args []string) error {
 	var name, tokenFile, diskFile string
 	var asJSON bool
 	var export api.WorkspaceExportOptions
+	var live liveFlags
 	timeout := 30 * time.Second
 	switch action {
 	case "list":
 		fs.BoolVar(&asJSON, "json", false, "print JSON")
 	case "export":
+		live.register(fs)
 		fs.StringVar(&export.CheckpointID, "checkpoint", "", "read a retained checkpoint without consuming it")
 		fs.StringVar(&name, "name", "", "workspace name")
 		fs.BoolVar(&asJSON, "json", false, "print JSON")
@@ -55,6 +57,9 @@ func workspaceCmd(args []string) error {
 	}
 	if sid == "" || sid == "." || sid == ".." || strings.Contains(sid, "/") {
 		return fmt.Errorf("workspace %s requires a sandbox ID", action)
+	}
+	if err := live.apply(fs, &export); err != nil {
+		return err
 	}
 	if action != "list" && name == "" {
 		return fmt.Errorf("--name is required")
@@ -92,6 +97,9 @@ func workspaceCmd(args []string) error {
 		return fmt.Errorf("workspace %s (%d): %s", action, code, apiMessage(resp))
 	}
 	if action == "export" {
+		if export.Live {
+			return printLiveResult(resp, true, false, asJSON)
+		}
 		var out types.WorkspaceExportResult
 		if strictjson.Decode(resp, &out) != nil {
 			return fmt.Errorf("invalid workspace export response")

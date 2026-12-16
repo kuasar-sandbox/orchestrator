@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 
 	"github.com/kuasar-sandbox/orchestrator/internal/helperexec"
 	"github.com/kuasar-sandbox/orchestrator/internal/nodepath"
@@ -61,6 +62,17 @@ func (o *Orchestrator) inspectOrCleanupCheckpoint(ctx context.Context, sb *types
 	retained, err := o.st.Checkpoints(ctx, sb.ID)
 	if err != nil {
 		return nil, err
+	}
+	if strings.HasPrefix(source.Ref, "live://") {
+		// An imported publisher graph contains no receiver-local DIFF
+		// versions. Never open its S/E pair to discover local keep edges.
+		// Preserve the entire receiving set until a local capture supersedes
+		// the root (or the owner is deleted). Inspection must still protect
+		// separately retained local versions.
+		if !inspect || len(retained) == 0 {
+			return nil, nil
+		}
+		source = types.ResumeSource{}
 	}
 	if _, err := os.Lstat(dir); err != nil {
 		if !os.IsNotExist(err) {

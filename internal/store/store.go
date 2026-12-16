@@ -274,6 +274,10 @@ func Open(path string, box *secretbox.Box) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("store: migrate named checkpoints: %w", err)
 	}
+	if _, err := db.ExecContext(ctx, liveSchema); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("store: migrate Live publication: %w", err)
+	}
 	if err := ensureColumn(ctx, db, "sandboxes", "workspace_plan_enc", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		db.Close()
 		return nil, err
@@ -682,10 +686,14 @@ func workspacePlanAAD(sb *types.Sandbox) []byte {
 }
 
 func (s *Store) encryptWorkspacePlan(sb *types.Sandbox) (string, error) {
-	if len(sb.WorkspacePlan) == 0 {
+	if len(sb.WorkspacePlan) == 0 && sb.Import == nil {
 		return "", nil
 	}
-	data, err := json.Marshal(sb.WorkspacePlan)
+	var value any = sb.WorkspacePlan
+	if sb.Import != nil {
+		value = savedImport{1, sb.WorkspacePlan, sb.Import}
+	}
+	data, err := json.Marshal(value)
 	if err != nil {
 		return "", err
 	}
@@ -1128,16 +1136,42 @@ func (s *Store) ResetStartingOwnershipForRecovery(ctx context.Context, id, expec
 // CommitStartingRunning commits a successfully initialized sandbox only while
 // the exact runner bound by the assignment callback still owns it.
 func (s *Store) CommitStartingRunning(ctx context.Context, id, runID string) (bool, error) {
+	return s.commitStartingRunning(ctx, id, runID, nil)
+}
+
+// CommitImageRunning clears the pre-run receiver snapshot and accepts the
+// IMG disk dependencies in the same write as the exact runner transition.
+func (s *Store) CommitImageRunning(ctx context.Context, sb *types.Sandbox) (bool, error) {
+	if sb.Import == nil || sb.Import.Create == nil {
+		return s.CommitStartingRunning(ctx, sb.ID, sb.RunID)
+	}
+	next := *sb.Import
+	next.Create, next.EverRan = nil, true
+	next.Revision++
+	candidate := *sb
+	candidate.Import = &next
+	plan, err := s.encryptWorkspacePlan(&candidate)
+	if err != nil {
+		return false, err
+	}
+	ok, err := s.commitStartingRunning(ctx, sb.ID, sb.RunID, plan)
+	if ok && err == nil {
+		sb.Import = &next
+	}
+	return ok, err
+}
+
+func (s *Store) commitStartingRunning(ctx context.Context, id, runID string, plan any) (bool, error) {
 	if runID == "" {
 		return false, fmt.Errorf("store: commit starting running sandbox %s: empty run id", id)
 	}
 	result, err := s.db.ExecContext(ctx, `
-		UPDATE sandboxes SET state=?, launch_mode='', pause_reason='', resource_obligation=0, pressure_version=pressure_version+1, pressure_since_ns=0, running_since_ns=?
+		UPDATE sandboxes SET state=?, launch_mode='', pause_reason='', resource_obligation=0, pressure_version=pressure_version+1, pressure_since_ns=0, running_since_ns=?,workspace_plan_enc=COALESCE(?,workspace_plan_enc)
 		 WHERE id=? AND state=? AND run_id=? AND sandbox_result_run_id=''
 		   AND ((launch_mode='image' AND resume_source_kind='' AND resume_source_ref='' AND resume_sandbox_ref='') OR
 		        (resume_source_ref<>'' AND ((resume_source_kind='snapshot' AND resume_sandbox_ref<>'') OR
 		                                   (resume_source_kind='sandbox' AND resume_sandbox_ref=''))))`,
-		string(types.StateRunning), time.Now().UnixNano(), id, string(types.StateStarting), runID)
+		string(types.StateRunning), time.Now().UnixNano(), plan, id, string(types.StateStarting), runID)
 	if err != nil {
 		return false, fmt.Errorf("store: commit starting running sandbox %s: %w", id, err)
 	}
@@ -1146,17 +1180,23 @@ func (s *Store) CommitStartingRunning(ctx context.Context, id, runID string) (bo
 
 // CommitPreparedRunning atomically accepts the complete source confirmed by
 // this starting runner. Initial template admission has an empty durable source;
-// existing sources must match the entire pair and may never acquire another E.
+// existing sources must match the launch view, with both original references
+// still checked by the update predicate.
 func (s *Store) CommitPreparedRunning(ctx context.Context, expected *types.Sandbox, source types.ResumeSource, derived ...string) (bool, error) {
 	if expected == nil || expected.State != types.StateStarting || expected.RunID == "" || !source.Valid() {
 		return false, errors.New("store: invalid prepared starting source")
 	}
-	if !expected.ResumeSource.Empty() && expected.ResumeSource != source {
+	if !expected.ResumeSource.Empty() && expected.LaunchSource() != source {
 		return false, errors.New("store: prepared source differs from durable pair")
 	}
 	if expected.ResumeSource.Empty() {
 		tmpl, err := types.ParseTemplateID(expected.TemplateID)
-		if err != nil || tmpl.Ref != source.Ref ||
+		matches := tmpl.Ref == source.Ref
+		if tmpl.Live() {
+			m := expected.Import
+			matches = m != nil && m.Template && m.Root != nil && m.Original == source && !m.EverRan
+		}
+		if err != nil || !matches ||
 			!((tmpl.Kind == types.KindSnp && source.Kind == types.ResumeSourceSnapshot && expected.LaunchMode == types.LaunchMemory) ||
 				(tmpl.Kind == types.KindSbx && source.Kind == types.ResumeSourceSandbox && expected.LaunchMode == types.LaunchCold)) {
 			return false, errors.New("store: prepared source differs from initial template")
@@ -1171,7 +1211,18 @@ func (s *Store) CommitPreparedRunning(ctx context.Context, expected *types.Sandb
 		}
 		source.Ref = derived[0]
 	}
-	planEnc, err := s.encryptWorkspacePlan(expected)
+	candidate := *expected
+	if expected.Import != nil {
+		next := *expected.Import
+		if expected.LiveSandboxOnly() {
+			next.Cold = true
+		}
+		next.Create = nil
+		next.EverRan = true
+		next.Revision++
+		candidate.Import = &next
+	}
+	planEnc, err := s.encryptWorkspacePlan(&candidate)
 	if err != nil {
 		return false, err
 	}
@@ -1186,7 +1237,11 @@ func (s *Store) CommitPreparedRunning(ctx context.Context, expected *types.Sandb
 	if err != nil {
 		return false, fmt.Errorf("store: commit prepared running sandbox %s: %w", expected.ID, err)
 	}
-	return sandboxUpdateChanged("commit prepared running", expected.ID, result)
+	ok, err := sandboxUpdateChanged("commit prepared running", expected.ID, result)
+	if err == nil && ok {
+		expected.Import = candidate.Import
+	}
+	return ok, err
 }
 
 // CommitPaused publishes a completed artifact only while the exact
@@ -1410,8 +1465,11 @@ func (s *Store) BeginSandboxDelete(ctx context.Context, sb *types.Sandbox) (bool
 	if sb == nil || sb.ID == "" {
 		return false, errors.New("store: begin sandbox delete requires a sandbox")
 	}
+	if err := s.CheckLiveProtection(ctx, sb.ID, "", false); err != nil {
+		return false, err
+	}
 	result, err := s.db.ExecContext(ctx, `
-		UPDATE sandboxes SET
+  UPDATE sandboxes SET
            pause_checkpoint_id='', delete_shutdown_run_id=CASE
              WHEN state='deleting' THEN delete_shutdown_run_id
              WHEN state='running' AND sandbox_result_run_id='' THEN run_id
@@ -1420,7 +1478,7 @@ func (s *Store) BeginSandboxDelete(ctx context.Context, sb *types.Sandbox) (bool
 		 WHERE id=? AND state=? AND launch_mode=?
 		   AND run_id=? AND floatingip=? AND vswitch_port=? AND inner_ip=? AND port_mac=?
 		   AND run_dir=? AND base_dir=? AND envd_uds=? AND ci_uds=?
-		   AND resume_source_kind=? AND resume_source_ref=? AND resume_sandbox_ref=? AND created_unix=? AND pressure_version=? AND instance_id=? AND dead_token=? AND dead_unix=?`,
+		   AND resume_source_kind=? AND resume_source_ref=? AND resume_sandbox_ref=? AND created_unix=? AND pressure_version=? AND instance_id=? AND dead_token=? AND dead_unix=? AND `+noActiveLive,
 		string(types.StateDeleting), sb.ID, string(sb.State), string(sb.LaunchMode),
 		sb.RunID, sb.FloatingIP, sb.VswitchPort, sb.InnerIP, sb.PortMAC,
 		sb.RunDir, sb.BaseDir, sb.EnvdUDS, sb.CiUDS,
@@ -1505,28 +1563,55 @@ func (s *Store) DeleteFinalizedSandbox(ctx context.Context, sb *types.Sandbox) (
 }
 
 func (s *Store) RollbackStartingDead(ctx context.Context, sb *types.Sandbox) (bool, error) {
-	if sb == nil || sb.State != types.StateStarting || !sb.ResumeSource.Empty() {
+	if sb == nil || sb.State != types.StateStarting {
 		return false, nil
 	}
-	return s.CommitSandboxDead(ctx, sb)
+	// Admission increments pressure_version before the runner is assigned.
+	// A failed outer handshake therefore has a valid incarnation and no
+	// RunID. The same exact CAS below also fences later runner assignment.
+	if !sb.ResumeSource.Empty() && (!sb.Import.FirstLiveImport() || !sb.ResumeSource.Valid()) {
+		return false, nil
+	}
+	return s.commitSandboxDead(ctx, sb, true)
 }
 
 // CommitSandboxDead separates execution ownership from parent-owned data. The
 // exact runner/network/RunDir must already be fenced. The terminal identity and
 // automatic Reset responsibility are committed together before any preparation.
 func (s *Store) CommitSandboxDead(ctx context.Context, sb *types.Sandbox) (bool, error) {
+	return s.commitSandboxDead(ctx, sb, false)
+}
+
+func (s *Store) commitSandboxDead(ctx context.Context, sb *types.Sandbox, rollback bool) (bool, error) {
 	if sb == nil || sb.ID == "" {
 		return false, errors.New("store: commit sandbox dead requires a sandbox")
 	}
 	if sb.State != types.StateStarting && sb.State != types.StateRunning && sb.State != types.StatePausing {
 		return false, fmt.Errorf("store: commit sandbox %s dead from invalid state %q", sb.ID, sb.State)
 	}
-	if sb.State == types.StateStarting && !sb.ResumeSource.Empty() {
+	if !rollback && sb.State == types.StateStarting && !sb.ResumeSource.Empty() {
 		return false, fmt.Errorf("store: commit resumed sandbox %s dead", sb.ID)
+	}
+	// A first Connect may choose only E from an imported S/E pair. Preserve
+	// its private binding before clearing launch_mode, even if exit beat the
+	// running commit. Only a successful Reset can replace the failed root.
+	var plan any
+	if rollback && sb.LiveSandboxOnly() && !sb.Import.Cold && sb.RunID != "" {
+		next := *sb.Import
+		next.Cold = true
+		next.Revision++
+		terminal := *sb
+		terminal.Import = &next
+		encrypted, err := s.encryptWorkspacePlan(&terminal)
+		if err != nil {
+			return false, err
+		}
+		plan = encrypted
 	}
 	result, err := s.db.ExecContext(ctx, `
 		UPDATE sandboxes
-		   SET pause_checkpoint_id='', resource_obligation=0, pause_reason='', pressure_version=pressure_version+1, state=?, launch_mode='', run_id='', floatingip='', vswitch_port='', inner_ip='', port_mac='',
+		   SET workspace_plan_enc=COALESCE(?,workspace_plan_enc),
+		       pause_checkpoint_id='', resource_obligation=0, pause_reason='', pressure_version=pressure_version+1, state=?, launch_mode='', run_id='', floatingip='', vswitch_port='', inner_ip='', port_mac='',
 		       run_dir='', envd_uds='', ci_uds='', dead_unix=unixepoch(), dead_run_id=?, dead_token=?,
 		       reset_id=CASE WHEN auto_reset=1 THEN ? ELSE '' END,
 		       reset_state=CASE WHEN auto_reset=1 THEN 'pending' ELSE '' END,
@@ -1535,7 +1620,7 @@ func (s *Store) CommitSandboxDead(ctx context.Context, sb *types.Sandbox) (bool,
 		   AND run_id=? AND floatingip=? AND vswitch_port=? AND inner_ip=? AND port_mac=?
 		   AND run_dir=? AND base_dir=? AND envd_uds=? AND ci_uds=?
 		   AND resume_source_kind=? AND resume_source_ref=? AND resume_sandbox_ref=? AND created_unix=? AND instance_id=? AND pressure_version=? AND pause_checkpoint_id=?`,
-		string(types.StateDead), sb.RunID, randomLifecycleID(), randomLifecycleID(), sb.ID, string(sb.State), string(sb.LaunchMode),
+		plan, string(types.StateDead), sb.RunID, randomLifecycleID(), randomLifecycleID(), sb.ID, string(sb.State), string(sb.LaunchMode),
 		sb.RunID, sb.FloatingIP, sb.VswitchPort, sb.InnerIP, sb.PortMAC,
 		sb.RunDir, sb.BaseDir, sb.EnvdUDS, sb.CiUDS,
 		string(sb.ResumeSource.Kind), sb.ResumeSource.Ref, sb.ResumeSource.SandboxRef, sb.CreatedUnix, sb.InstanceID, sb.PressureVersion, sb.PauseCheckpointID)
@@ -1643,7 +1728,7 @@ func (s *Store) scan(row interface{ Scan(...any) error }) (*types.Sandbox, error
 		if err != nil {
 			return nil, err
 		}
-		if err = json.Unmarshal(plain, &sb.WorkspacePlan); err != nil {
+		if err = decodePlan(plain, &sb); err != nil {
 			return nil, err
 		}
 	}

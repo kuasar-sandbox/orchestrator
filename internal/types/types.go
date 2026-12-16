@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"github.com/kuasar-sandbox/orchestrator/internal/livesource"
 	"github.com/kuasar-sandbox/orchestrator/internal/workspace"
 	"regexp"
 	"strings"
@@ -277,6 +278,16 @@ func ParseTemplateID(s string) (TemplateID, error) {
 	default:
 		return t, fmt.Errorf("templateID %q: unknown kind %q", s, t.Kind)
 	}
+	if strings.HasPrefix(parts[2], livesource.Prefix) {
+		if t.Kind == KindImg {
+			return TemplateID{}, livesource.ErrInvalid
+		}
+		if _, _, err := livesource.ParseLocator(parts[2], t.Kind == KindSnp); err != nil {
+			return TemplateID{}, err
+		}
+		t.Ref = parts[2]
+		return t, nil
+	}
 	decoded, err := base64.RawURLEncoding.DecodeString(parts[2])
 	if err != nil {
 		return TemplateID{}, fmt.Errorf("templateID %q: decode ref: %w", s, err)
@@ -312,7 +323,11 @@ func ParseTemplateID(s string) (TemplateID, error) {
 	return t, nil
 }
 
+func (t TemplateID) Live() bool { return strings.HasPrefix(t.Ref, livesource.Prefix) }
 func (t TemplateID) String() string {
+	if t.Live() {
+		return fmt.Sprintf("%s-%s-%s", t.Profile, t.Kind, t.Ref)
+	}
 	return fmt.Sprintf("%s-%s-%s", t.Profile, t.Kind, base64.RawURLEncoding.EncodeToString([]byte(t.Ref)))
 }
 
@@ -384,7 +399,8 @@ type SandboxCheckpoint struct {
 
 // Sandbox pressure fields are node-owned lifecycle state, never user metadata.
 type Sandbox struct {
-	ManifestKeyFingerprint string `json:"-"` // validated material identity, retained from the existing database column
+	Import                 *ImportState `json:"-"`
+	ManifestKeyFingerprint string       `json:"-"` // validated material identity, retained from the existing database column
 
 	WorkspacePlan []workspace.Prepared `json:"-"`
 	// HoldValue is node-local runtime state. nil means the known initial zero;

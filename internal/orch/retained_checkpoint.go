@@ -2,8 +2,10 @@ package orch
 
 import (
 	"context"
+	"time"
 
 	"github.com/kuasar-sandbox/orchestrator/internal/api"
+	"github.com/kuasar-sandbox/orchestrator/internal/store"
 	"github.com/kuasar-sandbox/orchestrator/internal/types"
 )
 
@@ -14,27 +16,58 @@ func (o *Orchestrator) ListCheckpoints(ctx context.Context, apiKey, sid string) 
 	if err != nil {
 		return nil, err
 	}
-	checkpoints, err := o.st.Checkpoints(ctx, sid)
-	if err != nil {
-		return nil, err
+	for {
+		checkpoints, err := o.st.Checkpoints(ctx, sid)
+		if err != nil {
+			return nil, err
+		}
+		states, err := o.st.LiveStates(ctx, sid)
+		if err != nil {
+			return nil, err
+		}
+		// Revalidate ownership and the immutable incarnation after both
+		// reads. Deletion is terminal for this incarnation. Retry once if
+		// its tombstones could have committed after the counters were read.
+		current, err := o.Get(ctx, sid, apiKey)
+		if err != nil {
+			return nil, err
+		}
+		if current.InstanceID != sb.InstanceID {
+			return nil, api.ErrNotFound
+		}
+		if sb.State != types.StateDeleting && current.State == types.StateDeleting {
+			sb = current
+			continue
+		}
+		return o.checkpointList(current, checkpoints, states), nil
 	}
-	// Parent deletion and same-ID recreation can interleave with the list.
-	// Revalidate the immutable incarnation before exposing any captured IDs.
-	current, err := o.Get(ctx, sid, apiKey)
-	if err != nil {
-		return nil, err
-	}
-	if current.InstanceID != sb.InstanceID {
-		return nil, api.ErrNotFound
-	}
+}
+
+func (o *Orchestrator) checkpointList(current *types.Sandbox, checkpoints []types.SandboxCheckpoint, states map[string]store.LivePublication) []api.CheckpointInfo {
+	now := time.Now().UnixMilli()
+	// Keep the ordinary durable list on nodes without Live publication.
+	// A listener may be disabled while old publications are draining.
+	draining := current.State == types.StateDeleting && (o.cfg.Checkpoint.LiveListen.Enabled || len(states) > 0)
 	out := make([]api.CheckpointInfo, 0, len(checkpoints))
 	for _, checkpoint := range checkpoints {
+		p := states[checkpoint.ID]
+		// The parent has logically removed all its checkpoints. Keep
+		// reporting draining publications with their original tombstone
+		// time, never advertise an unpinned sibling as selectable.
+		if draining && p.DeletingAt == 0 {
+			continue
+		}
+		if p.ExportID == "" && !o.cfg.Checkpoint.LiveListen.Enabled {
+			out = append(out, api.CheckpointInfo{CheckpointID: checkpoint.ID, Memory: checkpoint.Source.Kind == types.ResumeSourceSnapshot})
+			continue
+		}
 		out = append(out, api.CheckpointInfo{
+			Live: p.Active(now), LiveState: p.State(now), LiveExpiresAt: types.LiveTime(p.ExpiresAt), LiveMaxSessions: p.MaxSessions, LiveStarting: p.Starting, LiveSessions: p.Sessions, Deleting: p.DeletingAt != 0, DeletingAt: types.LiveTime(p.DeletingAt),
 			CheckpointID: checkpoint.ID,
 			Memory:       checkpoint.Source.Kind == types.ResumeSourceSnapshot,
 		})
 	}
-	return out, nil
+	return out
 }
 
 func (o *Orchestrator) DeleteCheckpoint(ctx context.Context, apiKey, sid, checkpointID string) error {

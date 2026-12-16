@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"slices"
+	"strings"
 
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
 	"github.com/kuasar-sandbox/orchestrator/internal/configsock"
@@ -48,7 +49,7 @@ func prepareWorkspaceSandbox(ctx context.Context, spec configsock.ArtifactPrepar
 			return "", nil, err
 		}
 	}
-	root, err := stageSandboxRoot(ctx, spec.RootRef, storage, locations, spec.RelativeDir)
+	root, err := workspaceRoot(ctx, spec.RootRef, storage, locations, spec.RelativeDir)
 	if err != nil {
 		return "", nil, err
 	}
@@ -138,6 +139,32 @@ func prepareWorkspaceSandbox(ctx context.Context, spec configsock.ArtifactPrepar
 	}
 	ref, _, err := sink.AbsorbSandbox(ctx, source)
 	return ref, child, err
+}
+
+// A Live E already names immutable layers. Bind them to the exact receiver
+// before writing the child E, so its disks outlive the metadata view without
+// materializing them on the critical path. StageDiskTable still relocates.
+func workspaceRoot(ctx context.Context, raw string, storage *artifact.ProcessStorage, locations rtconfig.RefLocations, directory string) (*sandboxfile.Root, error) {
+	if !strings.HasPrefix(raw, "live://") {
+		return stageSandboxRoot(ctx, raw, storage, locations, directory)
+	}
+	ref, err := manifest.ParseBaseRef(raw)
+	if err != nil {
+		return nil, err
+	}
+	stream, view, err := storage.OpenLive(ctx, ref)
+	if err != nil {
+		return nil, err
+	}
+	root, err := sandboxfile.Open(ctx, stream)
+	if err != nil {
+		return nil, err
+	}
+	root.Portable, err = view.ScopeLiveGraph(root.Portable)
+	if err != nil {
+		return nil, errors.Join(err, root.Close())
+	}
+	return root, nil
 }
 
 func copyWorkspaceLayer(ctx context.Context, raw string, storage *artifact.ProcessStorage, locations rtconfig.RefLocations, sink *snapshot.FileSink) (_ string, retErr error) {
@@ -231,7 +258,7 @@ func bindBundleMembers(ctx context.Context, rootRef string, file *artifact.Opene
 		return nil, err
 	}
 	rewrite := map[string]string{}
-	for _, raw := range portableArtifactRefs(cfg) {
+	for _, raw := range workspacedisk.PortableArtifactRefs(cfg) {
 		ref, err := manifest.ParseBaseRef(raw)
 		if err != nil {
 			return nil, err

@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/kuasar-sandbox/orchestrator/internal/api"
 	"github.com/kuasar-sandbox/orchestrator/internal/nodepath"
 	"github.com/kuasar-sandbox/orchestrator/internal/types"
 	"golang.org/x/sys/unix"
@@ -79,20 +80,57 @@ func (o *Orchestrator) trySourceOperation(ctx context.Context, sb *types.Sandbox
 		next, release := withSourceGrant(ctx, &sourceOperationGrant{sid: sb.ID, instanceID: sb.InstanceID, createdUnix: sb.CreatedUnix})
 		return next, release, nil
 	}
+	file, err := openSourceOperationFile(want)
+	if err != nil {
+		return ctx, nil, err
+	}
+	guardCtx, release := withSourceGrant(ctx, &sourceOperationGrant{sid: sb.ID, instanceID: sb.InstanceID, baseDir: want, createdUnix: sb.CreatedUnix, file: file})
+	return guardCtx, release, nil
+}
+
+// An unstarted Live import has only a database row. When an authorized export
+// first needs its contents, promote that admission's logical grant to the
+// ordinary directory lock under the SID lifecycle lock, before starting a
+// receiver. Never create a directory during status checks or cleanup.
+func (o *Orchestrator) prepareLiveExportGrant(ctx context.Context, sb *types.Sandbox, src types.ResumeSource) error {
+	if _, err := o.ownedLocalArtifactDir(sb, src); err != nil {
+		return err
+	}
+	g := sourceGrant(ctx)
+	if g == nil || g.sid != sb.ID || g.baseDir != sb.BaseDir || g.instanceID != sb.InstanceID || g.createdUnix != sb.CreatedUnix || sb.Import == nil || sb.Import.Root == nil {
+		return api.ErrWorkspaceConflict
+	}
+	if g.file != nil {
+		return nil
+	}
+	if err := os.MkdirAll(g.baseDir, 0700); err != nil {
+		return err
+	}
+	f, err := openSourceOperationFile(g.baseDir)
+	if err != nil {
+		return err
+	}
+	if f == nil {
+		return api.ErrWorkspaceUnavailable
+	}
+	g.file = f
+	return nil
+}
+
+func openSourceOperationFile(want string) (*os.File, error) {
 	dirFD, err := unix.Open(want, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if errors.Is(err, unix.ENOENT) {
 		// Already removed or not prepared yet. Do not recreate a directory
 		// during cleanup; there is no source inode to protect here.
-		next, release := withSourceGrant(ctx, &sourceOperationGrant{sid: sb.ID, instanceID: sb.InstanceID, baseDir: want, createdUnix: sb.CreatedUnix})
-		return next, release, nil
+		return nil, nil
 	}
 	if err != nil {
-		return ctx, nil, fmt.Errorf("orch: open source directory: %w", err)
+		return nil, fmt.Errorf("orch: open source directory: %w", err)
 	}
 	defer unix.Close(dirFD)
 	fd, err := unix.Openat(dirFD, sourceOperationLockName, unix.O_CREAT|unix.O_RDWR|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0600)
 	if err != nil {
-		return ctx, nil, fmt.Errorf("orch: open source operation lock: %w", err)
+		return nil, fmt.Errorf("orch: open source operation lock: %w", err)
 	}
 	file := os.NewFile(uintptr(fd), want+"/"+sourceOperationLockName)
 	var st unix.Stat_t
@@ -105,12 +143,11 @@ func (o *Orchestrator) trySourceOperation(ctx context.Context, sb *types.Sandbox
 	if err != nil {
 		_ = file.Close()
 		if errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, unix.EAGAIN) {
-			return ctx, nil, errSourceOperationBusy
+			return nil, errSourceOperationBusy
 		}
-		return ctx, nil, fmt.Errorf("orch: lock source operation: %w", err)
+		return nil, fmt.Errorf("orch: lock source operation: %w", err)
 	}
-	guardCtx, release := withSourceGrant(ctx, &sourceOperationGrant{sid: sb.ID, instanceID: sb.InstanceID, baseDir: want, createdUnix: sb.CreatedUnix, file: file})
-	return guardCtx, release, nil
+	return file, nil
 }
 
 // retainSourceOperation transfers a separate reference to a long-running

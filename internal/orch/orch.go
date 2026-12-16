@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -59,6 +60,7 @@ type vsClient interface {
 }
 
 type Orchestrator struct {
+	liveRuntime  liveRuntimeDigest
 	groupMu      sync.Mutex // orders Group commits, snapshots and transient reports
 	groupSubs    map[uint64]chan routesync.GroupEvent
 	groupSubSeq  uint64
@@ -559,7 +561,7 @@ func (o *Orchestrator) runLaunch(ctx context.Context, attempt *launchAttempt, sb
 	if err != nil {
 		result = "failure"
 		failureStage = launchFailureStage(err)
-		if rollbackErr := o.rollbackLaunch(attempt, sb); rollbackErr != nil {
+		if rollbackErr := o.rollbackLaunch(attempt, sb, failedFirstLiveImport(sb, err)); rollbackErr != nil {
 			err = errors.Join(err, rollbackErr)
 		}
 	}
@@ -591,6 +593,16 @@ func (o *Orchestrator) launchSandbox(ctx context.Context, attempt *launchAttempt
 	}
 	if preparation == nil {
 		return launchFailed("prepare", errors.New("orch: launch resources were not preflighted"))
+	}
+	if sb.Import.HasLive() {
+		receive := o.receiveLive
+		if attempt.Kind() == launchCreate && sb.ResumeSource.Empty() && !sb.Import.EverRan {
+			receive = o.receiveLiveCreate
+		}
+		if err := receive(ctx, sb, tmpl); err != nil {
+			return launchFailed("live_source", err)
+		}
+		preparation.Source = sandboxcfg.SourceForLaunch(sb, tmpl)
 	}
 	if sb.ResumeSource.Empty() {
 		if err := o.authorizeWorkspacePlan(ctx, sb); err != nil {
@@ -762,7 +774,7 @@ func (o *Orchestrator) launchSandbox(ctx context.Context, attempt *launchAttempt
 	if err := launchCtx.Err(); err != nil {
 		return launchFailed("commit", err)
 	}
-	changed, err = o.st.CommitStartingRunning(launchCtx, sb.ID, sb.RunID)
+	changed, err = o.st.CommitImageRunning(launchCtx, sb)
 	if err != nil {
 		return launchFailed("commit", fmt.Errorf("orch: commit launch %s: %w", sb.ID, err))
 	}
@@ -779,6 +791,7 @@ func (o *Orchestrator) launchSandbox(ctx context.Context, attempt *launchAttempt
 	// must never replace the authoritative cached record after acceptance.
 	running := o.mutateCached(sb.ID, func(cached *types.Sandbox) {
 		cached.State = types.StateRunning
+		cached.Import = cloneSandbox(sb).Import
 		cached.PauseReason, cached.ResourceObligation = "", false
 		cached.PressureVersion++
 		cached.RunningSinceUnixNano = time.Now().UnixNano()
@@ -994,7 +1007,13 @@ func (o *Orchestrator) stepLaunchCleanup(ctx context.Context, attempt *launchAtt
 		attempt.cleanup = &launchCleanupProgress{}
 	}
 	attempt.cleanup.merge(o, attempt, sb)
-	return attempt.cleanup.step(ctx, o, sb, includeLocal)
+	if err := attempt.cleanup.step(ctx, o, sb, includeLocal); err != nil {
+		return err
+	}
+	if includeLocal && attempt.cleanup.runID == "" {
+		return o.rollbackLiveCreate(ctx, sb)
+	}
+	return nil
 }
 
 func nextLaunchCleanupRetry(delay time.Duration) time.Duration {
@@ -1048,7 +1067,7 @@ func sameClusterSandboxOwner(a, b *types.ClusterSandboxContext) bool {
 	return a.Group == b.Group && a.RouteKey == b.RouteKey
 }
 
-func (o *Orchestrator) rollbackLaunch(attempt *launchAttempt, sb *types.Sandbox) error {
+func (o *Orchestrator) rollbackLaunch(attempt *launchAttempt, sb *types.Sandbox, failedImport bool) error {
 	retryDelay := launchCleanupRetryMin
 	var firstCleanupErr error
 	for {
@@ -1082,7 +1101,7 @@ func (o *Orchestrator) rollbackLaunch(attempt *launchAttempt, sb *types.Sandbox)
 			changed bool
 			err     error
 		)
-		if attempt.Kind() == launchResume {
+		if attempt.Kind() == launchResume && !failedImport {
 			changed, err = o.st.RollbackStartingPaused(ctx, sb)
 		} else {
 			changed, err = o.st.RollbackStartingDead(ctx, sb)
@@ -1115,7 +1134,8 @@ func (o *Orchestrator) rollbackLaunch(attempt *launchAttempt, sb *types.Sandbox)
 				retryDelay = nextLaunchCleanupRetry(retryDelay)
 				continue
 			}
-			if !sameStartingLaunchIncarnation(attempt, sb, current, expectedRunID) {
+			if !sameStartingLaunchIncarnation(attempt, sb, current, expectedRunID) ||
+				failedImport && current.PressureVersion != sb.PressureVersion {
 				// Delete may win after Attach but before SetStartingResources. The
 				// attempt then owns and detaches a process-local port absent from the
 				// deleting row. Release only that unpersisted fence here; a port still
@@ -1164,7 +1184,7 @@ func (o *Orchestrator) rollbackLaunch(attempt *launchAttempt, sb *types.Sandbox)
 		}
 		o.runs.forget(expectedRunID)
 		o.releaseDetachedPortFence(sb.VswitchPort)
-		if attempt.Kind() == launchCreate {
+		if attempt.Kind() == launchCreate || failedImport {
 			dead, getErr := o.st.Get(ctx, sb.ID)
 			if getErr != nil {
 				o.log.Error("reload rolled-back sandbox failed", "sid", sb.ID, "err", getErr)
@@ -1546,6 +1566,9 @@ func (o *Orchestrator) pauseSandboxLocked(ctx context.Context, sb *types.Sandbox
 	}
 	if sb.State != types.StateRunning {
 		return "", api.ErrNotFound
+	}
+	if err := o.reconcileLiveDisks(ctx, sb); err != nil {
+		return "", err
 	}
 	// Every caller owns the lifecycle lock here. Never wait under that lock or
 	// after beginPauseOperation has detached the caller's cancellation.
@@ -2072,6 +2095,9 @@ retryAdmission:
 		}
 		return cloneSandbox(sb), attempt, nil
 	case types.StatePaused:
+		if sb.Import != nil && !sb.Import.EverRan && sb.Import.Root != nil && sb.Import.Root.Expired(time.Now().UnixMilli()) {
+			return nil, nil, api.ErrWorkspaceConflict
+		}
 		// A failed resume publishes paused before Finish closes done. During that
 		// intentional terminal-publication window the old attempt still owns the
 		// cleanup fence, so join it and retry admission after the claim is released.
@@ -2634,12 +2660,24 @@ func (o *Orchestrator) SandboxTaskSpecFor(ctx context.Context, sandboxID, runID 
 		MaxRefs:                  maxRequiredArtifactRefs,
 		AbsoluteDeadlineUnixNano: deadlineUnixNano,
 	}
+	if m := sb.Import; m != nil && !m.EverRan {
+		if m.Imported {
+			status := append([]workspace.FrozenStatus{}, m.Status...)
+			response.Prepare.FrozenStatus = &status
+		}
+		if m.Root != nil {
+			response.Prepare.LiveRefs = m.Root.Refs
+			if sb.LiveSandboxOnly() {
+				response.Prepare.LiveRefs = m.Root.SandboxRefs()
+			}
+		}
+	}
 	if sb.ResumeSource.Empty() && tmpl.Kind == types.KindSbx && sb.LaunchMode == types.LaunchCold && len(sb.WorkspacePlan) > 0 {
 		response.Prepare.SBXCreateWorkspaces = sb.WorkspacePlan
 		response.Prepare.SBXCreateMounts = cfgSpec.Mounts
 	}
-	if sb.ResumeSource.Empty() && tmpl.Kind == types.KindSnp && sb.LaunchMode == types.LaunchMemory {
-		runtimePath, err := filepath.Abs(o.runtimeFileFor(tmpl.Profile))
+	if (sb.ResumeSource.Empty() && tmpl.Kind == types.KindSnp || sb.Import != nil && !sb.Import.EverRan) && sb.LaunchMode == types.LaunchMemory {
+		runtimePath, err := filepath.Abs(o.runtimeFileFor(sb.Profile))
 		if err != nil {
 			return nil, false, fmt.Errorf("orch: absolute runtime path: %w", err)
 		}
@@ -2649,6 +2687,9 @@ func (o *Orchestrator) SandboxTaskSpecFor(ctx context.Context, sandboxID, runID 
 }
 
 func normalizeSandboxTaskRootRef(raw, relativeDir string) (string, error) {
+	if strings.HasPrefix(raw, "live://") {
+		return raw, nil
+	}
 	if strings.HasPrefix(raw, "manifest://") || strings.HasPrefix(raw, "file://") {
 		return raw, nil
 	}
@@ -2973,7 +3014,7 @@ func (o *Orchestrator) ReconcileSandboxes(ctx context.Context) error {
 	for _, sb := range deleting {
 		o.log.Info("reconcile: resume deleting sandbox finalizer", "sid", sb.ID, "run_id", sb.RunID, "port", sb.VswitchPort)
 		if err := o.finalizeSandboxDeleteOnce(ctx, sb.ID); err != nil {
-			if errors.Is(err, errSourceOperationBusy) || retirementIsPending(err) {
+			if errors.Is(err, errSourceOperationBusy) || errors.Is(err, store.ErrLiveProtected) || retirementIsPending(err) {
 				o.startSandboxDeleteFinalizer(sb.ID)
 				continue
 			}
@@ -3045,6 +3086,9 @@ func (o *Orchestrator) ReconcileSandboxes(ctx context.Context) error {
 			o.queueRecoveredResume(recovered)
 			o.observeSandboxUpsert(recovered)
 			continue
+		}
+		if err := o.rollbackLiveCreate(ctx, sb); err != nil {
+			return fmt.Errorf("reconcile: retire interrupted Live create %s: %w", sb.ID, err)
 		}
 		changed, err := o.st.RollbackStartingDead(ctx, sb)
 		if err != nil {
@@ -3126,7 +3170,7 @@ func (o *Orchestrator) recoverAcceptedStartingResult(ctx context.Context, observ
 		current.ExecutionResult == nil || current.ExecutionResult.RunID != observed.RunID {
 		return nil
 	}
-	resume := current.ResumeSource.Valid()
+	resume := current.ResumeSource.Valid() && !current.Import.FirstLiveImport()
 	if err := o.teardownPersistedOwnershipLocked(ctx, current); err != nil {
 		return err
 	}
@@ -3276,6 +3320,16 @@ func cloneSandbox(sb *types.Sandbox) *types.Sandbox {
 		return nil
 	}
 	nb := *sb
+	if sb.Import != nil {
+		m := *sb.Import
+		m.Disks = slices.Clone(m.Disks)
+		m.Status = slices.Clone(m.Status)
+		if m.Root != nil {
+			root := *m.Root
+			m.Root = &root
+		}
+		nb.Import = &m
+	}
 	nb.IdleTimeout = types.CloneIdleTimeout(sb.IdleTimeout)
 	if sb.HoldValue != nil {
 		v := *sb.HoldValue
@@ -3503,6 +3557,9 @@ func (o *Orchestrator) promote(ctx context.Context, sb *types.Sandbox, source ty
 		// Resolve only the artifact argument in its checkpoint context. Keep
 		// the process cwd so relative Manifest config/storage paths retain
 		// their configured meaning; public reports still project basenames.
+		if strings.HasPrefix(root, "live://") {
+			args = append(args, "--source-dir", dir)
+		}
 		if strings.HasPrefix(root, "file://") {
 			ref, err := manifest.ParseRef(root)
 			if err != nil {

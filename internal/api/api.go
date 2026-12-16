@@ -540,6 +540,7 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("POST /sandboxes/{id}/workspaces/attach", a.auth(a.attachWorkspace))
 	mux.HandleFunc("POST /sandboxes/{id}/workspaces/export", a.auth(a.exportWorkspace))
 	mux.HandleFunc("POST /sandboxes/{id}/export", a.auth(a.exportSandbox))
+	mux.HandleFunc("DELETE /sandboxes/{id}/checkpoints/{checkpointID}/live", a.auth(a.withdrawLive))
 	mux.HandleFunc("GET /sandboxes/{id}/checkpoints", a.auth(a.listCheckpoints))
 	mux.HandleFunc("DELETE /sandboxes/{id}/checkpoints/{checkpointID}", a.auth(a.deleteCheckpoint))
 	mux.HandleFunc("POST /sandboxes/import", a.auth(a.importSandbox))
@@ -658,7 +659,17 @@ func (a *API) get(w http.ResponseWriter, r *http.Request) {
 		a.fail(w, err)
 		return
 	}
-	writeJSON(w, 200, a.sandboxDetail(sb))
+	detail := a.sandboxDetail(sb)
+	if sb.Import.HasLive() {
+		localized := false
+		if core, ok := a.core.(interface {
+			LiveLocalized(context.Context, *types.Sandbox) bool
+		}); ok {
+			localized = core.LiveLocalized(r.Context(), sb)
+		}
+		detail["liveLocalized"] = localized
+	}
+	writeJSON(w, 200, detail)
 }
 
 func (a *API) resourceStats(w http.ResponseWriter, r *http.Request) {
@@ -823,6 +834,8 @@ func (a *API) failExecSession(w http.ResponseWriter, err error) {
 		writeErr(w, http.StatusServiceUnavailable, ErrResourceUnavailable.Error())
 	case errors.Is(err, ErrExtensionUnavailable):
 		writeErr(w, http.StatusServiceUnavailable, ErrExtensionUnavailable.Error())
+	case errors.Is(err, types.ErrLiveProtected):
+		writeErr(w, http.StatusConflict, types.ErrLiveProtected.Error())
 	case errors.Is(err, ErrSandboxChanged):
 		writeErr(w, http.StatusConflict, ErrSandboxChanged.Error())
 	case errors.Is(err, migrationtoken.ErrAuthentication),
@@ -1376,15 +1389,24 @@ const (
 
 func (a *API) exportSandbox(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		ToTemplate   bool   `json:"toTemplate"`
-		KeepSource   bool   `json:"keepSource"`
-		CheckpointID string `json:"checkpointID,omitempty"`
+		ToTemplate bool  `json:"toTemplate"`
+		KeepSource *bool `json:"keepSource,omitempty"`
+		WorkspaceExportOptions
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxCreateRequestBytes))
+	raw = bytes.TrimSpace(raw)
+	if err != nil || len(raw) > 0 && (raw[0] != '{' || strictjson.Decode(raw, &body) != nil) {
 		writeErr(w, http.StatusBadRequest, "bad body")
 		return
 	}
-	out, err := a.core.ExportSandbox(r.Context(), apiKeyFrom(r.Context()), r.PathValue("id"), body.ToTemplate, body.KeepSource, body.CheckpointID)
+	if body.Live && body.KeepSource != nil && !*body.KeepSource {
+		writeErr(w, 400, "Live publication requires keepSource")
+		return
+	}
+	if a.exportLive(w, r, body.WorkspaceExportOptions, "", body.ToTemplate) {
+		return
+	}
+	out, err := a.core.ExportSandbox(r.Context(), apiKeyFrom(r.Context()), r.PathValue("id"), body.ToTemplate, body.KeepSource != nil && *body.KeepSource, body.CheckpointID)
 	if err != nil {
 		a.failMigrate(w, err)
 		return
@@ -1395,8 +1417,29 @@ func (a *API) exportSandbox(w http.ResponseWriter, r *http.Request) {
 // CheckpointInfo is the public projection of a retained capture. Artifact
 // references and memory-holder details remain private to the node.
 type CheckpointInfo struct {
-	CheckpointID string `json:"checkpointID"`
-	Memory       bool   `json:"memory"`
+	Live            bool           `json:"live"`
+	LiveState       string         `json:"liveState"`
+	LiveExpiresAt   types.LiveTime `json:"liveExpiresAt,omitempty"`
+	LiveMaxSessions int            `json:"liveMaxSessions"`
+	LiveStarting    int            `json:"liveStarting"`
+	LiveSessions    int            `json:"liveSessions"`
+	Deleting        bool           `json:"deleting"`
+	DeletingAt      types.LiveTime `json:"deletingAt,omitempty"`
+	CheckpointID    string         `json:"checkpointID"`
+	Memory          bool           `json:"memory"`
+}
+
+// An older Core may not provide a publication state. Keep that projection
+// intact instead of presenting missing data as verified zero sessions.
+func (c CheckpointInfo) MarshalJSON() ([]byte, error) {
+	if c.LiveState == "" {
+		return json.Marshal(struct {
+			CheckpointID string `json:"checkpointID"`
+			Memory       bool   `json:"memory"`
+		}{c.CheckpointID, c.Memory})
+	}
+	type wire CheckpointInfo
+	return json.Marshal(wire(c))
 }
 
 func (a *API) listCheckpoints(w http.ResponseWriter, r *http.Request) {
@@ -1474,6 +1517,8 @@ func (a *API) importSandbox(w http.ResponseWriter, r *http.Request) {
 // credential material, token fragments, or other internal diagnostics.
 func (a *API) failMigrate(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, types.ErrLiveProtected), errors.Is(err, ErrWorkspaceConflict), errors.Is(err, ErrWorkspaceUnavailable):
+		a.fail(w, err)
 	case errors.Is(err, conductorextension.ErrRejected):
 		writeErr(w, http.StatusForbidden, conductorextension.ErrRejected.Error())
 	case errors.Is(err, ErrProxyUnavailable):
@@ -1606,6 +1651,8 @@ func isoUnix(sec int64) string { return time.Unix(sec, 0).UTC().Format(time.RFC3
 
 func (a *API) fail(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, migrationtoken.ErrIncompatible):
+		writeErr(w, http.StatusConflict, "target environment incompatible")
 	case errors.Is(err, ErrAlreadyExists):
 		writeErr(w, http.StatusConflict, ErrAlreadyExists.Error())
 	case errors.Is(err, conductorextension.ErrRejected):
@@ -1614,6 +1661,8 @@ func (a *API) fail(w http.ResponseWriter, err error) {
 		writeErr(w, http.StatusServiceUnavailable, ErrResourceUnavailable.Error())
 	case errors.Is(err, ErrExtensionUnavailable):
 		writeErr(w, http.StatusServiceUnavailable, ErrExtensionUnavailable.Error())
+	case errors.Is(err, types.ErrLiveProtected):
+		writeErr(w, http.StatusConflict, types.ErrLiveProtected.Error())
 	case errors.Is(err, ErrSandboxChanged):
 		writeErr(w, http.StatusConflict, ErrSandboxChanged.Error())
 	case errors.Is(err, ErrBuildChanged):

@@ -264,6 +264,11 @@ func (o *Orchestrator) acceptSandboxCreate(ctx context.Context, spec sandboxCrea
 		Metadata: cloneStringMap(spec.Config.Metadata), Env: cloneStringMap(spec.Env),
 		CreatedUnix: now.Unix(), DeadlineUnix: now.Add(time.Duration(spec.TimeoutSeconds) * time.Second).Unix(),
 	}
+	if spec.Template.Live() {
+		if err := o.selectLiveTemplate(ctx, sb, spec.Template); err != nil {
+			return nil, nil, err
+		}
+	}
 	if err := o.prepareCreateWorkspaces(ctx, sb, spec.Config.Workspaces, spec.Template.Kind == types.KindImg); err != nil {
 		return nil, nil, err
 	}

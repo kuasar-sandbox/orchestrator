@@ -250,7 +250,7 @@ func (o *Orchestrator) TriggerBuild(ctx context.Context, apiKey, tid, bid string
 		// task normalizes SBX/SNP to a cold Sandbox E, while the pipeline
 		// materializes its complete root and inherits E start/ready defaults.
 		ref := o.resolveTemplateAlias(ctx, apiKey, spec.FromTemplate)
-		if _, perr := types.ParseTemplateID(ref); perr != nil {
+		if t, perr := types.ParseTemplateID(ref); perr != nil || t.Live() {
 			return fmt.Errorf("build: fromTemplate %q: not a known template", spec.FromTemplate)
 		}
 		b.FromTemplate, b.FromImage = ref, ""

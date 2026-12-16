@@ -744,7 +744,11 @@ func (o *Orchestrator) DrainLaunches(ctx context.Context) error {
 // unless their source finalizer already won. The lifecycle root must be
 // canceled first so a pending cleanup retry leaves its durable row to restart.
 func (o *Orchestrator) DrainPauses(ctx context.Context) error {
-	return o.acceptedOps.Drain(ctx)
+	if err := o.acceptedOps.Drain(ctx); err != nil {
+		return err
+	}
+	o.liveRuntime.close()
+	return nil
 }
 
 func accept(cmd *routesync.Command) *routesync.CmdAck {

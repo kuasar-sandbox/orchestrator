@@ -4,7 +4,7 @@
 
 以下请求发往节点 Conductor 的 API 地址（`E2B_API_URL`）。使用租户的 `X-API-KEY` 请求头。健康检查可匿名访问。Group 操作和创建 exec 会话要求显式传入 `X-API-KEY`，其余需要鉴权的接口也接受 `Authorization: Bearer <key>`。操作已有沙箱时，路径中的 `{id}` 填该沙箱在节点上的本地 ID。
 
-[沙箱生命周期](#sandbox-api) · [导出整个沙箱](#sandbox-export) · [Workspace 磁盘](#workspace-api) · [导出单个 Workspace](#workspace-export) · [导出结果](#export-results) · [模板构建](#build-api) · [Group 管理](#groups) · [统计和指标](#observations) · [流量保活计数](#traffic-hold) · [Exec 会话](#exec-session) · [健康检查](#health)
+[沙箱生命周期](#sandbox-api) · [导出整个沙箱](#sandbox-export) · [Live Export](#live-export) · [Workspace 磁盘](#workspace-api) · [导出单个 Workspace](#workspace-export) · [导出结果](#export-results) · [模板构建](#build-api) · [Group 管理](#groups) · [统计和指标](#observations) · [流量保活计数](#traffic-hold) · [Exec 会话](#exec-session) · [健康检查](#health)
 
 在 Guest 中执行命令或传输文件，请使用 [Proxy 数据入口](node-proxy_zh.md#connect-a-client)。通过集群 Router 访问时，见其[支持的请求输入与路由规则](cluster_zh.md#request-inputs)。
 
@@ -43,7 +43,7 @@ curl --fail-with-body -X DELETE \
   -H "X-API-KEY: ${E2B_API_KEY}"
 ```
 
-列表只包含已持久提交、尚未消费的保留项，按 `checkpointID` 排序。`memory:true` 表示内存快照及配对磁盘状态，`false` 表示仅磁盘捕获；普通 Pause 的恢复来源不在列表中。查询只读元数据，不恢复沙箱，也不等待 Export 或物理回收。保留项在 Resume、服务重启后仍可查询，直到被消费或随父对象删除。不公开制品路径和 holder 细节。
+列表只包含已持久提交、尚未消费的保留项，按 `checkpointID` 排序。`memory:true` 表示内存快照及配对磁盘状态，`false` 表示仅磁盘捕获；普通 Pause 的恢复来源不在列表中。查询只读元数据，不恢复沙箱，也不等待 Export 或物理回收。保留项在 Resume、服务重启后仍可查询，直到被消费或随父对象删除。启用 Live 或仍有发布记录时，父对象进入删除状态后，未发布的保留项从列表消失，等待会话退出的发布保留首次标删时间 `deletingAt`。未启用 Live 且没有发布记录时，普通保留项在物理回收前仍可查询。不公开制品路径和 holder 细节。
 
 结果是查询时刻的视图：Pause 仍在执行时，一次空列表不能证明之后不会提交，应检查沙箱状态并在操作收敛后重新查询。并发 Export/Delete 可能消费已列出的 ID，随后删除返回 **404** 时可重新对账。多个调用方应协调保留项的归属，不能因为一次 Pause 失败就删除列表里的所有 checkpoint。删除释放配额；Resume 或读者仍需要的文件会延迟到安全时回收。经集群 Router 调用时使用稳定 Sandbox ID，并携带通常的 Group、RouteKey 和 API-key Header；请求转发到节点控制 API，不唤醒 Guest。
 
@@ -65,7 +65,59 @@ curl --fail-with-body -X POST "${E2B_API_URL}/sandboxes/${SANDBOX_ID}/export" \
 
 如果暂停后的运行时尚未完成清理，导出会在发布前短暂等待并重新校验源。恢复沙箱可以中断等待。若重试后运行时仍未退出执行状态，节点返回 **503**，此次导出不会发布制品或消费源。
 
-以 `keepSource:false` 导出当前暂停状态并完成源端收尾后，节点受理删除该沙箱。指定 `checkpointID` 时，成功后只消费选中的 checkpoint，保留父沙箱，父沙箱可已恢复运行。同时传 `checkpointID` 和 `keepSource:true` 返回 **400**。详见[导出结果与制品引用](#export-results)、[源对象保留与并发恢复规则](sandbox-lifecycle_zh.md#export-source-retention)及[响应字段](sandbox-lifecycle_zh.md#publication-and-migration)。
+普通导出以 `keepSource:false` 导出当前暂停状态并完成源端收尾后，节点受理删除该沙箱。指定 `checkpointID` 时，成功后只消费选中的 checkpoint，保留父沙箱，父沙箱可已恢复运行。同时传 `checkpointID` 和 `keepSource:true` 返回 **400**。详见[导出结果与制品引用](#export-results)、[源对象保留与并发恢复规则](sandbox-lifecycle_zh.md#export-source-retention)及[响应字段](sandbox-lifecycle_zh.md#publication-and-migration)。
+
+<a id="live-export"></a>
+### 从保留的 checkpoint 直接启动
+
+Live Export 允许目标节点按需读源节点的冻结版本，同时在本机后台接收。每个目标都要接收自己的副本。签发时不会向共享存储上传新制品。若签发后就要关闭源节点，请先完成普通导出。
+
+带内存恢复建议使用低延迟链路。Guest 访问仍由源节点提供的内存页时，缺页处理可能需要等待一次网络往返。连续缺页会延迟首次握手，严重时可能超时。评估耗时请从 Import 计到第一条 Guest 命令成功。慢链路优先选普通导出。只需要磁盘内容时，可在 Import 指定 `memory:false` 冷启动，原进程状态不会恢复。
+
+在源节点调用 `POST /sandboxes/{id}/pause`，请求体为 `{"checkpoint":true}`。从响应或 `GET /sandboxes/{id}/checkpoints` 取得 `checkpointID`。下列操作共用同一个沙箱和 checkpoint 的冻结内容、有效期与连接名额。父沙箱可以继续运行。
+
+```sh
+node-ctl export-sandbox "$sid" --live --checkpoint "$cid" --ttl 30m --max-sessions 4 --json
+node-ctl export-sandbox "$sid" --live --checkpoint "$cid" --to-template --json
+node-ctl workspace export "$sid" --name project --live --checkpoint "$cid" --json
+```
+
+整机 HTTP 请求为 `POST /sandboxes/{id}/export`，请求体为 `{"checkpointID":"…","live":true,"keepSource":true,"ttl":"30m","maxSessions":4}`。导出模板时再传 `toTemplate:true`。Live 整机省略 `keepSource` 时也会保留源，显式传 false 返回 **400**。与旧节点互通时请显式传 true，避免旧节点忽略 `live` 后按普通导出消费版本。单盘使用 `POST /sandboxes/{id}/workspaces/export?name=project`，请求体为 `{"checkpointID":"…","live":true}`。先检查响应中的 `live:true`、`refs:true` 和非空 `liveRefs`，再交付 `result`。
+
+| 结果 | 目标节点如何使用 |
+| --- | --- |
+| `kmt1.…` | 传给 `POST /sandboxes/import` 的 `token`。导入时保存为 paused，首次 Connect 时连接来源。传 `memory:false` 只接收磁盘所需的内容。 |
+| `<profile>-snp-L1.…` 或 `<profile>-sbx-L1.…` | 作为 Create 的 `templateID`。每次创建独立实例。 |
+| `kwt1.…` | 作为创建新盘或向空盘位 Attach 的 `disk.migrationToken`。允许更换盘名。 |
+
+首次省略 `ttl` 表示长期有效。续期时省略则保持原期限，指定正整数毫秒的 Go 时长只能延长。旧凭据仍按原期限使用。目标从未启动过时，可对同一个 `sandboxID` 显式 Import 同一来源、同一恢复模式的新凭据。签发不占连接名额。整机及内含盘共用一个名额，每块另行接入的盘各占一个。首次可用 `maxSessions` 调低上限，发布期间改变上限返回 **409**。满额时新连接返回 **503**。
+
+同一检查点的 Workspace 正在上传时，仍可续期或撤回已有发布。若其他请求同时修改了该发布，可能返回 **409**。请刷新发布状态后再决定是否重试。
+
+基于 Live SBX 增加空 Workspace 槽位时，已有磁盘保留原来的 Live 绑定，生成新的沙箱描述文件无需先下载其他盘。Attach 只核对目标槽位上尚未确认的绑定。
+
+从 Live 模板创建的沙箱再次发布检查点时，整机令牌中的模板 ID 指向新的发布节点和冻结版本，与同一发布、同一期限下显式导出的 Live 模板一致。
+
+首次 Connect 也可以指定 `memory:false`，只恢复磁盘。遇到网络拒连、连接交接前的外层握手超时（包括源端超时未发状态就断开）或拨号前本地凭据到期，目标可回到 `paused`，刷新凭据或恢复网络后重试。首次成功启动之前，即使普通导出已经读完数据，`liveLocalized` 仍为 `false`。之后按当前检查点和独立接入的盘判断，新增 Live 盘时需重新检查。
+
+**下线源节点。** 先让所需的目标全部启动或接盘。用 `node-ctl withdraw-live "$sid" --checkpoint "$cid"` 或 `DELETE /sandboxes/{id}/checkpoints/{checkpointID}/live` 撤回发布。撤回和到期只阻止新连接。逐个检查目标 `GET /sandboxes/{id}` 的 `liveLocalized:true`，再检查源端 checkpoint 列表的 `liveStarting` 和 `liveSessions` 都为零。字段缺失或只看到零连接都不能证明已收齐。普通远程父层仍依赖原存储。`liveState`、`liveExpiresAt` 和 `liveMaxSessions` 描述发布状态、有限期限和上限。开放时删除版本或父沙箱返回 **409**。撤回后删除可先标记 `deleting`，保留现有读者所需内容直到释放。
+
+建议通过原子替换安装节点本地的默认运行时。签发纯磁盘 Live 令牌时，节点仅在能监测本地文件变化时才复用摘要。监测不可用时，每次签发都会重新计算文件摘要。
+
+**部署。** 先在所有接收节点部署兼容的 V2 读取端和 Sandboxer。升级短引用格式前先排空旧 Live 依赖。仅独立源节点需要开启监听，使用受控的加密互联网络，确保目标可达 `advertised_addr`。外层用 APISecret 认证，内层使用 Manifest key。Conductor 安装 `sandbox-live-publish@.service`，每条准入连接使用独立 systemd 实例。生成的单元通过 `/bin/sh` 在启动 `node-ctl` 前用 `/dev/null` 预留文件描述符 3 和 4。若设置 `units.install=false`，请采用与生成模板一致的 `ExecStart`。两次 exec 均保持 systemd 主进程 PID 不变。握手超时只约束外层连接与交接。监听和普通整机 V2 签发开关均默认关闭，可分别启用。
+
+```yaml
+checkpoint:
+  migration_v2: true
+  live_listen:
+    enabled: true
+    addr: "0.0.0.0:19090"
+    advertised_addr: "node-a.internal:19090"
+    max_handshakes: 10
+    handshake_timeout: "5s"
+    max_sessions: 64
+    max_sessions_per_checkpoint: 10
+```
 
 <a id="workspace-api"></a>
 

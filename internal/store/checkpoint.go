@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"time"
 
 	"github.com/kuasar-sandbox/orchestrator/internal/types"
 )
@@ -52,7 +53,7 @@ func (s *Store) Checkpoint(ctx context.Context, sid string, id ...string) (*type
 		return nil, errors.New("store: invalid checkpoint ID")
 	}
 	c := &types.SandboxCheckpoint{SandboxID: sid}
-	err := s.db.QueryRowContext(ctx, `SELECT checkpoint_id,source_kind,source_ref,sandbox_ref FROM sandbox_checkpoints WHERE sandbox_id=? AND checkpoint_id=?`, sid, id[0]).Scan(&c.ID, &c.Source.Kind, &c.Source.Ref, &c.Source.SandboxRef)
+	err := s.db.QueryRowContext(ctx, `SELECT checkpoint_id,source_kind,source_ref,sandbox_ref FROM sandbox_checkpoints c WHERE sandbox_id=? AND checkpoint_id=? AND NOT EXISTS(SELECT 1 FROM live_publications p WHERE p.sandbox_id=c.sandbox_id AND p.checkpoint_id=c.checkpoint_id AND p.deleting_at<>0)`, sid, id[0]).Scan(&c.ID, &c.Source.Kind, &c.Source.Ref, &c.Source.SandboxRef)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -71,7 +72,7 @@ type checkpointQuerier interface {
 
 func checkCheckpointQuota(ctx context.Context, q checkpointQuerier, sid string) error {
 	var limit, count int
-	if err := q.QueryRowContext(ctx, `SELECT max_checkpoints,(SELECT count(*) FROM sandbox_checkpoints WHERE sandbox_id=sandboxes.id) FROM sandboxes WHERE id=?`, sid).Scan(&limit, &count); err != nil {
+	if err := q.QueryRowContext(ctx, `SELECT max_checkpoints,(SELECT count(*) FROM sandbox_checkpoints c WHERE sandbox_id=sandboxes.id AND NOT EXISTS(SELECT 1 FROM live_publications p WHERE p.sandbox_id=c.sandbox_id AND p.checkpoint_id=c.checkpoint_id AND p.deleting_at<>0)) FROM sandboxes WHERE id=?`, sid).Scan(&limit, &count); err != nil {
 		return err
 	}
 	if count >= limit {
@@ -87,9 +88,35 @@ func (s *Store) CheckCheckpointQuota(ctx context.Context, sid string) error {
 }
 
 func (s *Store) DeleteCheckpoint(ctx context.Context, sid, id string) (bool, error) {
-	r, err := s.db.ExecContext(ctx, `DELETE FROM sandbox_checkpoints WHERE sandbox_id=? AND checkpoint_id=?`, sid, id)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
 	}
-	return sandboxUpdateChanged("delete checkpoint", sid, r)
+	defer tx.Rollback()
+	p, err := scanPublication(tx.QueryRowContext(ctx, `SELECT `+liveColumns+` FROM live_publications p WHERE sandbox_id=? AND checkpoint_id=?`, sid, id), false)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, err
+	}
+	if p.DeletingAt != 0 {
+		return false, nil
+	}
+	now := time.Now().UnixMilli()
+	if p.Active(now) {
+		return false, ErrLiveProtected
+	}
+	if p.Starting+p.Sessions > 0 {
+		if _, err = tx.ExecContext(ctx, `UPDATE live_publications SET deleting_at=?,revision=revision+1 WHERE export_id=?`, now, p.ExportID); err != nil {
+			return false, err
+		}
+		return true, tx.Commit()
+	}
+	r, err := tx.ExecContext(ctx, `DELETE FROM sandbox_checkpoints WHERE sandbox_id=? AND checkpoint_id=?`, sid, id)
+	if err != nil {
+		return false, err
+	}
+	changed, err := sandboxUpdateChanged("delete checkpoint", sid, r)
+	if err != nil {
+		return false, err
+	}
+	return changed, tx.Commit()
 }

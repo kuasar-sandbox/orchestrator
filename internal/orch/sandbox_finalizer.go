@@ -242,6 +242,9 @@ func (o *Orchestrator) cleanupSandboxTerminalOwnership(ctx context.Context, sb *
 		return fmt.Errorf("orch: terminal cleanup requires running or deleting sandbox %s", sb.ID)
 	}
 	if sb.State == types.StateDeleting {
+		if err := o.st.CheckLiveProtection(ctx, sb.ID, "", true); err != nil {
+			return err
+		}
 		if err := o.discardRetiredMemoryForDelete(ctx, sb); err != nil {
 			return err
 		}

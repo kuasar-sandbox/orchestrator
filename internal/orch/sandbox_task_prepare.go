@@ -386,6 +386,13 @@ func (o *Orchestrator) launchArtifactSandbox(ctx context.Context, attempt *launc
 		return launchFailed("config_write", err)
 	}
 	final := o.sandboxFinalLaunchSpec(sb, tmpl, preparation.Spec, templateLocations)
+	// A saved empty slot has no Live refs until BindDisk, after the VM is
+	// ready. Preserve the tenant's receiver even for an ordinary root.
+	if sb.Import != nil && slices.ContainsFunc(binds, func(slot workspace.Prepared) bool {
+		return slices.ContainsFunc(sb.Import.Disks, func(d types.LiveDiskBinding) bool { return d.Name == slot.Name })
+	}) {
+		final.Args = append(final.Args, "--live-prestarted")
+	}
 	attempt.PublishFinalSpec(final)
 	finalPublished = true
 	o.logLaunchPhase(attempt, sb, "host_resource_network_prepare_duration", time.Since(hostPrepareStarted))
@@ -438,6 +445,7 @@ func (o *Orchestrator) launchArtifactSandbox(ctx context.Context, attempt *launc
 		cached.PressureVersion++
 		cached.RunningSinceUnixNano = time.Now().UnixNano()
 		cached.PressureSinceUnixNano = 0
+		cached.Import = cloneSandbox(sb).Import
 		cached.WorkspacePlan = effective
 		cached.Metadata = workspace.SetTopology(cached.Metadata, effective)
 		cached.ResumeSource = committedSource
@@ -501,7 +509,11 @@ func validatePreparedPair(summary configsock.ArtifactPrepareSummary, expected ty
 // the child E. Authenticate both the original template and that durable child.
 func validateSandboxPreparedPair(summary configsock.ArtifactPrepareSummary, sb *types.Sandbox, tmpl types.TemplateID) error {
 	if sb.State == types.StateRunning && summary.DerivedSandboxRef != "" {
-		if tmpl.Kind != types.KindSbx || summary.RootSource != (types.ResumeSource{Kind: types.ResumeSourceSandbox, Ref: tmpl.Ref}) ||
+		original := types.ResumeSource{Kind: types.ResumeSourceSandbox, Ref: tmpl.Ref}
+		if sb.Import != nil && sb.Import.Template {
+			original = sb.Import.Original
+		}
+		if tmpl.Kind != types.KindSbx || summary.RootSource != original ||
 			!types.IsPreparedSandboxRef(summary.DerivedSandboxRef) || sb.ResumeSource != (types.ResumeSource{Kind: types.ResumeSourceSandbox, Ref: summary.DerivedSandboxRef}) {
 			return errLaunchOwnershipLost
 		}

@@ -14,11 +14,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/kuasar-sandbox/accelerator/pkg/secret"
 	"github.com/kuasar-sandbox/orchestrator/internal/keys"
+	"github.com/kuasar-sandbox/orchestrator/internal/livesource"
 	"github.com/kuasar-sandbox/orchestrator/internal/manifestkey"
 	"github.com/kuasar-sandbox/orchestrator/internal/sandboxcfg"
 	"github.com/kuasar-sandbox/orchestrator/internal/types"
@@ -71,8 +73,9 @@ type MigrationTokenPayloadV1 struct {
 	Version         uint16                   `json:"v"`
 	WorkspaceStatus []workspace.FrozenStatus `json:"workspaceStatus,omitempty"`
 
-	NodeSandboxID string `json:"nodeSandboxID"`
-	StableID      string `json:"stableID"`
+	LiveSource    *livesource.Source `json:"liveSource,omitempty"`
+	NodeSandboxID string             `json:"nodeSandboxID"`
+	StableID      string             `json:"stableID"`
 
 	APISecretFingerprint   string `json:"apiSecretFingerprint"`
 	ManifestKeyFingerprint string `json:"manifestKeyFingerprint"`
@@ -286,10 +289,25 @@ func validatePayload(payload MigrationTokenPayloadV1) error {
 	if !validHexDigest(payload.RuntimeDigest) {
 		return invalidPayload("runtime digest")
 	}
-	if !validResumeSource(types.ResumeSource{Kind: payload.ResumeSourceKind, Ref: payload.ResumeSourceRef, SandboxRef: payload.ResumeSandboxRef}) {
+	if payload.LiveSource != nil {
+		snapshot, sandbox := "", payload.ResumeSourceRef
+		if payload.ResumeSourceKind == types.ResumeSourceSnapshot {
+			snapshot, sandbox = payload.ResumeSourceRef, payload.ResumeSandboxRef
+		} else if payload.ResumeSourceKind != types.ResumeSourceSandbox || payload.ResumeSandboxRef != "" {
+			return invalidPayload("Live root")
+		}
+		if payload.Version != 2 || payload.LiveSource.CheckRoots(snapshot, sandbox, payload.RuntimeDigest) != nil {
+			return invalidPayload("Live inventory")
+		}
+		for name := range payload.LiveSource.WorkspaceIndexes {
+			if !slices.ContainsFunc(payload.WorkspaceStatus, func(w workspace.FrozenStatus) bool { return w.Name == name && w.State == "attached" }) {
+				return invalidPayload("Live workspace projection")
+			}
+		}
+	} else if template.Live() || !validResumeSource(types.ResumeSource{Kind: payload.ResumeSourceKind, Ref: payload.ResumeSourceRef, SandboxRef: payload.ResumeSandboxRef}) {
 		return invalidPayload("resume source")
 	}
-	if payload.Version == 2 && payload.ResumeSourceKind == types.ResumeSourceSnapshot {
+	if payload.LiveSource == nil && payload.Version == 2 && payload.ResumeSourceKind == types.ResumeSourceSnapshot {
 		root, err := types.ParsePortableRef(payload.ResumeSourceRef)
 		if err != nil || root.Runtime.IsZero() || root.Runtime.Digest != payload.RuntimeDigest {
 			return invalidPayload("snapshot runtime declaration")

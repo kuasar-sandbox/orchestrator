@@ -433,6 +433,258 @@ def handoff(named_parent=None):
     delete(imported)
 
 
+def live_handoff():
+    def objects(sid):
+        root = Path(os.environ["LIVE_SANDBOX_ROOT"], sid)
+        for path in root.glob("**/.holder/*.json"):
+            record = json.loads(path.read_text())
+            if record.get("origin", {}).get("kind") == "live":
+                yield record
+
+    disk_spec = {"kind": "disk", "version": 1, "size": 128 << 20}
+    entries = declared(2, {"disk": disk_spec})
+    del entries[1]["slot"]
+    entries[1]["disk"] = disk_spec
+    source = create(image, entries, "live-source", 2)
+    guest(source, "echo frozen > /data/value; echo separate > /workspace-1/test; sync")
+    boot_id = guest(source, "cat /proc/sys/kernel/random/boot_id", capture=True)
+    saved = request("POST", f"/sandboxes/{source}/pause", {"checkpoint": True})["checkpointID"]
+    path = f"/sandboxes/{source}/checkpoints/{saved}"
+    try:
+        def export(phase, *args):
+            start = time.monotonic()
+            raw = subprocess.check_output([bin_dir / "node-ctl", *args, "--live", "--checkpoint", saved,
+                                           "--ttl", "10m", "--json"], timeout=120)
+            result = json.loads(raw)
+            record("live_export", start, source=phase)
+            assert result["live"] and result["refs"] and result["liveRefs"]
+            return result["result"]
+
+        def check(sid, *, start=None, label="live"):
+            guest(sid, 'test "$(cat /data/value)" = frozen', label)
+            deadline = time.monotonic() + 120
+            while not request("GET", f"/sandboxes/{sid}")["liveLocalized"]:
+                if time.monotonic() > deadline:
+                    raise TimeoutError("Live workspace did not localize")
+                time.sleep(.2)
+
+            if start is not None:
+                record("live_localized_observed", start, source=label)
+
+        # A first ordinary export needs E and exactly one of two modified
+        # disks. It must fit one slot, even before the session is reaped.
+        single = export("single-slot", "export-sandbox", source, "--max-sessions", "1")
+        one = request("POST", "/sandboxes/import",
+                      {"token": single, "sandboxID": "single-" + os.urandom(10).hex()})["sandboxID"]
+        live.add(one)
+        assert control(one, "project", "export", {})["result"].startswith("kwt1.")
+        staged = {obj["id"]: obj["metadata"]["role"] for obj in objects(one)}
+        assert sorted(staged.values()) == ["E", "overlay"]
+
+        def wait_publisher():
+            deadline = time.monotonic() + 60
+            while True:
+                listing = request("GET", f"/sandboxes/{source}/checkpoints")["checkpoints"]
+                item = next(row for row in listing if row["checkpointID"] == saved)
+                assert item["liveMaxSessions"] == 1
+                if item["liveSessions"] == item["liveStarting"] == 0:
+                    break
+                if time.monotonic() > deadline:
+                    raise TimeoutError("single-slot export did not release its publisher")
+                time.sleep(.2)
+
+        wait_publisher()
+        request("POST", f"/sandboxes/{one}/connect", {"timeout": 600})
+        wait_running(one, "staged-memory", time.monotonic())
+        assert guest(one, "cat /proc/sys/kernel/random/boot_id", capture=True) == boot_id
+        check(one)
+        pause(one, False)
+        deadline = time.monotonic() + 60
+        while True:
+            active = {obj["id"]: obj["metadata"]["role"] for obj in objects(one) if not obj.get("deleted")}
+            if staged.keys().isdisjoint(active) and list(active.values()).count("overlay") == 2:
+                break
+            if time.monotonic() > deadline:
+                raise TimeoutError("Workspace staging objects retained after successor")
+            time.sleep(.2)
+        wait_publisher()
+        request("DELETE", path + "/live", status=204)
+        request("POST", f"/sandboxes/{one}/connect", {"timeout": 600})
+        wait_running(one, "staged-offline", time.monotonic())
+        check(one)
+        guest(one, 'test "$(cat /workspace-1/test)" = separate')
+        delete(one)
+
+        disk = export("initial-disk", "workspace", "export", source, "--name", "project")
+        export("repeat-disk", "workspace", "export", source, "--name", "project")
+        token = export("whole", "export-sandbox", source)
+        template = export("template", "export-sandbox", source, "--to-template")
+        listed = request("GET", f"/sandboxes/{source}/checkpoints")["checkpoints"]
+        assert any(row["checkpointID"] == saved and row["liveState"] == "published" and
+                   row["liveSessions"] == 0 and row["liveStarting"] == 0 for row in listed)
+        request("DELETE", path, status=409)
+        # All three consumers must keep seeing the retained version.
+        request("POST", f"/sandboxes/{source}/connect", {"timeout": 600})
+        wait_running(source, "resume-source", time.monotonic())
+        guest(source, "echo newer > /data/value; sync")
+        # Fail network attachment after preparing E. Only the private
+        # switch socket of this test is unavailable, for one cold attempt.
+        retry = request("POST", "/sandboxes/import",
+                        {"token": token, "sandboxID": "retry-" + os.urandom(10).hex()})["sandboxID"]
+        live.add(retry)
+        tap = Path(os.environ["LIVE_TAPFD_SOCKET"])
+        held = tap.rename(tap.with_suffix(".held"))
+        try:
+            request("POST", f"/sandboxes/{retry}/connect", {"timeout": 600, "memory": False})
+            deadline = time.monotonic() + 60
+            while True:
+                state = request("GET", f"/sandboxes/{retry}")["state"]
+                if state == "paused" and list(objects(retry)):
+                    break
+                if state == "dead" or time.monotonic() > deadline:
+                    raise RuntimeError(f"cold rollback failed with state {state}")
+                time.sleep(.1)
+            assert sorted(obj["metadata"]["role"] for obj in objects(retry)) == ["E", "overlay", "overlay"]
+        finally:
+            held.rename(tap)
+        request("POST", f"/sandboxes/{retry}/connect", {"timeout": 600})
+        wait_running(retry, "memory-after-cold-rollback", time.monotonic())
+        assert guest(retry, "cat /proc/sys/kernel/random/boot_id", capture=True) == boot_id
+        check(retry)
+        delete(retry)
+
+        for label, imported, connected in (
+                ("live-disk", {"memory": False}, {}),
+                ("live-connect-cold", {}, {"memory": False}),
+                ("live-memory", {}, {})):
+            target = "live-" + os.urandom(10).hex()
+            sid = request("POST", "/sandboxes/import",
+                          {"token": token, "sandboxID": target, **imported})["sandboxID"]
+            live.add(sid)
+            assert sid == target and not request("GET", f"/sandboxes/{sid}")["liveLocalized"]
+            assert states(sid)["project"]["state"] == "attached"
+            start = time.monotonic()
+            request("POST", f"/sandboxes/{sid}/connect", {"timeout": 600, **connected})
+            wait_running(sid, label, start)
+            record("running", start, source=label)
+            check(sid, start=start, label=label)
+            roles = {obj["metadata"]["role"] for obj in objects(sid)}
+            assert "E" in roles and ("S" in roles) == (label == "live-memory"), roles
+            if label != "live-memory":
+                delete(sid)
+                continue
+            successor = sid
+            pause(successor, False)
+            deadline = time.monotonic() + 60
+            while not any(obj.get("deleted") for obj in objects(successor)):
+                if time.monotonic() > deadline:
+                    raise TimeoutError("superseded memory root still retained")
+                time.sleep(.2)
+            assert request("GET", f"/sandboxes/{successor}")["liveLocalized"]
+        # Re-export an imported S/E pair before first launch. Ordinary V2
+        # publication must materialize the selected Live dependencies.
+        relay = request("POST", "/sandboxes/import",
+                        {"token": token, "sandboxID": "relay-" + os.urandom(10).hex()})["sandboxID"]
+        live.add(relay)
+        normal_disk = control(relay, "project", "export", {})
+        assert normal_disk["result"].startswith("kwt1.") and "live://" not in json.dumps(normal_disk)
+        # Authenticate E and copy project only. The source also has memory
+        # and an independently modified second disk.
+        assert sorted(obj["metadata"]["role"] for obj in objects(relay)) == ["E", "overlay"]
+        ordinary = request("POST", f"/sandboxes/{relay}/export", {"keepSource": True})
+        assert not request("GET", f"/sandboxes/{relay}")["liveLocalized"]
+        assert not ordinary.get("live") and "live://" not in json.dumps(ordinary)
+        delete(relay)
+
+        for memory in (False, True):
+            child = create(template, None, "live-template", 2)
+            check(child)
+            guest(child, "echo private > /data/value; sync")
+            # The migrated sandbox's template belongs to this publication,
+            # even if its own parent was created from a Live template.
+            cid = request("POST", f"/sandboxes/{child}/pause",
+                          {"checkpoint": True, "memory": memory})["checkpointID"]
+            view = {"checkpointID": cid, "live": True, "keepSource": True}
+            endpoint = f"/sandboxes/{child}/export"
+            issued = request("POST", endpoint, {**view, "ttl": "10m"})["result"]
+            try:
+                if not memory:
+                    request("POST", f"/sandboxes/{child}/reset", status=204)
+                tid = request("POST", endpoint, {**view, "toTemplate": True})["result"]
+                hop = request("POST", "/sandboxes/import",
+                               {"token": issued, "sandboxID": "hop-" + os.urandom(10).hex()})["sandboxID"]
+                live.add(hop)
+                assert tid != template and request("GET", f"/sandboxes/{hop}")["templateID"] == tid
+                renewed = request("POST", endpoint, {**view, "ttl": "15m"})["result"]
+                extended = request("POST", endpoint, {**view, "toTemplate": True})["result"]
+                assert extended != tid
+                for token in (renewed, issued):
+                    again = request("POST", "/sandboxes/import", {"token": token, "sandboxID": hop})
+                    assert again["sandboxID"] == hop
+                    assert request("GET", f"/sandboxes/{hop}")["templateID"] == extended
+                delete(hop)
+            finally:
+                request("DELETE", f"/sandboxes/{child}/checkpoints/{cid}/live", status=204)
+            delete(child)
+        seed = create(image, declared(1), "live-slot-source", 1)
+        pause(seed, True)
+        retained = template_of(seed)
+        delete(seed)
+        child = create(retained, [{"name": "project", "disk": {"migrationToken": disk}}],
+                       "live-saved-slot", 1)
+        check(child)
+        delete(child)
+        child = create(image, declared(1, {"disk": {"migrationToken": disk}}), "live-image", 1)
+        check(child)
+        delete(child)
+        child = create(image, declared(1), "live-hot-bind", 1)
+        attach(child, disk, "live-attach")
+        check(child)
+        pause(child, False)
+    finally:
+        request("DELETE", path + "/live", status=204)
+    request("DELETE", path, status=204)
+    request("POST", f"/sandboxes/{successor}/connect", {"timeout": 600})
+    wait_running(successor, "successor-offline", time.monotonic())
+    check(successor)
+    guest(successor, 'test "$(cat /workspace-1/test)" = separate')
+    delete(successor)
+    request("POST", f"/sandboxes/{child}/connect", {"timeout": 600})
+    wait_running(child, "live-offline", time.monotonic())
+    check(child)
+    delete(child)
+    restored = request("POST", "/sandboxes/import",
+                       {"token": ordinary["result"], "sandboxID": "ordinary-" + os.urandom(10).hex()})["sandboxID"]
+    live.add(restored)
+    assert "liveLocalized" not in request("GET", f"/sandboxes/{restored}")
+    assert states(restored)["project"]["state"] == "attached"
+    request("POST", f"/sandboxes/{restored}/connect", {"timeout": 600})
+    wait_running(restored, "ordinary-offline", time.monotonic())
+    guest(restored, 'test "$(cat /data/value)" = frozen')
+    delete(restored)
+    added = create(image, declared(1, {"disk": {"migrationToken": normal_disk["result"]}}),
+                   "ordinary-disk-offline", 1)
+    guest(added, 'test "$(cat /data/value)" = frozen')
+    delete(added)
+    # Import checks credentials locally. A closed source is discovered only
+    # after first Connect. The failed run cannot become a localized receiver.
+    failed = request("POST", "/sandboxes/import",
+                     {"token": token, "sandboxID": "gone-" + os.urandom(10).hex()})["sandboxID"]
+    live.add(failed)
+    request("POST", f"/sandboxes/{failed}/connect", {"timeout": 600})
+    deadline = time.monotonic() + 30
+    while True:
+        detail = request("GET", f"/sandboxes/{failed}")
+        assert not detail["liveLocalized"]
+        if detail["state"] == "dead":
+            break
+        if time.monotonic() > deadline:
+            raise TimeoutError("first launch after withdrawal did not terminate")
+        time.sleep(.2)
+    delete(failed)
+    delete(source)
+
+
 try:
     if os.environ.get("WORKSPACE_DEFAULT_TEST") == "fixed-slot":
         fixed_slot_defaults()
@@ -444,6 +696,8 @@ try:
                 immediate_export(memory, workspace_only=True)
     else:
         handoff()
+        if os.environ.get("WORKSPACE_TEST_LIVE") == "1":
+            live_handoff()
         sbx_append()
         build_steps()
         build_steps(memory=True)

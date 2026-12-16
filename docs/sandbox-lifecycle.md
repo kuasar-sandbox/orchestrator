@@ -1130,13 +1130,32 @@ cancellation stops waiting, not an accepted Reset operation. Retries join the sa
 ID until success or a definitive failure has committed.
 
 The parent persists one Reset operation ID per automatic terminal opportunity in the same dead
-transaction. The worker uses the shared SDK through `sandbox-ctl reset --checkpoint-dir ...
+transaction. For ordinary disks the worker uses the shared SDK through `sandbox-ctl reset --checkpoint-dir ...
 --sandbox-id ... --instance-id ... --run-id ... --operation-id ... --json`. Under exclusive source
 ownership it validates every disk's identity/capacity/readiness/dependencies, fixes all versions with
 one operation identity, validates/replays partial output and creates standard Sandbox E. Only an
 exact parent/terminal/operation commit publishes E-only ResumeSource and paused. Outputs always
 belong to the parent; Reset neither consumes a user checkpoint nor occupies its long-term quota.
 The configured sandbox-ctl must come from the declared sandboxer dependency version.
+
+Reset can replace the current disks while a retained checkpoint is published. Both manual
+and automatic Reset preserve that checkpoint, its frozen publication and its readers. A
+repeated Reset on a disk-only paused sandbox still succeeds. Expiry cannot dispose of a
+protected parent. Withdrawing a version stops new admissions. If the version is then
+deleted with a reader still present, the last reader's departure triggers cleanup against
+the current paused root and the remaining retained versions.
+
+For a Live root or disk the tenant's workspace storage helper opens the checkpoint's private
+bindings and calls the same SDK. After fencing the terminated run, Reset compares each pending
+attach with the slot in the recovered E. An empty slot drops the intent. A matching disk keeps
+its dependencies. A different source or capacity fails Reset. The resolved plan and E become
+visible together, without sending another descriptor or contacting a replacement runner.
+
+When the first run exits before its running commit, a successful Reset ends first-launch
+validation. Connect follows the recovered E and its remaining Live dependencies, including
+the private disk-only binding if selected. Expiry of a superseded source does not block
+a fully local restart. A fresh Create that fails before receiving a RunID retires only its
+new private receivers. Existing bindings and shared receivers remain available.
 
 Manual requests join pending automatic work. Definitive failure durably marks failed and keeps original
 deadAt/result/data; automatic operations also record autoResetError. Duplicates, scans and restart never automatically retry

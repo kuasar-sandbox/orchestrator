@@ -80,6 +80,24 @@ func testWorkspaceSavedDiskHandoff(t *testing.T, mode string) {
 		ref = (manifest.Ref{Scheme: manifest.RefSchemeFile, Path: selected.Path + ".bundle", DigestScheme: "manifest", Digest: selected.Path}).String()
 	}
 	req := Request{Operation: "list", Source: ref, SourceDir: source, ManifestConfig: configPath, RefLocationParent: "file://" + filepath.Join(dir, "node-a"), Publication: "sandbox-a"}
+	t.Run("verify accepted catalog within selected carrier", func(t *testing.T) {
+		a, err := openArchive(ctx, req, key)
+		requireWorkspaceIO(t, err)
+		defer a.close()
+		c, err := a.catalog(ctx, false)
+		requireWorkspaceIO(t, err)
+		if len(c.Status) != 2 || c.Status[0].SizeBytes == nil || *c.Status[0].SizeBytes != int64(len(data)) {
+			t.Fatalf("unexpected catalog: %+v", c.Status)
+		}
+		verify := func() error {
+			return VerifyCatalog(ctx, a.storage, a.root, a.config, a.dir, a.locations, a.parent, c.Status)
+		}
+		requireWorkspaceIO(t, verify())
+		*c.Status[0].SizeBytes += 4096
+		if err := verify(); err == nil {
+			t.Fatal("accepted capacity different from E")
+		}
+	})
 	t.Run("ordinary disk without a Workspace view", func(t *testing.T) {
 		ordinaryConfig := cfg
 		ordinaryConfig.Metadata = nil
@@ -190,5 +208,32 @@ func testWorkspaceSavedDiskHandoff(t *testing.T, mode string) {
 		if err := errors.Join(layer.Close(), st.Close()); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestWorkspaceLiveDependenciesSelectOnlyNamedDisk(t *testing.T) {
+	ref := manifest.NewLiveObjectRef([32]byte{7}).String()
+	other := manifest.NewLiveObjectRef([32]byte{8}).String()
+	cfg := &rtconfig.PortableSandboxConfig{
+		Version:  2,
+		Metadata: map[string]string{workspace.Namespace: `[{"name":"work","mounts":[{"path":"/data"}]}]`},
+		Mounts:   []rtconfig.MountConfig{{Type: "disk", Source: "work", Target: "/data"}},
+		Boot: rtconfig.PortableBootConfig{Root: rtconfig.PortableRootConfig{Base: other}, Disks: []rtconfig.PortableDiskConfig{
+			{Name: "work", PureBlock: true, PortableRootConfig: rtconfig.PortableRootConfig{Base: "manifest://" + strings.Repeat("a", 64)}},
+		}},
+	}
+	a := workspaceArchive{config: cfg}
+	if refs, err := a.liveDependencies(t.Context(), "work", ""); err != nil || len(refs) != 0 {
+		t.Fatal("remote-only disk", refs, err)
+	}
+	cfg.Boot.Disks[0].BaseFromRefs = []string{ref}
+	if refs, err := a.liveDependencies(t.Context(), "work", ""); err != nil || len(refs) != 1 || refs[0] != ref {
+		t.Fatal("disk input", refs, err)
+	}
+	if refs, err := a.liveDependencies(t.Context(), "", ""); err != nil || len(refs) != 2 {
+		t.Fatal("current root", refs, err)
+	}
+	if _, err := a.liveDependencies(t.Context(), "absent", ""); !errors.Is(err, artifact.ErrDiskNotFound) {
+		t.Fatal("missing selection", err)
 	}
 }
