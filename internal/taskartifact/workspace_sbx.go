@@ -51,7 +51,7 @@ func prepareWorkspaceSandbox(ctx context.Context, spec configsock.ArtifactPrepar
 			return "", nil, err
 		}
 	}
-	root, payload, err := workspaceRoot(ctx, spec.RootRef, storage, locations, spec.RelativeDir)
+	root, parent, err := workspaceRoot(ctx, spec.RootRef, storage, locations, spec.RelativeDir)
 	if err != nil {
 		return "", nil, err
 	}
@@ -131,6 +131,12 @@ func prepareWorkspaceSandbox(ctx context.Context, spec configsock.ArtifactPrepar
 		child.Metadata = make(map[string]string)
 	}
 	child.Metadata[workspace.Namespace] = workspace.TopologyJSON(captured)
+	// Count all saved and newly appended disks before spending one
+	// more reference on the embedded parent.
+	payload, err := workspaceLivePayload(root, parent)
+	if err != nil {
+		return "", nil, err
+	}
 	content, err := rtconfig.MarshalPortableSandboxConfig(child)
 	if err != nil {
 		return "", nil, err
@@ -146,39 +152,32 @@ func prepareWorkspaceSandbox(ctx context.Context, spec configsock.ArtifactPrepar
 // A Live E already names immutable layers. Bind them to the exact receiver
 // before writing the child E, so its disks outlive the metadata view without
 // materializing them on the critical path. StageDiskTable still relocates.
-func workspaceRoot(ctx context.Context, raw string, storage *artifact.ProcessStorage, locations rtconfig.RefLocations, directory string) (*sandboxfile.Root, sparse.Source, error) {
+func workspaceRoot(ctx context.Context, raw string, storage *artifact.ProcessStorage, locations rtconfig.RefLocations, directory string) (*sandboxfile.Root, string, error) {
 	if !strings.HasPrefix(raw, "live://") {
 		root, err := stageSandboxRoot(ctx, raw, storage, locations, directory)
-		if err != nil {
-			return nil, nil, err
-		}
-		return root, root.Payload, nil
+		return root, "", err
 	}
 	ref, err := manifest.ParseBaseRef(raw)
 	if err != nil {
-		return nil, nil, err
+		return nil, "", err
 	}
 	stream, view, err := storage.OpenLive(ctx, ref)
 	if err != nil {
-		return nil, nil, err
+		return nil, "", err
 	}
 	root, err := sandboxfile.Open(ctx, stream)
 	if err != nil {
-		return nil, nil, err
+		return nil, "", err
 	}
 	root.Portable, err = view.ScopeLiveGraph(root.Portable)
 	if err != nil {
-		return nil, nil, errors.Join(err, root.Close())
+		return nil, "", errors.Join(err, root.Close())
 	}
 	parent, err := view.ScopeLiveRef(raw)
 	if err != nil {
-		return nil, nil, errors.Join(err, root.Close())
+		return nil, "", errors.Join(err, root.Close())
 	}
-	payload, err := workspaceLivePayload(root, parent)
-	if err != nil {
-		return nil, nil, errors.Join(err, root.Close())
-	}
-	return root, payload, nil
+	return root, parent, nil
 }
 
 // Keep the embedded ext4 data in the authenticated parent. The new self
@@ -189,7 +188,7 @@ func workspaceLivePayload(root *sandboxfile.Root, parent string) (sparse.Source,
 	disk := &root.Portable.Boot.Root
 	var refs *[]string
 	switch {
-	case root.ImageConfig != nil:
+	case parent == "" || root.ImageConfig != nil:
 		return root.Payload, nil
 	case disk.Base == "self":
 		refs = &disk.BaseFromRefs
@@ -198,7 +197,7 @@ func workspaceLivePayload(root *sandboxfile.Root, parent string) (sparse.Source,
 	default:
 		return root.Payload, nil
 	}
-	if len(*refs) >= rtconfig.MaxPortableLayerRefs {
+	if len(*refs) >= rtconfig.MaxPortableLayerRefs || len(workspacedisk.PortableArtifactRefs(root.Portable)) >= rtconfig.MaxPortableArtifactRefs {
 		return root.Payload, nil
 	}
 	size := root.Payload.Size()
