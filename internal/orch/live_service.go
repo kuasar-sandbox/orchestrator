@@ -42,6 +42,14 @@ func (o *Orchestrator) StartLiveService(parent context.Context) (func(), error) 
 		return nil, errors.New("Live publisher requires systemd supervision")
 	}
 	service := &liveService{o: o, supervisor: supervisor, pending: map[string]bool{}}
+	// Startup reconciliation may queue cleanup even if a subsequent
+	// listener setup step fails. Drain these workers on startup errors.
+	started := false
+	defer func() {
+		if !started {
+			service.wg.Wait()
+		}
+	}()
 	if err := service.reconcile(parent); err != nil {
 		return nil, err
 	}
@@ -101,6 +109,7 @@ func (o *Orchestrator) StartLiveService(parent context.Context) (func(), error) 
 			}
 		}
 	})
+	started = true
 	return func() { cancel(); service.wg.Wait() }, nil
 }
 
@@ -127,33 +136,43 @@ func (s *liveService) reconcile(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		if err := s.o.finishLiveSession(ctx, p.SandboxID, l); err != nil {
+		if err := s.finishLiveSession(ctx, p.SandboxID, l); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// A logical delete may already have swept the paused directory while the
-// reader pinned its root. Losing the last reader needs a fresh selection.
-// Serialize the state check and cleanup handoff with pause and resume.
-func (o *Orchestrator) finishLiveSession(ctx context.Context, sid string, l store.LiveSession) error {
-	unlock := o.lifecycle.Lock(sid)
-	defer unlock()
-	sb, err := o.st.Get(ctx, sid)
-	if err != nil {
-		return err
-	}
+// Release capacity in the guarded store transaction. An unrelated SID can
+// hold its lifecycle lock for the duration of a slow storage operation.
+func (s *liveService) finishLiveSession(ctx context.Context, sid string, l store.LiveSession) error {
+	o := s.o
 	removed, err := o.st.FinishLive(ctx, l)
-	if err != nil || !removed || sb == nil || sb.InstanceID != l.InstanceID {
+	if err != nil || !removed {
 		return err
 	}
-	switch sb.State {
-	case types.StatePaused:
-		o.startPausedCleanupRetry(sid)
-	case types.StateRunning:
-		o.requestDiskCheckpointRelease(sid)
-	}
+	// Only the last reader of a logically deleted checkpoint needs a
+	// fresh cleanup pass. Recheck the current incarnation in the worker.
+	s.wg.Go(func() {
+		unlock := o.lifecycle.Lock(sid)
+		defer unlock()
+		sb, err := o.st.Get(ctx, sid)
+		if err != nil {
+			if ctx.Err() == nil {
+				o.log.Warn("Live checkpoint cleanup deferred", "sid", sid, "err", err)
+			}
+			return
+		}
+		if sb == nil || sb.InstanceID != l.InstanceID {
+			return
+		}
+		switch sb.State {
+		case types.StatePaused:
+			o.startPausedCleanupRetry(sid)
+		case types.StateRunning:
+			o.requestDiskCheckpointRelease(sid)
+		}
+	})
 	return nil
 }
 

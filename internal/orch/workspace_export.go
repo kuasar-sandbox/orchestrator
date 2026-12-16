@@ -16,6 +16,7 @@ import (
 	"github.com/kuasar-sandbox/orchestrator/internal/store"
 	"github.com/kuasar-sandbox/orchestrator/internal/strictjson"
 	"github.com/kuasar-sandbox/orchestrator/internal/types"
+	"github.com/kuasar-sandbox/orchestrator/internal/workspace"
 	"github.com/kuasar-sandbox/orchestrator/internal/workspacedisk"
 	rtconfig "github.com/kuasar-sandbox/sandboxer/pkg/config"
 )
@@ -75,6 +76,17 @@ func (o *Orchestrator) ExportWorkspace(ctx context.Context, id, apiKey, name str
 		}
 		if sb.State != types.StatePaused {
 			return types.WorkspaceExportResult{}, api.ErrWorkspaceConflict
+		}
+		// Only the unstarted import has authoritative local status for
+		// this view. A retained version above selects its own disk table.
+		if sb.Import != nil && sb.Import.Imported && !sb.Import.EverRan {
+			i := slices.IndexFunc(sb.Import.Status, func(d workspace.FrozenStatus) bool { return d.Name == name })
+			if i < 0 {
+				return types.WorkspaceExportResult{}, api.ErrNotFound
+			}
+			if sb.Import.Status[i].State != "attached" {
+				return types.WorkspaceExportResult{}, api.ErrWorkspaceConflict
+			}
 		}
 	}
 	if sb.Import.HasLive() && strings.HasPrefix(sb.ResumeSource.Ref, "live://") {

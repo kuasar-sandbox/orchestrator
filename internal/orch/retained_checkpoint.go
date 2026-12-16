@@ -36,6 +36,12 @@ func (o *Orchestrator) ListCheckpoints(ctx context.Context, apiKey, sid string) 
 	out := make([]api.CheckpointInfo, 0, len(checkpoints))
 	for _, checkpoint := range checkpoints {
 		p := states[checkpoint.ID]
+		// The parent has logically removed all its checkpoints. Keep
+		// reporting draining publications with their original tombstone
+		// time, never advertise an unpinned sibling as selectable.
+		if current.State == types.StateDeleting && p.DeletingAt == 0 {
+			continue
+		}
 		if p.ExportID == "" && !o.cfg.Checkpoint.LiveListen.Enabled {
 			out = append(out, api.CheckpointInfo{CheckpointID: checkpoint.ID, Memory: checkpoint.Source.Kind == types.ResumeSourceSnapshot})
 			continue

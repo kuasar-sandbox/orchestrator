@@ -34,6 +34,9 @@ func (l *liveFlags) register(fs *flag.FlagSet) {
 func (l liveFlags) apply(fs *flag.FlagSet, opt *api.WorkspaceExportOptions) error {
 	seen := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { seen[f.Name] = true })
+	if seen["checkpoint"] && opt.CheckpointID == "" {
+		return errors.New("--checkpoint requires a non-empty ID")
+	}
 	if !l.enabled {
 		if seen["ttl"] || seen["max-sessions"] {
 			return errors.New("--ttl and --max-sessions require --live")

@@ -509,6 +509,8 @@ func (o *Orchestrator) mintVersionedToken(ctx context.Context, sb *types.Sandbox
 		}
 		rt = ref.Runtime
 		dig = rt.Digest
+	} else if live != nil {
+		dig, err = o.liveRuntime.sum(o.runtimeFileFor(tmpl.Profile), sha256Reader)
 	} else {
 		dig, err = sha256File(o.runtimeFileFor(tmpl.Profile))
 	}
@@ -919,8 +921,12 @@ func sha256File(path string) (string, error) {
 		return "", err
 	}
 	defer f.Close()
+	return sha256Reader(f)
+}
+
+func sha256Reader(r io.Reader) (string, error) {
 	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
+	if _, err := io.Copy(h, r); err != nil {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil

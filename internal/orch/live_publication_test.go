@@ -231,6 +231,9 @@ func TestManagedLiveSystemd(t *testing.T) {
 	if err != nil || len(status.Workspaces) != 2 || receiver.LiveLocalized(ctx, bTarget) {
 		t.Fatal("pre-launch", status, err)
 	}
+	if _, err = receiver.ExportWorkspace(ctx, bTarget.ID, apiKey, "reserved", api.WorkspaceExportOptions{}); !errors.Is(err, api.ErrWorkspaceConflict) {
+		t.Fatal("unattached slot", err)
+	}
 	// E and its only bound workspace must share one slot. Reuse this
 	// inventory on the subsequent whole-E receiver.
 	workspaceRequest := func(target *types.Sandbox) *workspacedisk.Request {

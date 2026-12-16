@@ -28,7 +28,7 @@ func exportSandboxCmd(args []string, _ *slog.Logger) error {
 	socket := fs.String("socket", "", "orchestrator control socket (or NODE_CTL_SOCKET env)")
 	var live liveFlags
 	live.register(fs)
-	checkpointID := fs.String("checkpoint", "", "export this retained checkpoint and consume it after success")
+	checkpointID := fs.String("checkpoint", "", "export this retained checkpoint (ordinary consuming export removes it after success)")
 	toTemplate := fs.Bool("to-template", false, "publish + print a reusable snapshot template id instead of a migration token")
 	asJSON := fs.Bool("json", false, "print the complete export result and publication references")
 	keepSource := fs.Bool("keep-source", false, "retain the paused source after successful export finalization (default: delete it)")
@@ -36,8 +36,12 @@ func exportSandboxCmd(args []string, _ *slog.Logger) error {
 	if err := fs.Parse(rest); err != nil {
 		return err
 	}
-	if sid == "" {
+	// flag stops at the first positional. A trailing --live or
+	// --keep-source must never turn into a consuming export.
+	if sid == "" && fs.NArg() == 1 {
 		sid = fs.Arg(0)
+	} else if fs.NArg() != 0 {
+		return fmt.Errorf("export-sandbox accepts one sandbox ID before or after all options")
 	}
 	if sid == "" {
 		return fmt.Errorf("usage: node-ctl export-sandbox <sid> [--checkpoint ID] [--live] [--ttl D] [--max-sessions N] [--to-template] [--keep-source] [--json] [--timeout D] [--socket S]")
@@ -105,8 +109,10 @@ func importSandboxCmd(args []string, _ *slog.Logger) error {
 	if err := fs.Parse(rest); err != nil {
 		return err
 	}
-	if tok == "" {
+	if tok == "" && fs.NArg() == 1 {
 		tok = fs.Arg(0)
+	} else if fs.NArg() != 0 {
+		return fmt.Errorf("import-sandbox accepts one token before or after all options")
 	}
 	if tok == "" {
 		return fmt.Errorf("usage: node-ctl import-sandbox <token> [--memory=true|false] [--socket S]")

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -14,6 +16,7 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
 	"github.com/kuasar-sandbox/orchestrator/internal/api"
 	"github.com/kuasar-sandbox/orchestrator/internal/configsock"
+	"github.com/kuasar-sandbox/orchestrator/internal/launcher"
 	"github.com/kuasar-sandbox/orchestrator/internal/livesource"
 	"github.com/kuasar-sandbox/orchestrator/internal/migrationtoken"
 	"github.com/kuasar-sandbox/orchestrator/internal/store"
@@ -249,9 +252,11 @@ func TestLiveLastReaderReschedulesPausedCleanup(t *testing.T) {
 	if err != nil || !strings.Contains(string(first), root.Ref) || !strings.Contains(string(first), sb.ResumeSource.Ref) {
 		t.Fatal("initial sweep missed a pinned root", err)
 	}
-	if err = o.finishLiveSession(ctx, id, l); err != nil {
+	service := &liveService{o: o}
+	if err = service.finishLiveSession(ctx, id, l); err != nil {
 		t.Fatal(err)
 	}
+	service.wg.Wait()
 	deadline, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	if err = o.acceptedOps.Drain(deadline); err != nil {
@@ -264,5 +269,242 @@ func TestLiveLastReaderReschedulesPausedCleanup(t *testing.T) {
 	again := string(all[len(first):])
 	if strings.Contains(again, root.Ref) || !strings.Contains(again, sb.ResumeSource.Ref) || !strings.Contains(again, "--retain\n[]\n") {
 		t.Fatal("last reader did not request a fresh paused sweep")
+	}
+}
+
+func TestLiveRuntimeDigestRevision(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "runtime")
+	write := func(path, body string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var cache liveRuntimeDigest
+	reads := 0
+	hash := func(r io.Reader) (string, error) {
+		reads++
+		return sha256Reader(r)
+	}
+	check := func(body string, wantReads int) {
+		t.Helper()
+		dig, err := cache.sum(path, hash)
+		want, _ := sha256Reader(strings.NewReader(body))
+		if err != nil || dig != want || reads != wantReads {
+			t.Fatal("digest or full reads", err, reads)
+		}
+	}
+	write(path, "first")
+	check("first", 1)
+	check("first", 1)
+	write(path+".new", "other")
+	if err := os.Rename(path+".new", path); err != nil {
+		t.Fatal(err)
+	}
+	check("other", 2)
+	check("other", 2)
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(path, "third")
+	if err := os.Chtimes(path, before.ModTime(), before.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	check("third", 3)
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cache.sum(path, hash); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("missing runtime", err)
+	}
+	write(path, "prior")
+	_, err = cache.sum(path, func(r io.Reader) (string, error) {
+		digest, err := hash(r)
+		write(path+".new", "after")
+		if e := os.Rename(path+".new", path); e != nil {
+			t.Fatal(e)
+		}
+		return digest, err
+	})
+	if err == nil {
+		t.Fatal("issued while runtime was changing")
+	}
+	check("after", 5)
+}
+
+func TestLiveExportEmptyImportSlotDoesNotDial(t *testing.T) {
+	dir := t.TempDir()
+	o := migrationOrchestrator(t, dir, []byte("runtime"))
+	sb := migrationSandbox(t, dir, "empty", strings.Repeat("a", 64), "")
+	sb.WorkspacePlan = []workspace.Prepared{{Name: "project", Mounts: []workspace.Mount{{Path: "/data"}}}}
+	_, key := defaultTestCredentials(t, sb.ManifestKey)
+	ctx := t.Context()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	accepted := make(chan bool, 1)
+	go func() {
+		c, err := l.Accept()
+		if err == nil {
+			c.Close()
+		}
+		accepted <- err == nil
+	}()
+	defer l.Close()
+	e := manifest.NewLiveObjectRef([32]byte{2}).String()
+	sb.State = types.StatePaused
+	sb.ResumeSource = types.ResumeSource{Kind: types.ResumeSourceSandbox, Ref: e}
+	sb.Import = &types.ImportState{
+		Imported: true, Original: sb.ResumeSource,
+		Root:   &livesource.Source{Route: livesource.Route{ExportID: "50000000-0000-4000-8000-000000000000", Address: l.Addr().String()}, Refs: []string{e}},
+		Status: []workspace.FrozenStatus{{Name: "project", State: "unattached", Mounts: sb.WorkspacePlan[0].Mounts}},
+	}
+	if err = o.st.Put(ctx, sb); err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]error{"project": api.ErrWorkspaceConflict, "missing": api.ErrNotFound} {
+		if _, err := o.ExportWorkspace(ctx, sb.ID, key, name, api.WorkspaceExportOptions{}); !errors.Is(err, want) {
+			t.Fatal(name, err)
+		}
+	}
+	l.Close()
+	if <-accepted {
+		t.Fatal("contacted the Live publisher for an empty or unknown slot")
+	}
+}
+
+type exitedLiveSupervisor struct{ publisherSupervisor }
+
+func (exitedLiveSupervisor) LiveGone(context.Context, string, launcher.LiveProcess) (bool, error) {
+	return true, nil
+}
+
+func TestLiveReconcileFreesIndependentReader(t *testing.T) {
+	f, a, root := retainedLiveFixture(t, false)
+	o, ctx := f.o, t.Context()
+	sb := cloneSandbox(f.sb)
+	sb.ID, sb.InstanceID, sb.RunID = "other", "", "second-run"
+	sb.VswitchPort, sb.FloatingIP, sb.BaseDir, sb.RunDir = "", "", t.TempDir(), t.TempDir()
+	materializeTestSandboxCredentials(t, sb)
+	if err := o.st.Put(ctx, sb); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := o.st.SetPausing(ctx, sb.ID, sb.RunID, true); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	if ok, err := o.st.CommitPaused(ctx, sb.ID, sb.RunID, root, "held"); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	b, err := (store.LivePublication{SandboxID: sb.ID, InstanceID: sb.InstanceID, CheckpointID: "held", Plan: []byte("second")}).Next(time.Now().UnixMilli(), 0, 1, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = o.st.PublishLive(ctx, b, root); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []store.LivePublication{a, b} {
+		l, err := o.st.ReserveLive(ctx, p, "whole", "", 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		l.Boot, l.Invocation, l.PID, l.StartTicks = "boot", l.ID, 42, 1
+		if err = o.st.IdentifyLive(ctx, l); err != nil {
+			t.Fatal(err)
+		}
+		if err = o.st.AdmitLive(ctx, l); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err = o.st.ReserveLive(ctx, b, "whole", "", 3); !errors.Is(err, store.ErrLiveBusy) {
+		t.Fatal("missing cap", err)
+	}
+	if err = o.st.WithdrawLive(ctx, a.SandboxID, a.CheckpointID, a.InstanceID); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := o.st.DeleteCheckpoint(ctx, a.SandboxID, a.CheckpointID); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	service := &liveService{o: o, supervisor: exitedLiveSupervisor{}}
+	// A slow storage helper holds A's lifecycle lock. Even the last
+	// reader of a deleted root may not hold up the accounting on B.
+	unlock := o.lifecycle.Lock(a.SandboxID)
+	done := make(chan error, 1)
+	go func() { done <- service.reconcile(ctx) }()
+	select {
+	case err = <-done:
+	case <-time.After(3 * time.Second):
+		unlock()
+		<-done
+		service.wg.Wait()
+		t.Fatal("blocked on unrelated lifecycle lock")
+	}
+	defer func() { unlock(); service.wg.Wait() }()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = o.st.ReserveLive(ctx, b, "whole", "", 2); err != nil {
+		t.Fatal("reader quota was not released", err)
+	}
+}
+
+func TestLiveDeletingParentHidesUnpublishedSibling(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	o := migrationOrchestrator(t, dir, []byte("runtime"))
+	sb := migrationSandbox(t, dir, "mixed", strings.Repeat("a", 64), "")
+	_, key := defaultTestCredentials(t, sb.ManifestKey)
+	sb.MaxCheckpoints = 2
+	for _, id := range []string{"held", "sibling"} {
+		sb.State, sb.RunID = types.StateRunning, "run-"+id
+		sb.ResumeSource = types.ResumeSource{}
+		if err := o.st.Put(ctx, sb); err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := o.st.SetPausing(ctx, sb.ID, sb.RunID, true); err != nil || !ok {
+			t.Fatal(ok, err)
+		}
+		root := types.ResumeSource{Kind: types.ResumeSourceSandbox, Ref: "file://" + id + ".sandbox"}
+		if ok, err := o.st.CommitPaused(ctx, sb.ID, sb.RunID, root, id); err != nil || !ok {
+			t.Fatal(ok, err)
+		}
+	}
+	sb, err := o.st.Get(ctx, sb.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := (store.LivePublication{SandboxID: sb.ID, InstanceID: sb.InstanceID, CheckpointID: "held", Plan: []byte("frozen")}).Next(time.Now().UnixMilli(), 0, 1, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = o.st.PublishLive(ctx, p, types.ResumeSource{Kind: types.ResumeSourceSandbox, Ref: "file://held.sandbox"}); err != nil {
+		t.Fatal(err)
+	}
+	l, err := o.st.ReserveLive(ctx, p, "whole", "", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.Boot, l.Invocation, l.PID, l.StartTicks = "boot", "active", 43, 1
+	if err = o.st.IdentifyLive(ctx, l); err != nil {
+		t.Fatal(err)
+	}
+	if err = o.st.AdmitLive(ctx, l); err != nil {
+		t.Fatal(err)
+	}
+	if err = o.st.WithdrawLive(ctx, sb.ID, "held", sb.InstanceID); err != nil {
+		t.Fatal(err)
+	}
+	before, err := o.ListCheckpoints(ctx, key, sb.ID)
+	if err != nil || len(before) != 2 {
+		t.Fatal("before", before, err)
+	}
+	if ok, err := o.st.BeginSandboxDelete(ctx, sb); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	after, err := o.ListCheckpoints(ctx, key, sb.ID)
+	if err != nil || len(after) != 1 || after[0].CheckpointID != "held" || !after[0].Deleting || after[0].DeletingAt == 0 || after[0].LiveSessions != 1 {
+		t.Fatal("draining", after, err)
 	}
 }

@@ -3,11 +3,15 @@ package main
 import (
 	"encoding/json"
 	"flag"
+	"net"
+	"net/http"
+	"path/filepath"
+	"testing"
+
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
 	"github.com/kuasar-sandbox/orchestrator/internal/api"
 	"github.com/kuasar-sandbox/orchestrator/internal/types"
 	"github.com/kuasar-sandbox/sandboxer/pkg/artifact"
-	"testing"
 )
 
 func TestLiveCLIRequiresCompleteReport(t *testing.T) {
@@ -51,5 +55,48 @@ func TestLiveCLIRejectsConflictingFlags(t *testing.T) {
 		if err := flags.apply(fs, &api.WorkspaceExportOptions{CheckpointID: "saved"}); err == nil {
 			t.Fatal(args)
 		}
+	}
+}
+
+func TestLiveExportCLIArgumentOrder(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "node.sock")
+	listener, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("NODE_CTL_SOCKET", path)
+	t.Setenv("E2B_API_KEY", "owner")
+	calls := make(chan bool, 8)
+	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		err := json.NewDecoder(r.Body).Decode(&body)
+		calls <- err == nil && r.Method == http.MethodPost && r.URL.Path == "/sandboxes/source/export" &&
+			body["keepSource"] == true && body["live"] == true && body["checkpointID"] == "held" &&
+			body["ttl"] == "30m" && body["maxSessions"] == float64(1)
+		w.WriteHeader(http.StatusConflict)
+	})}
+	go server.Serve(listener)
+	defer server.Close()
+	flags := []string{"--socket", path, "--live", "--checkpoint", "held", "--ttl", "30m", "--max-sessions", "1"}
+	for _, args := range [][]string{append([]string{"source"}, flags...), append(flags, "source")} {
+		_ = exportSandboxCmd(args, nil)
+		if len(calls) != 1 || !<-calls {
+			t.Fatalf("incorrect request for %v", args)
+		}
+	}
+	for _, args := range [][]string{
+		{"--socket", path, "source", "--live", "--checkpoint", "held"},
+		{"--checkpoint", "held", "source", "--live"},
+		{"--checkpoint", "held", "--live", "source", "--ttl", "30m", "--max-sessions", "1"},
+		{"source", "--checkpoint", ""},
+		{"source", "another", "--keep-source"},
+		{"--socket", path, "source", "--keep-source"},
+	} {
+		if err := exportSandboxCmd(args, nil); err == nil || len(calls) != 0 {
+			t.Fatalf("unsafe export for %v", args)
+		}
+	}
+	if err := importSandboxCmd([]string{"--socket", path, "token", "--memory=false"}, nil); err == nil || len(calls) != 0 {
+		t.Fatal("ignored trailing memory option")
 	}
 }
