@@ -231,7 +231,7 @@ func bindBundleMembers(ctx context.Context, rootRef string, file *artifact.Opene
 		return nil, err
 	}
 	rewrite := map[string]string{}
-	for _, raw := range portableArtifactRefs(cfg) {
+	for _, raw := range workspacedisk.PortableArtifactRefs(cfg) {
 		ref, err := manifest.ParseBaseRef(raw)
 		if err != nil {
 			return nil, err

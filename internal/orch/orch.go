@@ -2655,7 +2655,7 @@ func (o *Orchestrator) SandboxTaskSpecFor(ctx context.Context, sandboxID, runID 
 		}
 		if m.Root != nil {
 			response.Prepare.LiveRefs = m.Root.Refs
-			if m.Cold && m.Original.Kind == types.ResumeSourceSnapshot {
+			if sb.LiveSandboxOnly() {
 				response.Prepare.LiveRefs = m.Root.SandboxRefs()
 			}
 		}
@@ -3002,7 +3002,7 @@ func (o *Orchestrator) ReconcileSandboxes(ctx context.Context) error {
 	for _, sb := range deleting {
 		o.log.Info("reconcile: resume deleting sandbox finalizer", "sid", sb.ID, "run_id", sb.RunID, "port", sb.VswitchPort)
 		if err := o.finalizeSandboxDeleteOnce(ctx, sb.ID); err != nil {
-			if errors.Is(err, errSourceOperationBusy) || retirementIsPending(err) {
+			if errors.Is(err, errSourceOperationBusy) || errors.Is(err, store.ErrLiveProtected) || retirementIsPending(err) {
 				o.startSandboxDeleteFinalizer(sb.ID)
 				continue
 			}

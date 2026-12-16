@@ -210,3 +210,30 @@ func testWorkspaceSavedDiskHandoff(t *testing.T, mode string) {
 		}
 	}
 }
+
+func TestWorkspaceLiveDependenciesSelectOnlyNamedDisk(t *testing.T) {
+	ref := manifest.NewLiveObjectRef([32]byte{7}).String()
+	other := manifest.NewLiveObjectRef([32]byte{8}).String()
+	cfg := &rtconfig.PortableSandboxConfig{
+		Version:  2,
+		Metadata: map[string]string{workspace.Namespace: `[{"name":"work","mounts":[{"path":"/data"}]}]`},
+		Mounts:   []rtconfig.MountConfig{{Type: "disk", Source: "work", Target: "/data"}},
+		Boot: rtconfig.PortableBootConfig{Root: rtconfig.PortableRootConfig{Base: other}, Disks: []rtconfig.PortableDiskConfig{
+			{Name: "work", PureBlock: true, PortableRootConfig: rtconfig.PortableRootConfig{Base: "manifest://" + strings.Repeat("a", 64)}},
+		}},
+	}
+	a := workspaceArchive{config: cfg}
+	if refs, err := a.liveDependencies(t.Context(), "work", ""); err != nil || len(refs) != 0 {
+		t.Fatal("remote-only disk", refs, err)
+	}
+	cfg.Boot.Disks[0].BaseFromRefs = []string{ref}
+	if refs, err := a.liveDependencies(t.Context(), "work", ""); err != nil || len(refs) != 1 || refs[0] != ref {
+		t.Fatal("disk input", refs, err)
+	}
+	if refs, err := a.liveDependencies(t.Context(), "", ""); err != nil || len(refs) != 2 {
+		t.Fatal("current root", refs, err)
+	}
+	if _, err := a.liveDependencies(t.Context(), "absent", ""); !errors.Is(err, artifact.ErrDiskNotFound) {
+		t.Fatal("missing selection", err)
+	}
+}

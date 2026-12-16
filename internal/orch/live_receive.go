@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -48,6 +49,7 @@ func (o *Orchestrator) selectLiveTemplate(ctx context.Context, sb *types.Sandbox
 type liveInput struct {
 	name, alias, dir, view string
 	source                 livesource.Source
+	required               []string // Subset to open, never a replacement for the authenticated report.
 	disk                   *types.LiveDiskBinding
 }
 
@@ -68,6 +70,26 @@ func (in liveInput) refs() []string {
 	return out
 }
 
+func (in liveInput) requiredRefs() []string {
+	if in.required != nil {
+		return in.required
+	}
+	return in.refs()
+}
+
+// Select only authenticated members. An unknown dependency cannot be
+// silently treated as local, even if all other receivers are complete.
+func (in *liveInput) selectRefs(required []string) error {
+	inventory := in.refs()
+	for _, raw := range required {
+		if _, ok := slices.BinarySearch(inventory, raw); !ok {
+			return livesource.ErrInvalid
+		}
+	}
+	in.required = required
+	return nil
+}
+
 func liveInputs(sb *types.Sandbox) []liveInput {
 	dir := filepath.Join(sb.BaseDir, "checkpoint")
 	var out []liveInput
@@ -77,7 +99,7 @@ func liveInputs(sb *types.Sandbox) []liveInput {
 	}
 	if m.Root != nil {
 		kind := "whole"
-		if m.Cold && m.Original.Kind == types.ResumeSourceSnapshot {
+		if sb.LiveSandboxOnly() {
 			kind = "sandbox"
 		}
 		out = append(out, liveInput{source: *m.Root, dir: dir, view: kind})
@@ -93,11 +115,52 @@ func liveInputs(sb *types.Sandbox) []liveInput {
 	return out
 }
 
+func checkpointFile(raw string) string {
+	if filepath.IsAbs(raw) {
+		return (manifest.Ref{Scheme: manifest.RefSchemeFile, Path: raw}).String()
+	}
+	return raw
+}
+
+// Once a successor has replaced the imported pair, the holder can reclaim S,
+// E and superseded layers independently. Only consult the local descriptors.
+// Disks attached independently remain separate roots, including hot binds
+// newer than the last capture.
+func (o *Orchestrator) currentLiveInputs(ctx context.Context, sb *types.Sandbox) ([]liveInput, error) {
+	inputs := liveInputs(sb)
+	m := sb.Import
+	if m == nil || m.Root == nil || !m.EverRan || sb.ResumeSource.Empty() || strings.HasPrefix(sb.ResumeSource.Ref, "live://") {
+		return inputs, nil
+	}
+	if types.IsPortableRef(sb.ResumeSource.Ref) {
+		return inputs[1:], nil
+	}
+	dir, err := o.ownedLocalArtifactDir(sb, sb.ResumeSource)
+	if err != nil {
+		return nil, err
+	}
+	req := workspacedisk.Request{Operation: "live-dependencies", SourceDir: dir, Source: checkpointFile(sb.ResumeSource.Ref), ManifestConfig: o.cfg.ManifestConfig}
+	if sb.ResumeSource.Kind == types.ResumeSourceSnapshot {
+		req.Source, req.Snapshot = checkpointFile(sb.ResumeSource.SandboxRef), req.Source
+	}
+	result, err := o.callWorkspaceStorage(ctx, sb.ManifestKey, req)
+	if err != nil {
+		return nil, err
+	}
+	if len(result.LiveRefs) == 0 {
+		return inputs[1:], nil
+	}
+	if err = inputs[0].selectRefs(result.LiveRefs); err != nil {
+		return nil, err
+	}
+	return inputs, nil
+}
+
 func (o *Orchestrator) liveStatus(ctx context.Context, sb *types.Sandbox, in liveInput) (artifact.LiveReadiness, error) {
 	if len(in.source.Refs) == 0 {
 		return artifact.LiveReadiness{NeedsSource: true}, nil
 	}
-	result, err := o.callWorkspaceStorage(ctx, sb.ManifestKey, workspacedisk.Request{Operation: "live-status", SandboxID: sb.ID, SourceDir: in.dir, ManifestConfig: o.cfg.ManifestConfig, LiveRefs: in.refs()})
+	result, err := o.callWorkspaceStorage(ctx, sb.ManifestKey, workspacedisk.Request{Operation: "live-status", SandboxID: sb.ID, SourceDir: in.dir, ManifestConfig: o.cfg.ManifestConfig, LiveRefs: in.requiredRefs()})
 	if err != nil {
 		return artifact.LiveReadiness{}, err
 	}
@@ -107,13 +170,23 @@ func (o *Orchestrator) liveStatus(ctx context.Context, sb *types.Sandbox, in liv
 	return *result.LiveStatus, nil
 }
 
-// LiveLocalized is deliberately a local query. Re-reading the version at the
-// end prevents a completed old dependency set from confirming a newer one.
+// LiveLocalized promises offline reuse. Export may have filled the receiver
+// before the first Connect, which still requires a valid import credential.
 func (o *Orchestrator) LiveLocalized(ctx context.Context, sb *types.Sandbox) bool {
+	return !sb.Import.FirstLiveImport() && o.liveStorageReady(ctx, sb)
+}
+
+// Re-read the durable root as well as the attachment revision. A new pause
+// can replace the dependency set without changing any import credentials.
+func (o *Orchestrator) liveStorageReady(ctx context.Context, sb *types.Sandbox) bool {
 	if !sb.Import.HasLive() {
 		return false
 	}
-	for _, in := range liveInputs(sb) {
+	inputs, err := o.currentLiveInputs(ctx, sb)
+	if err != nil {
+		return false
+	}
+	for _, in := range inputs {
 		if in.disk != nil && in.disk.Pending {
 			return false
 		}
@@ -123,12 +196,14 @@ func (o *Orchestrator) LiveLocalized(ctx context.Context, sb *types.Sandbox) boo
 		}
 	}
 	latest, err := o.st.Get(ctx, sb.ID)
-	return err == nil && latest != nil && latest.Import != nil && latest.InstanceID == sb.InstanceID && latest.Import.Revision == sb.Import.Revision
+	return err == nil && latest != nil && latest.Import != nil && latest.InstanceID == sb.InstanceID && latest.ResumeSource == sb.ResumeSource && latest.Import.Revision == sb.Import.Revision
 }
+
+var errLiveExpired = errors.New("Live credential expired before dial")
 
 func (o *Orchestrator) dialLive(ctx context.Context, sb *types.Sandbox, in liveInput) (*net.TCPConn, []byte, error) {
 	if in.source.Expired(time.Now().UnixMilli()) {
-		return nil, nil, api.ErrWorkspaceConflict
+		return nil, nil, errors.Join(api.ErrWorkspaceConflict, errLiveExpired)
 	}
 	cfg := o.cfg.Checkpoint.LiveListen
 	cfg.Defaults()
@@ -143,6 +218,8 @@ func (o *Orchestrator) dialLive(ctx context.Context, sb *types.Sandbox, in liveI
 	switch {
 	case errors.Is(err, livewire.ErrClosed):
 		return nil, nil, api.ErrWorkspaceConflict
+	case errors.Is(err, livewire.ErrUnreached):
+		return nil, nil, errors.Join(api.ErrWorkspaceUnavailable, livewire.ErrUnreached)
 	case errors.Is(err, livewire.ErrBusy):
 		return nil, nil, errors.Join(api.ErrWorkspaceUnavailable, livewire.ErrBusy)
 	case errors.Is(err, livewire.ErrDenied):
@@ -233,7 +310,7 @@ func (o *Orchestrator) receiveOne(ctx context.Context, sb *types.Sandbox, tmpl t
 		return err
 	}
 	defer file.Close()
-	req := workspacedisk.Request{Operation: "live-receive", Name: in.alias, SourceDir: in.dir, SandboxID: sb.ID, Mode: o.cfg.Checkpoint.Mode, LiveRefs: in.refs(), DataFD: 3, HolderExecutable: o.executables.SandboxCtl(), ManifestConfig: o.cfg.ManifestConfig}
+	req := workspacedisk.Request{Operation: "live-receive", Name: in.alias, SourceDir: in.dir, SandboxID: sb.ID, Mode: o.cfg.Checkpoint.Mode, LiveRefs: in.requiredRefs(), DataFD: 3, HolderExecutable: o.executables.SandboxCtl(), ManifestConfig: o.cfg.ManifestConfig}
 	_, err = o.callWorkspaceStorage(ctx, sb.ManifestKey, req, file)
 	return err
 }
@@ -242,7 +319,10 @@ func (o *Orchestrator) receiveLive(ctx context.Context, sb *types.Sandbox, tmpl 
 	if err := os.MkdirAll(filepath.Join(sb.BaseDir, "checkpoint"), 0700); err != nil {
 		return err
 	}
-	inputs := liveInputs(sb)
+	inputs, err := o.currentLiveInputs(ctx, sb)
+	if err != nil {
+		return err
+	}
 	failures := make([]error, len(inputs))
 	var workers sync.WaitGroup
 	for _, in := range inputs {
@@ -254,6 +334,13 @@ func (o *Orchestrator) receiveLive(ctx context.Context, sb *types.Sandbox, tmpl 
 		workers.Go(func() { failures[i] = o.receiveOne(ctx, sb, tmpl, in) })
 	}
 	workers.Wait()
+	// A transient refusal of another input must never mask rejection of a
+	// manifest, a credential or an invalid transfer.
+	for _, err := range failures {
+		if err != nil && !retryableLiveDial(err) {
+			return err
+		}
+	}
 	if err := errors.Join(failures...); err != nil {
 		return err
 	}
@@ -261,6 +348,10 @@ func (o *Orchestrator) receiveLive(ctx context.Context, sb *types.Sandbox, tmpl 
 		return o.st.SaveImport(ctx, sb)
 	}
 	return nil
+}
+
+func retryableLiveDial(err error) bool {
+	return errors.Is(err, livewire.ErrBusy) || errors.Is(err, livewire.ErrUnreached) || errors.Is(err, errLiveExpired)
 }
 
 // A refused connection has no guest or committed disk binding to recover.
@@ -272,7 +363,7 @@ func failedFirstLiveImport(sb *types.Sandbox, err error) bool {
 	}
 	switch launchFailureStage(err) {
 	case "live_source":
-		return !errors.Is(err, livewire.ErrBusy)
+		return !retryableLiveDial(err)
 	case "artifact_prepare", "runtime":
 		return true
 	}

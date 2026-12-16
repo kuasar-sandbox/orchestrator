@@ -42,6 +42,7 @@ type Request struct {
 	Locations                            rtconfig.RefLocations `json:",omitempty"`
 }
 type Result struct {
+	LiveRefs   []string                 `json:",omitempty"`
 	Catalog    *Catalog                 `json:",omitempty"`
 	LiveStatus *artifact.LiveReadiness  `json:",omitempty"`
 	LivePlan   *artifact.LiveCheckpoint `json:",omitempty"`
@@ -54,6 +55,7 @@ type Result struct {
 
 func (r *Result) UnmarshalJSON(raw []byte) error {
 	var wire struct {
+		LiveRefs   []string
 		Catalog    *Catalog
 		LiveStatus *artifact.LiveReadiness
 		LivePlan   *artifact.LiveCheckpoint
@@ -66,7 +68,7 @@ func (r *Result) UnmarshalJSON(raw []byte) error {
 	if err := strictjson.Decode(raw, &wire); err != nil {
 		return err
 	}
-	out := Result{Catalog: wire.Catalog, LiveStatus: wire.LiveStatus, LivePlan: wire.LivePlan, Error: wire.Error, Entries: wire.Entries, States: wire.States, Disk: wire.Disk}
+	out := Result{LiveRefs: wire.LiveRefs, Catalog: wire.Catalog, LiveStatus: wire.LiveStatus, LivePlan: wire.LivePlan, Error: wire.Error, Entries: wire.Entries, States: wire.States, Disk: wire.Disk}
 	if wire.Report != nil {
 		report, err := artifact.DecodeDiskReport(wire.Report)
 		if err != nil {
@@ -140,7 +142,7 @@ func execute(ctx context.Context, req Request, key string) (out Result, retErr e
 		}
 		return out, AuthorizeLayers(ctx, *req.Disk, req.Locations, Options{ManifestConfig: req.ManifestConfig, ManifestKey: key})
 	}
-	if req.Operation != "catalog" && req.Operation != "list" && req.Operation != "export" && req.Operation != "live-plan" {
+	if req.Operation != "live-dependencies" && req.Operation != "catalog" && req.Operation != "list" && req.Operation != "export" && req.Operation != "live-plan" {
 		return out, ErrSelection
 	}
 	a, err := openArchive(ctx, req, key)
@@ -148,6 +150,10 @@ func execute(ctx context.Context, req Request, key string) (out Result, retErr e
 		return out, err
 	}
 	defer func() { retErr = errors.Join(retErr, a.close()) }()
+	if req.Operation == "live-dependencies" {
+		out.LiveRefs, err = a.liveDependencies(ctx, req.Name, req.Snapshot)
+		return out, err
+	}
 	if req.Operation == "catalog" {
 		out.Catalog, err = a.catalog(ctx, req.Snapshot != "")
 		return out, err

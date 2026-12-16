@@ -92,6 +92,8 @@ node-ctl workspace export "$sid" --name project --live --checkpoint "$cid" --jso
 
 首次省略 `ttl` 表示长期有效。续期时省略则保持原期限，指定正整数毫秒的 Go 时长只能延长。旧凭据仍按原期限使用。目标从未启动过时，可对同一个 `sandboxID` 显式 Import 同一来源、同一恢复模式的新凭据。签发不占连接名额。整机及内含盘共用一个名额，每块另行接入的盘各占一个。首次可用 `maxSessions` 调低上限，发布期间改变上限返回 **409**。满额时新连接返回 **503**。
 
+首次 Connect 也可以指定 `memory:false`，只恢复磁盘。连接建立前遇到网络拒连或本地凭据到期，目标可回到 `paused`，刷新凭据或恢复网络后重试。首次成功启动之前，即使普通导出已经读完数据，`liveLocalized` 仍为 `false`。之后按当前检查点和独立接入的盘判断，新增 Live 盘时需重新检查。
+
 **下线源节点。** 先让所需的目标全部启动或接盘。用 `node-ctl withdraw-live "$sid" --checkpoint "$cid"` 或 `DELETE /sandboxes/{id}/checkpoints/{checkpointID}/live` 撤回发布。撤回和到期只阻止新连接。逐个检查目标 `GET /sandboxes/{id}` 的 `liveLocalized:true`，再检查源端 checkpoint 列表的 `liveStarting` 和 `liveSessions` 都为零。字段缺失或只看到零连接都不能证明已收齐。普通远程父层仍依赖原存储。`liveState`、`liveExpiresAt` 和 `liveMaxSessions` 描述发布状态、有限期限和上限。开放时删除版本或父沙箱返回 **409**。撤回后删除可先标记 `deleting`，保留现有读者所需内容直到释放。
 
 **部署。** 先在所有接收节点部署兼容的 V2 读取端和 Sandboxer。升级短引用格式前先排空旧 Live 依赖。仅独立源节点需要开启监听，使用受控的加密互联网络，确保目标可达 `advertised_addr`。外层用 APISecret 认证，内层使用 Manifest key。Conductor 安装 `sandbox-live-publish@.service`，每条准入连接使用独立 systemd 实例。握手超时只约束外层连接与交接。监听和普通整机 V2 签发开关均默认关闭，可分别启用。

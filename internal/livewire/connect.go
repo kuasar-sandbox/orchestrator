@@ -34,10 +34,11 @@ const (
 )
 
 var (
-	ErrProtocol = errors.New("invalid Live exchange")
-	ErrDenied   = errors.New("Live authentication denied")
-	ErrClosed   = errors.New("Live publication closed")
-	ErrBusy     = errors.New("Live publication unavailable")
+	ErrProtocol  = errors.New("invalid Live exchange")
+	ErrDenied    = errors.New("Live authentication denied")
+	ErrClosed    = errors.New("Live publication closed")
+	ErrBusy      = errors.New("Live publication unavailable")
+	ErrUnreached = errors.New("Live connection not established")
 )
 
 type Request struct {
@@ -248,7 +249,7 @@ func Dial(ctx context.Context, r Request, secret string) (*net.TCPConn, []byte, 
 	}
 	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", r.Authority)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, errors.Join(ErrUnreached, err)
 	}
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	defer stop()

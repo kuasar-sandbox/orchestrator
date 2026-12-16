@@ -327,7 +327,7 @@ func Prepare(ctx context.Context, spec configsock.ArtifactPrepareSpec) (*Result,
 			prepared = types.ResumeSource{Kind: types.ResumeSourceSandbox, Ref: selectedSandbox}
 		}
 		refs = append(refs, selectedSandbox)
-		refs = append(refs, portableArtifactRefs(sandboxCfg)...)
+		refs = append(refs, workspacedisk.PortableArtifactRefs(sandboxCfg)...)
 	case types.ResumeSourceSandbox:
 		if spec.RootSandboxRef != "" {
 			return nil, errors.New("task artifact prepare: E-only source has a Snapshot association")
@@ -358,7 +358,7 @@ func Prepare(ctx context.Context, spec configsock.ArtifactPrepareSpec) (*Result,
 			return nil, err
 		}
 		refs = append(refs, spec.RootRef)
-		refs = append(refs, portableArtifactRefs(sandboxCfg)...)
+		refs = append(refs, workspacedisk.PortableArtifactRefs(sandboxCfg)...)
 	}
 	if len(spec.LiveRefs) != 0 {
 		var served []string
@@ -429,7 +429,7 @@ func Prepare(ctx context.Context, spec configsock.ArtifactPrepareSpec) (*Result,
 		if derivedRef != "" {
 			prepared.Ref = derivedRef
 			sourceSandboxConfig = child
-			refs = append(portableArtifactRefs(child), derivedRef)
+			refs = append(workspacedisk.PortableArtifactRefs(child), derivedRef)
 			requiredRefs, err = canonicalRefs(refs, maxRefs)
 			if err != nil {
 				return nil, err
@@ -818,30 +818,6 @@ func canonicalRefs(candidates []string, maxRefs int) ([]string, error) {
 	}
 	sort.Strings(refs)
 	return refs, nil
-}
-
-func portableArtifactRefs(cfg *rtconfig.PortableSandboxConfig) []string {
-	if cfg == nil {
-		return nil
-	}
-	refs := make([]string, 0)
-	appendRoot := func(root rtconfig.PortableRootConfig) {
-		if root.Base != "" && root.Base != "self" {
-			refs = append(refs, root.Base)
-		}
-		refs = append(refs, root.BaseFromRefs...)
-		if root.Overlay != nil {
-			if root.Overlay.Base != "" && root.Overlay.Base != "self" {
-				refs = append(refs, root.Overlay.Base)
-			}
-			refs = append(refs, root.Overlay.BaseFromRefs...)
-		}
-	}
-	appendRoot(cfg.Boot.Root)
-	for i := range cfg.Boot.Disks {
-		appendRoot(cfg.Boot.Disks[i].PortableRootConfig)
-	}
-	return refs
 }
 
 // pairedSandboxIdentity uses the same namespace as the input S. A local

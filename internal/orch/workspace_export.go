@@ -80,9 +80,6 @@ func (o *Orchestrator) ExportWorkspace(ctx context.Context, id, apiKey, name str
 		if err := o.prepareLiveExportGrant(guard, sb, sb.ResumeSource); err != nil {
 			return types.WorkspaceExportResult{}, err
 		}
-		if err := o.receiveLive(guard, sb, types.TemplateID{}); err != nil {
-			return types.WorkspaceExportResult{}, err
-		}
 	}
 	result, err := o.workspaceArchiveOperation(guard, sb, "export", name)
 	if err != nil {
@@ -119,8 +116,11 @@ func (o *Orchestrator) workspaceArchiveOperation(ctx context.Context, sb *types.
 			return workspacedisk.Result{}, api.ErrWorkspaceUnavailable
 		}
 		req.SourceDir = dir
-		if filepath.IsAbs(req.Source) {
-			req.Source = (manifest.Ref{Scheme: manifest.RefSchemeFile, Path: req.Source}).String()
+		req.Source = checkpointFile(req.Source)
+		if operation == "export" && strings.HasPrefix(req.Source, "live://") {
+			if err := o.receiveWorkspace(ctx, sb, &req); err != nil {
+				return workspacedisk.Result{}, err
+			}
 		}
 	}
 	if operation == "live-plan" || operation == "catalog" {
@@ -130,6 +130,51 @@ func (o *Orchestrator) workspaceArchiveOperation(ctx context.Context, sb *types.
 		}
 	}
 	return o.callWorkspaceStorage(ctx, sb.ManifestKey, req)
+}
+
+// Resolve a workspace from the frozen E, including remote-only disks. A
+// missing local E requires exactly one metadata object, never S or all of E's
+// layers. Validate the complete source report on each connection.
+func (o *Orchestrator) receiveWorkspace(ctx context.Context, sb *types.Sandbox, req *workspacedisk.Request) error {
+	if sb.Import == nil || sb.Import.Root == nil {
+		return api.ErrWorkspaceConflict
+	}
+	root := liveInputs(sb)[0]
+	if err := root.selectRefs([]string{req.Source}); err != nil {
+		return err
+	}
+	status, err := o.liveStatus(ctx, sb, root)
+	if err != nil {
+		return err
+	}
+	if status.NeedsSource {
+		if sb.ResumeSource.Kind == types.ResumeSourceSnapshot {
+			// The S/E and E-only scopes differ. Keep the reusable workspace view
+			// separate so a later memory launch can bind the primary receiver.
+			root.view = "sandbox"
+			root.dir = filepath.Join(sb.BaseDir, "workspace-receiver")
+			req.SourceDir = root.dir
+			if err = root.selectRefs([]string{req.Source}); err != nil {
+				return err
+			}
+		}
+		if err = os.MkdirAll(root.dir, 0700); err != nil {
+			return err
+		}
+		if err = o.receiveOne(ctx, sb, types.TemplateID{}, root); err != nil {
+			return err
+		}
+	}
+	probe := *req
+	probe.Operation = "live-dependencies"
+	members, err := o.callWorkspaceStorage(ctx, sb.ManifestKey, probe)
+	if err != nil || len(members.LiveRefs) == 0 {
+		return err
+	}
+	if err = root.selectRefs(members.LiveRefs); err != nil {
+		return err
+	}
+	return o.receiveOne(ctx, sb, types.TemplateID{}, root)
 }
 
 func (o *Orchestrator) callWorkspaceStorage(ctx context.Context, key string, req workspacedisk.Request, input ...*os.File) (workspacedisk.Result, error) {

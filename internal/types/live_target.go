@@ -35,3 +35,20 @@ func (m *ImportState) HasLive() bool { return m != nil && (m.Root != nil || len(
 func (m *ImportState) FirstLiveImport() bool {
 	return m != nil && m.Imported && m.Root != nil && !m.EverRan
 }
+
+// LiveSandboxOnly also covers a cold choice made at first Connect. Do not
+// modify the admitted pair until this exact runner has reached readiness.
+func (sb *Sandbox) LiveSandboxOnly() bool {
+	m := sb.Import
+	return m != nil && m.Root != nil && m.Original.Kind == ResumeSourceSnapshot &&
+		(m.Cold || m.FirstLiveImport() && sb.LaunchMode == LaunchCold && sb.ResumeSource == m.Original)
+}
+
+// LaunchSource projects only a first cold Live restore. The unprojected
+// durable source remains the ownership fence for commit, refresh and retry.
+func (sb *Sandbox) LaunchSource() ResumeSource {
+	if sb.LiveSandboxOnly() && sb.ResumeSource.Kind == ResumeSourceSnapshot && sb.ResumeSource == sb.Import.Original {
+		return ResumeSource{Kind: ResumeSourceSandbox, Ref: sb.ResumeSource.SandboxRef}
+	}
+	return sb.ResumeSource
+}

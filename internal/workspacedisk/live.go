@@ -5,9 +5,16 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 
+	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
+	"github.com/kuasar-sandbox/orchestrator/internal/workspace"
 	"github.com/kuasar-sandbox/sandboxer/pkg/artifact"
+	rtconfig "github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/live"
+	"github.com/kuasar-sandbox/sandboxer/pkg/snapshot"
+	"github.com/kuasar-sandbox/sandboxer/pkg/snapshotfile"
 )
 
 // Run the receiver under the same tenant-scoped helper as ordinary disk
@@ -49,4 +56,106 @@ func liveStorage(ctx context.Context, req Request, key string) (out Result, retE
 		return out, err
 	}
 	return out, owner.Close()
+}
+
+// PortableArtifactRefs enumerates the disk dependencies of a frozen E for
+// launch preparation and for receiver selection after checkpoint replacement.
+func PortableArtifactRefs(cfg *rtconfig.PortableSandboxConfig) []string {
+	if cfg == nil {
+		return nil
+	}
+	refs := make([]string, 0)
+	appendRoot := func(root rtconfig.PortableRootConfig) {
+		if root.Base != "" && root.Base != "self" {
+			refs = append(refs, root.Base)
+		}
+		refs = append(refs, root.BaseFromRefs...)
+		if root.Overlay != nil {
+			if root.Overlay.Base != "" && root.Overlay.Base != "self" {
+				refs = append(refs, root.Overlay.Base)
+			}
+			refs = append(refs, root.Overlay.BaseFromRefs...)
+		}
+	}
+	appendRoot(cfg.Boot.Root)
+	for i := range cfg.Boot.Disks {
+		appendRoot(cfg.Boot.Disks[i].PortableRootConfig)
+	}
+	return refs
+}
+
+// liveDependencies reads the selected E and, for a local memory successor,
+// the S descriptor only. Never probe payloads to discover the keep set.
+func (a *workspaceArchive) liveDependencies(ctx context.Context, name, snap string) ([]string, error) {
+	var refs []string
+	if name != "" {
+		if !slices.ContainsFunc(workspace.Captured(a.config), func(e workspace.Entry) bool { return e.Name == name }) {
+			return nil, artifact.ErrDiskNotFound
+		}
+		for _, disk := range a.config.Boot.Disks {
+			if disk.Name == name {
+				if disk.Unbound() {
+					return nil, artifact.ErrDiskUnbound
+				}
+				refs = append(refs, disk.Base)
+				refs = append(refs, disk.BaseFromRefs...)
+				if disk.Overlay != nil {
+					refs = append(refs, disk.Overlay.Base)
+					refs = append(refs, disk.Overlay.BaseFromRefs...)
+				}
+				break
+			}
+		}
+	} else {
+		refs = PortableArtifactRefs(a.config)
+		if snap != "" {
+			r, err := manifest.ParseRef(snap)
+			if err != nil || r.Scheme != manifest.RefSchemeFile || r.Location != "" {
+				return nil, ErrSelection
+			}
+			stream, err := OpenLayer(ctx, a.storage, r.Base(), a.dir, a.locations)
+			if err != nil {
+				return nil, err
+			}
+			raw, err := snapshotfile.ReadConfig(ctx, stream)
+			if err = errors.Join(err, stream.Close()); err != nil {
+				return nil, err
+			}
+			cfg, err := snapshot.ParseConfig(raw)
+			if err != nil {
+				return nil, err
+			}
+			refs = append(refs, cfg.FromRefs...)
+		}
+	}
+	// A capture can name a private binding instead of the original unqualified
+	// source. Independently attached disks have their own receiver and lifetime.
+	var root string
+	if owner := a.storage.LiveOwner(); owner != nil {
+		if id, ok := owner.BindingID(""); ok {
+			root = "b" + id
+		}
+	}
+	var liveRefs []string
+	for _, raw := range refs {
+		if !strings.HasPrefix(raw, "live://") {
+			continue
+		}
+		ref, err := manifest.ParseRef(raw)
+		if err != nil {
+			return nil, err
+		}
+		if ref.Source != "" && ref.Source != root {
+			if name != "" {
+				return nil, ErrSelection
+			}
+			if _, err = a.storage.ScopeLiveRef(raw); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		liveRefs = append(liveRefs, ref.Service().String())
+	}
+	slices.Sort(liveRefs)
+	return slices.Compact(liveRefs), nil
 }

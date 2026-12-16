@@ -434,9 +434,19 @@ def handoff(named_parent=None):
 
 
 def live_handoff():
-    source = create(image, declared(1, {"disk": {"kind": "disk", "version": 1, "size": 128 << 20}}),
-                    "live-source", 1)
-    guest(source, "echo frozen > /data/value; sync")
+    def objects(sid):
+        root = Path(os.environ["LIVE_SANDBOX_ROOT"], sid)
+        for path in root.glob("**/.holder/*.json"):
+            record = json.loads(path.read_text())
+            if record.get("origin", {}).get("kind") == "live":
+                yield record
+
+    disk_spec = {"kind": "disk", "version": 1, "size": 128 << 20}
+    entries = declared(2, {"disk": disk_spec})
+    del entries[1]["slot"]
+    entries[1]["disk"] = disk_spec
+    source = create(image, entries, "live-source", 2)
+    guest(source, "echo frozen > /data/value; echo separate > /workspace-1/test; sync")
     saved = request("POST", f"/sandboxes/{source}/pause", {"checkpoint": True})["checkpointID"]
     path = f"/sandboxes/{source}/checkpoints/{saved}"
     try:
@@ -472,20 +482,34 @@ def live_handoff():
         request("POST", f"/sandboxes/{source}/connect", {"timeout": 600})
         wait_running(source, "resume-source", time.monotonic())
         guest(source, "echo newer > /data/value; sync")
-        for memory in (False, True):
+        for label, imported, connected in (
+                ("live-disk", {"memory": False}, {}),
+                ("live-connect-cold", {}, {"memory": False}),
+                ("live-memory", {}, {})):
             target = "live-" + os.urandom(10).hex()
-            sid = request("POST", "/sandboxes/import", {"token": token, "sandboxID": target,
-                                                         "memory": memory})["sandboxID"]
+            sid = request("POST", "/sandboxes/import",
+                          {"token": token, "sandboxID": target, **imported})["sandboxID"]
             live.add(sid)
             assert sid == target and not request("GET", f"/sandboxes/{sid}")["liveLocalized"]
             assert states(sid)["project"]["state"] == "attached"
             start = time.monotonic()
-            label = "live-memory" if memory else "live-disk"
-            request("POST", f"/sandboxes/{sid}/connect", {"timeout": 600})
+            request("POST", f"/sandboxes/{sid}/connect", {"timeout": 600, **connected})
             wait_running(sid, label, start)
             record("running", start, source=label)
             check(sid, start=start, label=label)
-            delete(sid)
+            roles = {obj["metadata"]["role"] for obj in objects(sid)}
+            assert "E" in roles and ("S" in roles) == (label == "live-memory"), roles
+            if label != "live-memory":
+                delete(sid)
+                continue
+            successor = sid
+            pause(successor, False)
+            deadline = time.monotonic() + 60
+            while not any(obj.get("deleted") for obj in objects(successor)):
+                if time.monotonic() > deadline:
+                    raise TimeoutError("superseded memory root still retained")
+                time.sleep(.2)
+            assert request("GET", f"/sandboxes/{successor}")["liveLocalized"]
         # Re-export an imported S/E pair before first launch. Ordinary V2
         # publication must materialize the selected Live dependencies.
         relay = request("POST", "/sandboxes/import",
@@ -493,12 +517,16 @@ def live_handoff():
         live.add(relay)
         normal_disk = control(relay, "project", "export", {})
         assert normal_disk["result"].startswith("kwt1.") and "live://" not in json.dumps(normal_disk)
+        # Authenticate E and copy project only. The source also has memory
+        # and an independently modified second disk.
+        assert sorted(obj["metadata"]["role"] for obj in objects(relay)) == ["E", "overlay"]
         ordinary = request("POST", f"/sandboxes/{relay}/export", {"keepSource": True})
+        assert not request("GET", f"/sandboxes/{relay}")["liveLocalized"]
         assert not ordinary.get("live") and "live://" not in json.dumps(ordinary)
         delete(relay)
 
         for _ in range(2):
-            child = create(template, None, "live-template", 1)
+            child = create(template, None, "live-template", 2)
             check(child)
             guest(child, "echo private > /data/value; sync")
             delete(child)
@@ -520,6 +548,11 @@ def live_handoff():
     finally:
         request("DELETE", path + "/live", status=204)
     request("DELETE", path, status=204)
+    request("POST", f"/sandboxes/{successor}/connect", {"timeout": 600})
+    wait_running(successor, "successor-offline", time.monotonic())
+    check(successor)
+    guest(successor, 'test "$(cat /workspace-1/test)" = separate')
+    delete(successor)
     request("POST", f"/sandboxes/{child}/connect", {"timeout": 600})
     wait_running(child, "live-offline", time.monotonic())
     check(child)

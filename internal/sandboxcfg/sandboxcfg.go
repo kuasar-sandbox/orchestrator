@@ -843,7 +843,7 @@ func SourceForLaunch(sb *types.Sandbox, tmpl types.TemplateID) types.ResumeSourc
 		return types.ResumeSource{}
 	}
 	if !sb.ResumeSource.Empty() {
-		return sb.ResumeSource
+		return sb.LaunchSource()
 	}
 	if sb.State == types.StateStarting && sb.Import != nil && sb.Import.Template && sb.Import.Original.Valid() {
 		return sb.Import.Original

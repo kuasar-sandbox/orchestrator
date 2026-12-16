@@ -1154,12 +1154,13 @@ func (s *Store) CommitStartingRunning(ctx context.Context, id, runID string) (bo
 
 // CommitPreparedRunning atomically accepts the complete source confirmed by
 // this starting runner. Initial template admission has an empty durable source;
-// existing sources must match the entire pair and may never acquire another E.
+// existing sources must match the launch view, with both original references
+// still checked by the update predicate.
 func (s *Store) CommitPreparedRunning(ctx context.Context, expected *types.Sandbox, source types.ResumeSource, derived ...string) (bool, error) {
 	if expected == nil || expected.State != types.StateStarting || expected.RunID == "" || !source.Valid() {
 		return false, errors.New("store: invalid prepared starting source")
 	}
-	if !expected.ResumeSource.Empty() && expected.ResumeSource != source {
+	if !expected.ResumeSource.Empty() && expected.LaunchSource() != source {
 		return false, errors.New("store: prepared source differs from durable pair")
 	}
 	if expected.ResumeSource.Empty() {
@@ -1187,6 +1188,9 @@ func (s *Store) CommitPreparedRunning(ctx context.Context, expected *types.Sandb
 	candidate := *expected
 	if expected.Import != nil {
 		next := *expected.Import
+		if expected.LiveSandboxOnly() {
+			next.Cold = true
+		}
 		next.EverRan = true
 		next.Revision++
 		candidate.Import = &next

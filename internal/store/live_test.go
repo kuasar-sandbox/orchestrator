@@ -246,3 +246,36 @@ func TestLiveImportFailureFencesOriginalRun(t *testing.T) {
 		})
 	}
 }
+
+func TestLiveColdCommitFencesImportedPair(t *testing.T) {
+	st, ctx := testStore(t), t.Context()
+	sb := sandboxInsertFixture("cold-live", 0)
+	sb.State, sb.LaunchMode = types.StateStarting, types.LaunchCold
+	pair := types.ResumeSource{Kind: types.ResumeSourceSnapshot, Ref: manifest.NewLiveObjectRef([32]byte{1}).String(), SandboxRef: manifest.NewLiveObjectRef([32]byte{2}).String()}
+	sb.ResumeSource = pair
+	sb.Import = &types.ImportState{Imported: true, Root: &livesource.Source{}, Original: pair}
+	if err := st.InsertSandbox(ctx, sb); err != nil {
+		t.Fatal(err)
+	}
+	cold := types.ResumeSource{Kind: types.ResumeSourceSandbox, Ref: pair.SandboxRef}
+	for _, bad := range []types.ResumeSource{pair, {Kind: types.ResumeSourceSandbox, Ref: pair.Ref}} {
+		if ok, err := st.CommitPreparedRunning(ctx, sb, bad); ok || err == nil {
+			t.Fatal("accepted other root", ok, err)
+		}
+	}
+	stale := *sb
+	original := *sb.Import
+	stale.Import = &original
+	stale.ResumeSource.Ref = manifest.NewLiveObjectRef([32]byte{3}).String()
+	original.Original = stale.ResumeSource
+	if ok, err := st.CommitPreparedRunning(ctx, &stale, cold); ok || err != nil {
+		t.Fatal("stale source", ok, err)
+	}
+	if ok, err := st.CommitPreparedRunning(ctx, sb, cold); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	got, err := st.Get(ctx, sb.ID)
+	if err != nil || got.ResumeSource != cold || !got.Import.Cold || !got.Import.EverRan || got.Import.Original != pair {
+		t.Fatal("durable projection", err)
+	}
+}

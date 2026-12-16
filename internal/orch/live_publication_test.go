@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 	"github.com/kuasar-sandbox/orchestrator/internal/api"
 	"github.com/kuasar-sandbox/orchestrator/internal/configresolve"
@@ -204,12 +205,15 @@ func TestManagedLiveSystemd(t *testing.T) {
 		}
 	}
 	prepare()
-	for !receiver.LiveLocalized(ctx, bTarget) {
+	for !receiver.liveStorageReady(ctx, bTarget) {
 		select {
 		case <-ctx.Done():
 			t.Fatal("target not localized")
 		case <-time.After(100 * time.Millisecond):
 		}
+	}
+	if receiver.LiveLocalized(ctx, bTarget) {
+		t.Fatal("unstarted import advertised offline readiness")
 	}
 	waitReleased := func() {
 		t.Helper()
@@ -369,5 +373,124 @@ func TestLiveFirstLaunchFailurePolicy(t *testing.T) {
 	sb.Import.EverRan = true
 	if failedFirstLiveImport(sb, launchFailed("runtime", api.ErrNotAllowed)) {
 		t.Fatal("ordinary resume became terminal")
+	}
+}
+
+func TestLiveDeleteWithAdmittedReaderSurvivesRestart(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	f := newSandboxFinalizerFixture(t, "delete-reader")
+	s, id := f.o.st, f.sb.ID
+	if ok, e := s.SetPausing(ctx, id, f.sb.RunID, true); e != nil || !ok {
+		t.Fatal(ok, e)
+	}
+	root := types.ResumeSource{Kind: types.ResumeSourceSandbox, Ref: "file://first.sandbox"}
+	if ok, e := s.CommitPaused(ctx, id, f.sb.RunID, root, "held"); e != nil || !ok {
+		t.Fatal(ok, e)
+	}
+	sb, err := s.Get(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := store.LivePublication{SandboxID: id, CheckpointID: "held", InstanceID: sb.InstanceID, Plan: []byte("frozen")}
+	p, err = p.Next(time.Now().UnixMilli(), 0, 1, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.PublishLive(ctx, p, root); err != nil {
+		t.Fatal(err)
+	}
+	reader, err := s.ReserveLive(ctx, p, "whole", "", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader.Boot, reader.Invocation, reader.PID, reader.StartTicks = "boot", "unit", 42, 1
+	if err = s.IdentifyLive(ctx, reader); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.AdmitLive(ctx, reader); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.WithdrawLive(ctx, id, "held", p.InstanceID); err != nil {
+		t.Fatal(err)
+	}
+	if ok, e := s.BeginSandboxDelete(ctx, sb); e != nil || !ok {
+		t.Fatal(ok, e)
+	}
+	recovered := New(f.o.cfg, s, &sandboxFinalizerLauncher{}, &sandboxFinalizerVS{}, f.o.log)
+	if err = recovered.ReconcileSandboxes(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err = recovered.finalizeSandboxDeleteOnce(ctx, id); !errors.Is(err, store.ErrLiveProtected) {
+		t.Fatal("reader lost protection", err)
+	}
+	if _, err = os.Stat(filepath.Join(sb.BaseDir, "owned")); err != nil {
+		t.Fatal(err)
+	}
+	if ok, e := s.FinishLive(ctx, reader); e != nil || !ok {
+		t.Fatal(ok, e)
+	}
+	if err = recovered.DrainSandboxDeletes(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got, e := s.Get(ctx, id); got != nil || e != nil {
+		t.Fatal("parent not released", e)
+	}
+	if _, err = os.Stat(sb.BaseDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("directory retained", err)
+	}
+}
+
+func TestLiveFirstDialFailureKeepsRefresh(t *testing.T) {
+	o := newSandboxFinalizerFixture(t, "dial-live").o
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := l.Addr().String()
+	if err = l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	route := livesource.Route{Address: addr, ExportID: "50000000-0000-4000-8000-000000000000"}
+	sb := &types.Sandbox{Import: &types.ImportState{Imported: true, Root: &livesource.Source{Route: route}}}
+	for _, tc := range []struct {
+		expiry      int64
+		cause, kind error
+	}{
+		{0, livewire.ErrUnreached, api.ErrWorkspaceUnavailable}, {1, errLiveExpired, api.ErrWorkspaceConflict},
+	} {
+		sb.Import.Root.ExpiresAt = tc.expiry
+		_, _, err = o.dialLive(t.Context(), sb, liveInputs(sb)[0])
+		if !errors.Is(err, tc.cause) || !errors.Is(err, tc.kind) || failedFirstLiveImport(sb, launchFailed("live_source", err)) {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestLiveColdViewAtFirstConnect(t *testing.T) {
+	s, e := manifest.NewLiveObjectRef([32]byte{1}).String(), manifest.NewLiveObjectRef([32]byte{2}).String()
+	pair := types.ResumeSource{Kind: types.ResumeSourceSnapshot, Ref: s, SandboxRef: e}
+	cold := types.ResumeSource{Kind: types.ResumeSourceSandbox, Ref: e}
+	for _, atImport := range []bool{false, true} {
+		sb := &types.Sandbox{LaunchMode: types.LaunchCold, State: types.StateStarting, ResumeSource: pair, Import: &types.ImportState{Imported: true, Original: pair, Cold: atImport, Root: &livesource.Source{Refs: []string{s, e}, SandboxIndexes: []int{1}}}}
+		if atImport {
+			sb.ResumeSource = cold
+		}
+		in := liveInputs(sb)[0]
+		if in.view != "sandbox" || len(in.refs()) != 1 || in.refs()[0] != e || sb.LaunchSource() != cold {
+			t.Fatal("not E only", atImport)
+		}
+		if err := validateSandboxPreparedPair(configsock.ArtifactPrepareSummary{RootSource: cold}, sb, types.TemplateID{}); err != nil {
+			t.Fatal(err)
+		}
+		if err := validateSandboxPreparedPair(configsock.ArtifactPrepareSummary{RootSource: pair}, sb, types.TemplateID{}); err == nil {
+			t.Fatal("accepted snapshot instead of E")
+		}
+		if !atImport {
+			sb.LaunchMode = types.LaunchMemory
+			if sb.LaunchSource() != pair || liveInputs(sb)[0].view != "whole" {
+				t.Fatal("lost S/E for retry")
+			}
+		}
 	}
 }
