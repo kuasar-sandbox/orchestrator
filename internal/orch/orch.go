@@ -594,6 +594,13 @@ func (o *Orchestrator) launchSandbox(ctx context.Context, attempt *launchAttempt
 		return launchFailed("prepare", errors.New("orch: launch resources were not preflighted"))
 	}
 	if sb.Import.HasLive() {
+		if attempt.Kind() == launchCreate && sb.ResumeSource.Empty() && !sb.Import.EverRan {
+			receivers, err := trackLiveCreate(sb)
+			if err != nil {
+				return launchFailed("live_source", err)
+			}
+			attempt.liveCreate = receivers
+		}
 		if err := o.receiveLive(ctx, sb, tmpl); err != nil {
 			return launchFailed("live_source", err)
 		}
@@ -1001,7 +1008,13 @@ func (o *Orchestrator) stepLaunchCleanup(ctx context.Context, attempt *launchAtt
 		attempt.cleanup = &launchCleanupProgress{}
 	}
 	attempt.cleanup.merge(o, attempt, sb)
-	return attempt.cleanup.step(ctx, o, sb, includeLocal)
+	if err := attempt.cleanup.step(ctx, o, sb, includeLocal); err != nil {
+		return err
+	}
+	if includeLocal && attempt.liveCreate != nil && attempt.cleanup.runID == "" {
+		return attempt.liveCreate.rollback(ctx)
+	}
+	return nil
 }
 
 func nextLaunchCleanupRetry(delay time.Duration) time.Duration {

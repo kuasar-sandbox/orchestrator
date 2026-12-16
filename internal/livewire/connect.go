@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -104,6 +105,12 @@ func header(r *bufio.Reader) (string, http.Header, error) {
 	h := http.Header{}
 	for total := 0; total < maxHeader; {
 		raw, err := r.ReadSlice('\n')
+		// If the publisher's deadline elapsed before it could write a
+		// status, the peer sees only a close. Never retry a partial header
+		// as an unanswered request.
+		if total == 0 && len(raw) == 0 && (errors.Is(err, io.EOF) || errors.Is(err, syscall.ECONNRESET)) {
+			return "", nil, ErrUnreached
+		}
 		if errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, net.ErrClosed) {
 			return "", nil, err
 		}

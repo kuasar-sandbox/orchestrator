@@ -1144,6 +1144,12 @@ attach with the slot in the recovered E. An empty slot drops the intent. A match
 its dependencies. A different source or capacity fails Reset. The resolved plan and E become
 visible together, without sending another descriptor or contacting a replacement runner.
 
+When the first run exits before its running commit, a successful Reset ends first-launch
+validation. Connect follows the recovered E and its remaining Live dependencies, including
+the private disk-only binding if selected. Expiry of a superseded source does not block
+a fully local restart. A fresh Create that fails before receiving a RunID retires only its
+new private receivers. Existing bindings and shared receivers remain available.
+
 Manual requests join pending automatic work. Definitive failure durably marks failed and keeps original
 deadAt/result/data; automatic operations also record autoResetError. Duplicates, scans and restart never automatically retry
 it. A later manual request may create a new operation. Unknown interruption resumes the same operation,

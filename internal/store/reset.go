@@ -72,6 +72,9 @@ func (s *Store) CommitSandboxReset(ctx context.Context, sb *types.Sandbox, sourc
 			}
 		}
 		next := *sb.Import
+		// Reset has validated and frozen the current disks. Resume now
+		// depends on the recovered E, even if the running CAS lost to exit.
+		next.EverRan = true
 		next.Revision++
 		prepared := *sb
 		prepared.Import = &next

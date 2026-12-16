@@ -152,6 +152,34 @@ func TestManagedLiveSystemd(t *testing.T) {
 	if err != nil || route != origin.Route {
 		t.Fatal("template route")
 	}
+	if payload.TemplateID != sb.TemplateID {
+		t.Fatal("changed ordinary template provenance")
+	}
+	// A template-derived producer may have outlived its own publisher.
+	// Re-exported whole tokens must give C the same template as B issues.
+	priorRoute := route
+	priorRoute.ExportID, priorRoute.ExpiresAt = "50000000-0000-4000-8000-000000000000", 1
+	relay := cloneSandbox(sb)
+	relay.TemplateID, err = liveTemplateID(sb.Profile, priorRoute, manifest.RuntimeIdentity{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	publication, err := o.st.LiveByExport(ctx, route.ExportID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var frozen frozenLive
+	if err := json.Unmarshal(publication.Plan, &frozen); err != nil {
+		t.Fatal(err)
+	}
+	reissued, err := o.issueLive(ctx, relay, frozen, api.LiveExportOptions{}, route, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := migrationtoken.Open(mat, reissued.(types.LiveExportResult).Result)
+	if err != nil || second.TemplateID != tmpl.String() || second.LiveSource.Route != route {
+		t.Fatal("stale Live template on re-export", err)
+	}
 	if err = o.DeleteCheckpoint(ctx, apiKey, sb.ID, "same"); !errors.Is(err, types.ErrLiveProtected) {
 		t.Fatal("not protected", err)
 	}
@@ -519,6 +547,12 @@ func TestLiveColdViewAtFirstConnect(t *testing.T) {
 }
 
 func TestLiveHandshakeTimeoutAllowsSameImportRetry(t *testing.T) {
+	for _, at := range []string{"source", "target"} {
+		t.Run(at, func(t *testing.T) { testLiveHandshakeTimeout(t, at) })
+	}
+}
+
+func testLiveHandshakeTimeout(t *testing.T, at string) {
 	o, sb, _ := runningWorkspaceFixture(t)
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -545,6 +579,15 @@ func TestLiveHandshakeTimeoutAllowsSameImportRetry(t *testing.T) {
 		if err = ch.Authenticate(conn, sb.APISecret); err != nil {
 			return err
 		}
+		if !reply && at == "source" {
+			// Startup exceeded the publisher deadline. The best effort
+			// 503 cannot be sent. The target still has time remaining.
+			if err := conn.SetWriteDeadline(time.Now().Add(-time.Second)); err != nil {
+				return err
+			}
+			livewire.Reject(conn, 503)
+			return nil
+		}
 		if !reply {
 			_, err = conn.Read(make([]byte, 1))
 			if errors.Is(err, io.EOF) {
@@ -567,13 +610,18 @@ func TestLiveHandshakeTimeoutAllowsSameImportRetry(t *testing.T) {
 		}
 		done <- serve(true)
 	}()
-	o.cfg.Checkpoint.LiveListen.HandshakeTimeout = "500ms"
+	cause := livewire.ErrUnreached
+	o.cfg.Checkpoint.LiveListen.HandshakeTimeout = "3s"
+	if at == "target" {
+		o.cfg.Checkpoint.LiveListen.HandshakeTimeout = "500ms"
+		cause = context.DeadlineExceeded
+	}
 	conn, _, err := o.dialLive(t.Context(), sb, in)
 	if conn != nil {
 		conn.Close()
 		t.Fatal("handoff on timeout")
 	}
-	if !errors.Is(err, api.ErrWorkspaceUnavailable) || !errors.Is(err, context.DeadlineExceeded) || failedFirstLiveImport(sb, launchFailed("live_source", err)) {
+	if !errors.Is(err, api.ErrWorkspaceUnavailable) || !errors.Is(err, cause) || failedFirstLiveImport(sb, launchFailed("live_source", err)) {
 		t.Fatal("terminal handshake timeout", err)
 	}
 	o.cfg.Checkpoint.LiveListen.HandshakeTimeout = "5s"

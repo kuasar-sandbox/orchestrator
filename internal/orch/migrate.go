@@ -483,17 +483,25 @@ func (o *Orchestrator) mintVersionedToken(ctx context.Context, sb *types.Sandbox
 		templateID = types.TemplateID{Profile: sb.Profile, Kind: kind, Ref: source.Ref}.String()
 	}
 	var dig string
+	var rt manifest.RuntimeIdentity
 	if version == 2 && source.Kind == types.ResumeSourceSnapshot {
 		ref, e := manifest.ParseRef(source.Ref)
 		if e != nil || ref.Runtime.IsZero() {
 			return "", migrationtoken.ErrInvalidPayload
 		}
-		dig = ref.Runtime.Digest
+		rt = ref.Runtime
+		dig = rt.Digest
 	} else {
 		dig, err = sha256File(o.runtimeFileFor(tmpl.Profile))
 	}
 	if err != nil {
 		return "", fmt.Errorf("mint migration token: hash runtime: %w", err)
+	}
+	if tmpl.Live() && live != nil {
+		templateID, err = liveTemplateID(sb.Profile, live.Route, rt)
+		if err != nil {
+			return "", err
+		}
 	}
 	apiFingerprint, err := store.APISecretHash(sb.APISecret)
 	if err != nil {

@@ -596,10 +596,26 @@ def live_handoff():
         assert not ordinary.get("live") and "live://" not in json.dumps(ordinary)
         delete(relay)
 
-        for _ in range(2):
+        for memory in (False, True):
             child = create(template, None, "live-template", 2)
             check(child)
             guest(child, "echo private > /data/value; sync")
+            # The migrated sandbox's template belongs to this publication,
+            # even if its own parent was created from a Live template.
+            cid = request("POST", f"/sandboxes/{child}/pause",
+                          {"checkpoint": True, "memory": memory})["checkpointID"]
+            view = {"checkpointID": cid, "live": True, "keepSource": True}
+            endpoint = f"/sandboxes/{child}/export"
+            issued = request("POST", endpoint, {**view, "ttl": "10m"})["result"]
+            try:
+                tid = request("POST", endpoint, {**view, "toTemplate": True})["result"]
+                hop = request("POST", "/sandboxes/import",
+                               {"token": issued, "sandboxID": "hop-" + os.urandom(10).hex()})["sandboxID"]
+                live.add(hop)
+                assert tid != template and request("GET", f"/sandboxes/{hop}")["templateID"] == tid
+                delete(hop)
+            finally:
+                request("DELETE", f"/sandboxes/{child}/checkpoints/{cid}/live", status=204)
             delete(child)
         seed = create(image, declared(1), "live-slot-source", 1)
         pause(seed, True)

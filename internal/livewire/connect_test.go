@@ -1,6 +1,7 @@
 package livewire
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"github.com/google/uuid"
@@ -10,6 +11,25 @@ import (
 	"testing"
 	"time"
 )
+
+func TestStatusCloseBeforeResponse(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want error
+	}{
+		{"", ErrUnreached},
+		{"HTTP/1.", ErrProtocol},
+		{"HTTP/1.1 200 OK\r\n", ErrProtocol},
+		{"invalid\r\n\r\n", ErrProtocol},
+		{"HTTP/1.1 403 Forbidden\r\n\r\n", ErrDenied},
+		{"HTTP/1.1 404 Not Found\r\n\r\n", ErrClosed},
+		{"HTTP/1.1 503 Service Unavailable\r\n\r\n", ErrBusy},
+	} {
+		if _, err := readStatus(bufio.NewReader(strings.NewReader(tc.raw)), "200 OK"); !errors.Is(err, tc.want) {
+			t.Errorf("%q got %v, want %v", tc.raw, err, tc.want)
+		}
+	}
+}
 
 func TestAuthenticatedHandoff(t *testing.T) {
 	for _, view := range []string{"workspace", "sandbox", "whole", "denied"} {

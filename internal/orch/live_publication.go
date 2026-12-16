@@ -213,7 +213,6 @@ func (o *Orchestrator) issueLive(ctx context.Context, sb *types.Sandbox, f froze
 	}
 	report := f.Plan.Report
 	source := livesource.Source{Route: route, Refs: report.LiveRefs}
-	kind := types.KindSbx
 	resume := types.ResumeSource{Kind: types.ResumeSourceSandbox, Ref: report.SandboxRef}
 	var rt manifest.RuntimeIdentity
 	if report.SnapshotRef != "" {
@@ -222,7 +221,6 @@ func (o *Orchestrator) issueLive(ctx context.Context, sb *types.Sandbox, f froze
 			return nil, api.ErrWorkspaceUnavailable
 		}
 		rt = root.Runtime
-		kind = types.KindSnp
 		resume = types.ResumeSource{Kind: types.ResumeSourceSnapshot, Ref: report.SnapshotRef, SandboxRef: report.SandboxRef}
 		e, err := f.Plan.SandboxReport()
 		if err != nil {
@@ -268,24 +266,33 @@ func (o *Orchestrator) issueLive(ctx context.Context, sb *types.Sandbox, f froze
 		return nil, err
 	}
 	if req.ToTemplate {
-		locator, err := route.Locator(rt)
-		if err != nil {
-			return nil, err
-		}
-		out.Result = types.TemplateID{Profile: sb.Profile, Kind: kind, Ref: locator}.String()
-		if len(out.Result) > types.MaxTemplateIDBytes {
-			return nil, migrationtoken.ErrTokenTooLarge
-		}
-		if _, err = types.ParseTemplateID(out.Result); err != nil {
-			return nil, err
-		}
+		out.Result, err = liveTemplateID(sb.Profile, route, rt)
 	} else {
 		out.Result, err = o.mintVersionedToken(ctx, sb, resume, &source, f.Workspaces, 2)
-		if err != nil {
-			return nil, err
-		}
+	}
+	if err != nil {
+		return nil, err
 	}
 	return types.LiveExportResult{LiveResult: out, LivePublishReport: report}, nil
+}
+
+// A Live-derived template must select this publication, including its
+// current kind, deadline and runtime, on both issuance paths.
+func liveTemplateID(profile types.Profile, route livesource.Route, rt manifest.RuntimeIdentity) (string, error) {
+	locator, err := route.Locator(rt)
+	if err != nil {
+		return "", err
+	}
+	kind := types.KindSbx
+	if !rt.IsZero() {
+		kind = types.KindSnp
+	}
+	id := types.TemplateID{Profile: profile, Kind: kind, Ref: locator}.String()
+	if len(id) > types.MaxTemplateIDBytes {
+		return "", migrationtoken.ErrTokenTooLarge
+	}
+	_, err = types.ParseTemplateID(id)
+	return id, err
 }
 
 func (o *Orchestrator) WithdrawCheckpoint(ctx context.Context, key, sid, cid string) error {

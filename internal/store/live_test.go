@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -323,5 +324,56 @@ func TestLiveColdCommitFencesImportedPair(t *testing.T) {
 	got, err := st.Get(ctx, sb.ID)
 	if err != nil || got.ResumeSource != cold || !got.Import.Cold || !got.Import.EverRan || got.Import.Original != pair {
 		t.Fatal("durable projection", err)
+	}
+}
+
+func TestLiveResetAfterExitBeforeRunningCommit(t *testing.T) {
+	for _, mode := range []string{"template", "memory", "cold"} {
+		t.Run(mode, func(t *testing.T) {
+			st, ctx := testStore(t), t.Context()
+			sb := sandboxInsertFixture("live-lost", 0)
+			sb.ResumeSource = types.ResumeSource{}
+			sb.AutoReset = true
+			sb.State, sb.LaunchMode = types.StateStarting, types.LaunchMemory
+			rt := manifest.RuntimeIdentity{Basename: "runtime", Digest: strings.Repeat("a", 64)}
+			snap := manifest.NewLiveObjectRef([32]byte{1})
+			snap.Runtime = rt
+			pair := types.ResumeSource{Kind: types.ResumeSourceSnapshot, Ref: snap.String(), SandboxRef: manifest.NewLiveObjectRef([32]byte{2}).String()}
+			route := livesource.Route{ExportID: "50000000-0000-4000-8000-000000000000", Address: "127.0.0.1:2048", ExpiresAt: 1}
+			sb.Import = &types.ImportState{Template: mode == "template", Imported: mode != "template", Original: pair, Root: &livesource.Source{Route: route}}
+			if sb.Import.Imported {
+				sb.ResumeSource = pair
+			} else {
+				ref, err := route.Locator(rt)
+				if err != nil {
+					t.Fatal(err)
+				}
+				sb.TemplateID = types.TemplateID{Profile: sb.Profile, Kind: types.KindSnp, Ref: ref}.String()
+			}
+			if mode == "cold" {
+				sb.LaunchMode = types.LaunchCold
+			}
+			if err := st.InsertSandbox(ctx, sb); err != nil {
+				t.Fatal(err)
+			}
+			if ok, err := st.AcceptSandboxExecutionResult(ctx, sb.ID, sb.RunID, sandboxRunResult(sb.ID, sb.RunID, 7)); err != nil || !ok {
+				t.Fatal(ok, err)
+			}
+			if ok, err := st.RollbackStartingDead(ctx, sb); err != nil || !ok {
+				t.Fatal(ok, err)
+			}
+			dead, err := st.Get(ctx, sb.ID)
+			if err != nil || dead.Import.EverRan || dead.Import.Cold != (mode == "cold") {
+				t.Fatal("lost launch view", err)
+			}
+			src := types.ResumeSource{Kind: types.ResumeSourceSandbox, Ref: "file://recovered.sandbox"}
+			if ok, err := st.CommitSandboxReset(ctx, dead, src); err != nil || !ok {
+				t.Fatal(ok, err)
+			}
+			got, err := st.Get(ctx, sb.ID)
+			if err != nil || got.State != types.StatePaused || got.LaunchSource() != src || !got.Import.EverRan || got.LiveSandboxOnly() != (mode == "cold") {
+				t.Fatal("expired initial source after Reset", err)
+			}
+		})
 	}
 }

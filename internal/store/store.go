@@ -1565,9 +1565,26 @@ func (s *Store) commitSandboxDead(ctx context.Context, sb *types.Sandbox, rollba
 	if !rollback && sb.State == types.StateStarting && !sb.ResumeSource.Empty() {
 		return false, fmt.Errorf("store: commit resumed sandbox %s dead", sb.ID)
 	}
+	// A first Connect may choose only E from an imported S/E pair. Preserve
+	// its private binding before clearing launch_mode, even if exit beat the
+	// running commit. Only a successful Reset can replace the failed root.
+	var plan any
+	if rollback && sb.LiveSandboxOnly() && !sb.Import.Cold && sb.RunID != "" {
+		next := *sb.Import
+		next.Cold = true
+		next.Revision++
+		terminal := *sb
+		terminal.Import = &next
+		encrypted, err := s.encryptWorkspacePlan(&terminal)
+		if err != nil {
+			return false, err
+		}
+		plan = encrypted
+	}
 	result, err := s.db.ExecContext(ctx, `
 		UPDATE sandboxes
-		   SET pause_checkpoint_id='', resource_obligation=0, pause_reason='', pressure_version=pressure_version+1, state=?, launch_mode='', run_id='', floatingip='', vswitch_port='', inner_ip='', port_mac='',
+		   SET workspace_plan_enc=COALESCE(?,workspace_plan_enc),
+		       pause_checkpoint_id='', resource_obligation=0, pause_reason='', pressure_version=pressure_version+1, state=?, launch_mode='', run_id='', floatingip='', vswitch_port='', inner_ip='', port_mac='',
 		       run_dir='', envd_uds='', ci_uds='', dead_unix=unixepoch(), dead_run_id=?, dead_token=?,
 		       reset_id=CASE WHEN auto_reset=1 THEN ? ELSE '' END,
 		       reset_state=CASE WHEN auto_reset=1 THEN 'pending' ELSE '' END,
@@ -1576,7 +1593,7 @@ func (s *Store) commitSandboxDead(ctx context.Context, sb *types.Sandbox, rollba
 		   AND run_id=? AND floatingip=? AND vswitch_port=? AND inner_ip=? AND port_mac=?
 		   AND run_dir=? AND base_dir=? AND envd_uds=? AND ci_uds=?
 		   AND resume_source_kind=? AND resume_source_ref=? AND resume_sandbox_ref=? AND created_unix=? AND instance_id=? AND pressure_version=? AND pause_checkpoint_id=?`,
-		string(types.StateDead), sb.RunID, randomLifecycleID(), randomLifecycleID(), sb.ID, string(sb.State), string(sb.LaunchMode),
+		plan, string(types.StateDead), sb.RunID, randomLifecycleID(), randomLifecycleID(), sb.ID, string(sb.State), string(sb.LaunchMode),
 		sb.RunID, sb.FloatingIP, sb.VswitchPort, sb.InnerIP, sb.PortMAC,
 		sb.RunDir, sb.BaseDir, sb.EnvdUDS, sb.CiUDS,
 		string(sb.ResumeSource.Kind), sb.ResumeSource.Ref, sb.ResumeSource.SandboxRef, sb.CreatedUnix, sb.InstanceID, sb.PressureVersion, sb.PauseCheckpointID)
