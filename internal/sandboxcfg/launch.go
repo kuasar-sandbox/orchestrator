@@ -14,6 +14,10 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// EnvdStopSignal overrides the image entrypoint's stop signal whenever
+// Orchestrator selects envd as the primary, including temporary build steps.
+const EnvdStopSignal = "SIGTERM"
+
 const (
 	envdExec          = "/opt/sandbox-runtime/bin/envd"
 	directCgroupRoot  = "/sys/fs/cgroup"
@@ -104,7 +108,8 @@ func newE2BLaunch(mode string, env map[string]string, mmds bool) rtconfig.Launch
 	}
 	return rtconfig.LaunchConfig{
 		Systemd: mode, Exec: envdExec, Args: args, Env: mergeStr(nil, env),
-		Restart: "always", User: "0:0", PIDNamespace: "shared", CgroupControl: true,
+		StopSignal: EnvdStopSignal,
+		Restart:    "always", User: "0:0", PIDNamespace: "shared", CgroupControl: true,
 	}
 }
 func envdCgroupRoot(mode string) string {
