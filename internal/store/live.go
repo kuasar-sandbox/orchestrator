@@ -146,7 +146,11 @@ func (s *Store) LiveByExport(ctx context.Context, id string) (LivePublication, e
 // The list path does not deserialize or verify large plans. An unsupported
 // plan still has to be visible and protected until explicitly withdrawn.
 func (s *Store) LiveStates(ctx context.Context, sid string) (map[string]LivePublication, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+liveColumns+` FROM live_publications p WHERE sandbox_id=?`, sid)
+	return liveStates(ctx, s.db, sid)
+}
+
+func liveStates(ctx context.Context, q checkpointRows, sid string) (map[string]LivePublication, error) {
+	rows, err := q.QueryContext(ctx, `SELECT `+liveColumns+` FROM live_publications p WHERE sandbox_id=?`, sid)
 	if err != nil {
 		return nil, err
 	}
@@ -163,6 +167,25 @@ func (s *Store) LiveStates(ctx context.Context, sid string) (map[string]LivePubl
 }
 
 const liveRetainedPair = `EXISTS(SELECT 1 FROM sandbox_checkpoints c JOIN sandboxes s ON s.id=c.sandbox_id WHERE c.sandbox_id=? AND c.checkpoint_id=? AND s.instance_id=? AND s.state<>'deleting' AND c.source_kind=? AND c.source_ref=? AND c.sandbox_ref=?)`
+
+// ConfirmLive validates a signed, unchanged reissue without taking a new
+// revision. A racing withdrawal or new generation must never be undone.
+func (s *Store) ConfirmLive(ctx context.Context, p LivePublication, source types.ResumeSource) error {
+	sum := sha256.Sum256(p.Plan)
+	var current bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM live_publications
+ WHERE export_id=? AND revision=? AND generation=? AND sandbox_id=? AND checkpoint_id=? AND instance_id=?
+ AND digest=? AND withdrawn=0 AND deleting_at=0 AND (expires_at=0 OR expires_at>CAST(unixepoch('subsec')*1000 AS INTEGER))
+ AND `+liveRetainedPair+`)`, p.ExportID, p.Revision, p.Generation, p.SandboxID, p.CheckpointID, p.InstanceID, sum[:],
+		p.SandboxID, p.CheckpointID, p.InstanceID, source.Kind, source.Ref, source.SandboxRef).Scan(&current)
+	if err != nil {
+		return err
+	}
+	if !current {
+		return ErrLiveStale
+	}
+	return nil
+}
 
 func (s *Store) PublishLive(ctx context.Context, p LivePublication, source types.ResumeSource) error {
 	if len(p.Plan) == 0 || p.InstanceID == "" || p.MaxSessions <= 0 || p.ExportID == "" || p.Generation <= 0 {
@@ -225,6 +248,20 @@ func (s *Store) WithdrawLive(ctx context.Context, p LivePublication, source type
 		return err
 	}
 	if n, _ := r.RowsAffected(); n != 1 {
+		// Accept only a withdrawal of precisely the revision we saw. A
+		// renewal, reopen or deletion in the middle remains a conflict.
+		var same bool
+		err = s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM live_publications
+ WHERE export_id=? AND revision=? AND generation=? AND sandbox_id=? AND checkpoint_id=? AND instance_id=?
+ AND withdrawn=1 AND deleting_at=0 AND `+liveRetainedPair+`)`,
+			p.ExportID, p.Revision+1, p.Generation, p.SandboxID, p.CheckpointID, p.InstanceID,
+			p.SandboxID, p.CheckpointID, p.InstanceID, source.Kind, source.Ref, source.SandboxRef).Scan(&same)
+		if err != nil {
+			return err
+		}
+		if same {
+			return nil
+		}
 		return ErrLiveStale
 	}
 	return nil
@@ -234,8 +271,12 @@ const noActiveLive = `NOT EXISTS(SELECT 1 FROM live_publications lp WHERE lp.san
 const noLiveSessions = `NOT EXISTS(SELECT 1 FROM live_publications lp JOIN live_sessions ls ON ls.export_id=lp.export_id WHERE lp.sandbox_id=sandboxes.id)`
 
 func (s *Store) CheckLiveProtection(ctx context.Context, sid, cid string, readers bool) error {
+	return checkLiveProtection(ctx, s.db, sid, cid, readers)
+}
+
+func checkLiveProtection(ctx context.Context, q checkpointQuerier, sid, cid string, readers bool) error {
 	var active, busy bool
-	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM live_publications p WHERE sandbox_id=? AND (?='' OR checkpoint_id=?) AND deleting_at=0 AND withdrawn=0 AND (expires_at=0 OR expires_at>?)),
+	err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM live_publications p WHERE sandbox_id=? AND (?='' OR checkpoint_id=?) AND deleting_at=0 AND withdrawn=0 AND (expires_at=0 OR expires_at>?)),
  EXISTS(SELECT 1 FROM live_publications p JOIN live_sessions l ON l.export_id=p.export_id WHERE sandbox_id=? AND (?='' OR checkpoint_id=?))`, sid, cid, cid, time.Now().UnixMilli(), sid, cid, cid).Scan(&active, &busy)
 	if err != nil {
 		return err

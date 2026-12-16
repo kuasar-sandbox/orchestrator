@@ -14,7 +14,15 @@ var ErrCheckpointLimit = types.ErrCheckpointLimit
 // Checkpoints is the complete durable root set owned by this sandbox. Parent
 // deletion cascades to every row; these are not independent artifact owners.
 func (s *Store) Checkpoints(ctx context.Context, sid string) ([]types.SandboxCheckpoint, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT checkpoint_id,source_kind,source_ref,sandbox_ref FROM sandbox_checkpoints WHERE sandbox_id=? ORDER BY checkpoint_id`, sid)
+	return checkpoints(ctx, s.db, sid)
+}
+
+type checkpointRows interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}
+
+func checkpoints(ctx context.Context, q checkpointRows, sid string) ([]types.SandboxCheckpoint, error) {
+	rows, err := q.QueryContext(ctx, `SELECT checkpoint_id,source_kind,source_ref,sandbox_ref FROM sandbox_checkpoints WHERE sandbox_id=? ORDER BY checkpoint_id`, sid)
 	if err != nil {
 		return nil, err
 	}
@@ -31,6 +39,29 @@ func (s *Store) Checkpoints(ctx context.Context, sid string) ([]types.SandboxChe
 		out = append(out, c)
 	}
 	return out, rows.Err()
+}
+
+// CheckpointView reads the parent, retained roots and reader counts from
+// one SQLite snapshot. A read-only transaction does not reserve a writer.
+func (s *Store) CheckpointView(ctx context.Context, sid string) (*types.Sandbox, []types.SandboxCheckpoint, map[string]LivePublication, error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	defer tx.Rollback()
+	sb, err := s.getSandbox(ctx, tx, sid)
+	if err != nil || sb == nil {
+		return nil, nil, nil, err
+	}
+	rows, err := checkpoints(ctx, tx, sid)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	states, err := liveStates(ctx, tx, sid)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return sb, rows, states, tx.Commit()
 }
 
 // Checkpoint selects an exact ID. The optional legacy call is accepted only

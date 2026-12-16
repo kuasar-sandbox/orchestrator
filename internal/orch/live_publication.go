@@ -161,6 +161,7 @@ func (o *Orchestrator) PublishCheckpoint(ctx context.Context, key, sid string, r
 	if f.Plan.Version != 1 {
 		return nil, api.ErrWorkspaceUnavailable
 	}
+	previous := p
 	p, err = p.Next(time.Now().UnixMilli(), req.TTL.Milliseconds(), req.MaxSessions, cfg.MaxSessionsPerCheckpoint)
 	if err != nil {
 		return nil, api.ErrWorkspaceConflict
@@ -173,7 +174,12 @@ func (o *Orchestrator) PublishCheckpoint(ctx context.Context, key, sid string, r
 	if err != nil {
 		return nil, err
 	}
-	if err = o.st.PublishLive(op, p, cp.Source); err != nil {
+	if previous.Generation == p.Generation && previous.ExpiresAt == p.ExpiresAt {
+		err = o.st.ConfirmLive(op, previous, cp.Source)
+	} else {
+		err = o.st.PublishLive(op, p, cp.Source)
+	}
+	if err != nil {
 		if errors.Is(err, store.ErrLiveStale) {
 			return nil, api.ErrWorkspaceConflict
 		}

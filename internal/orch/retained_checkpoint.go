@@ -16,31 +16,14 @@ func (o *Orchestrator) ListCheckpoints(ctx context.Context, apiKey, sid string) 
 	if err != nil {
 		return nil, err
 	}
-	for {
-		checkpoints, err := o.st.Checkpoints(ctx, sid)
-		if err != nil {
-			return nil, err
-		}
-		states, err := o.st.LiveStates(ctx, sid)
-		if err != nil {
-			return nil, err
-		}
-		// Revalidate ownership and the immutable incarnation after both
-		// reads. Deletion is terminal for this incarnation. Retry once if
-		// its tombstones could have committed after the counters were read.
-		current, err := o.Get(ctx, sid, apiKey)
-		if err != nil {
-			return nil, err
-		}
-		if current.InstanceID != sb.InstanceID {
-			return nil, api.ErrNotFound
-		}
-		if sb.State != types.StateDeleting && current.State == types.StateDeleting {
-			sb = current
-			continue
-		}
-		return o.checkpointList(current, checkpoints, states), nil
+	current, checkpoints, states, err := o.st.CheckpointView(ctx, sid)
+	if err != nil {
+		return nil, err
 	}
+	if !ownsSandbox(current, apiKey) || current.InstanceID != sb.InstanceID {
+		return nil, api.ErrNotFound
+	}
+	return o.checkpointList(current, checkpoints, states), nil
 }
 
 func (o *Orchestrator) checkpointList(current *types.Sandbox, checkpoints []types.SandboxCheckpoint, states map[string]store.LivePublication) []api.CheckpointInfo {

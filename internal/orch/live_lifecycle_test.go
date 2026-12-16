@@ -627,3 +627,55 @@ func TestLiveFirstImportRetriesAfterRunnerShortage(t *testing.T) {
 		t.Fatal("retry", ok, e)
 	}
 }
+
+func TestLiveListWhileLastReaderExits(t *testing.T) {
+	f, p, root := retainedLiveFixture(t, false)
+	o, ctx := f.o, t.Context()
+	o.cfg.Checkpoint.LiveListen.Enabled = true
+	l, err := o.st.ReserveLive(ctx, p, "whole", "", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.Boot, l.Invocation, l.PID, l.StartTicks = "boot", "reader", 42, 1
+	if err = o.st.IdentifyLive(ctx, l); err != nil {
+		t.Fatal(err)
+	}
+	if err = o.st.AdmitLive(ctx, l); err != nil {
+		t.Fatal(err)
+	}
+	if err = o.st.WithdrawLive(ctx, p, root); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := o.st.DeleteCheckpoint(ctx, p.SandboxID, p.CheckpointID); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	check := func() int {
+		rows, e := o.ListCheckpoints(ctx, f.apiKey, p.SandboxID)
+		if e != nil || len(rows) > 1 || len(rows) == 1 && (!rows[0].Deleting || rows[0].LiveSessions != 1 || rows[0].CheckpointID != p.CheckpointID) {
+			t.Error("inconsistent draining row", rows, e)
+		}
+		return len(rows)
+	}
+	if check() != 1 {
+		t.Fatal("reader missing")
+	}
+	var pending, ready sync.WaitGroup
+	start := make(chan struct{})
+	for range 32 {
+		ready.Add(1)
+		pending.Go(func() {
+			ready.Done()
+			<-start
+			for range 5 {
+				check()
+			}
+		})
+	}
+	ready.Wait()
+	close(start)
+	removed, err := o.st.FinishLive(ctx, l)
+	pending.Wait()
+	if err != nil || !removed || check() != 0 {
+		t.Fatal("last reader", err)
+	}
+}
