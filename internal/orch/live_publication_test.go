@@ -207,7 +207,32 @@ func TestManagedLiveSystemd(t *testing.T) {
 	}
 	// Refresh the same paused instance. The older token must not shorten
 	// the deadline and a changed original pair must never be accepted.
-	renewal, err := o.PublishCheckpoint(ctx, apiKey, sb.ID, api.LiveExportOptions{CheckpointID: "same", TTL: 2 * time.Minute})
+	// Workspace upload holds both the lifecycle lock and the source
+	// grant. A frozen publication must need neither one.
+	whileUploading := func(call func(context.Context) error) error {
+		t.Helper()
+		_, release, err := o.lockLifecycleMutation(ctx, sb.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer release()
+		short, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- call(short) }()
+		select {
+		case err := <-done:
+			return err
+		case <-short.Done():
+			return short.Err()
+		}
+	}
+	var renewal any
+	err = whileUploading(func(c context.Context) error {
+		var err error
+		renewal, err = o.PublishCheckpoint(c, apiKey, sb.ID, api.LiveExportOptions{CheckpointID: "same", TTL: 2 * time.Minute})
+		return err
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -254,6 +279,21 @@ func TestManagedLiveSystemd(t *testing.T) {
 		}
 	}
 	prepare()
+	// Adding an empty slot derives only a new E. The old disk must not
+	// be converted to a private copy, even after its holder localizes.
+	withSlot := spec
+	withSlot.SBXCreateWorkspaces = []workspace.Prepared{{Name: "extra", Mounts: []workspace.Mount{{Path: "/extra"}}}}
+	derived, err := taskartifact.Prepare(ctx, withSlot)
+	if err != nil {
+		t.Fatal("derive Live SBX", err)
+	}
+	if len(derived.SourceSandboxConfig.Boot.Disks) != 3 || derived.SourceSandboxConfig.Boot.Disks[2].Slot == nil || !types.IsPreparedSandboxRef(derived.Summary.DerivedSandboxRef) {
+		t.Fatal("missing derived empty slot")
+	}
+	refDisk, err := manifest.ParseBaseRef(derived.SourceSandboxConfig.Boot.Disks[0].Base)
+	if err != nil || refDisk.Scheme != manifest.RefSchemeLive || refDisk.Source == "" || refDisk.Service().String() != d.Base {
+		t.Fatal("derived E lost the exact Live binding", err)
+	}
 	for !receiver.liveStorageReady(ctx, bTarget) {
 		select {
 		case <-ctx.Done():
@@ -282,6 +322,29 @@ func TestManagedLiveSystemd(t *testing.T) {
 		}
 	}
 	waitReleased()
+	// The derived layer must still work after both the preparer and
+	// the upstream session have gone away.
+	func() {
+		st, err := workspacedisk.StorageContext(ctx, receiver.cfg.ManifestConfig, sb.ManifestKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		view, access, err := st.OpenCheckpointLiveAccess(ctx, spec.RelativeDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer access.Close()
+		stream, _, err := view.OpenLive(ctx, refDisk)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stream.Close()
+		var buf [1]byte
+		if _, err = stream.ReadAt(ctx, buf[:], 4097); err != nil || buf[0] != 0x51 {
+			t.Fatal("derived disk after localization", buf, err)
+		}
+	}()
 	fresh := cloneSandbox(bTarget)
 	fresh.InstanceID = ""
 	fresh.ID, fresh.RunID = "fresh", "fresh-run"
@@ -370,7 +433,9 @@ func TestManagedLiveSystemd(t *testing.T) {
 	if _, _, err = livewire.Dial(ctx, req, sb.APISecret); !errors.Is(err, livewire.ErrBusy) {
 		t.Fatal("restart released a live reservation", err)
 	}
-	if err = o.WithdrawCheckpoint(ctx, apiKey, sb.ID, "same"); err != nil {
+	if err = whileUploading(func(c context.Context) error {
+		return o.WithdrawCheckpoint(c, apiKey, sb.ID, "same")
+	}); err != nil {
 		t.Fatal(err)
 	}
 	if err = o.DeleteCheckpoint(ctx, apiKey, sb.ID, "same"); err != nil {
@@ -482,7 +547,7 @@ func TestLiveDeleteWithAdmittedReaderSurvivesRestart(t *testing.T) {
 	if err = s.AdmitLive(ctx, reader); err != nil {
 		t.Fatal(err)
 	}
-	if err = s.WithdrawLive(ctx, id, "held", p.InstanceID); err != nil {
+	if err = s.WithdrawLive(ctx, p, root); err != nil {
 		t.Fatal(err)
 	}
 	if ok, e := s.BeginSandboxDelete(ctx, sb); e != nil || !ok {

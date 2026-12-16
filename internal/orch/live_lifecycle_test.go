@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -198,7 +199,7 @@ func TestLiveResetKeepsRetainedPublication(t *testing.T) {
 			if err != nil || after.State != types.StatePaused || after.ResumeSource != resetSource(dead) {
 				t.Fatal("no recovered root", err)
 			}
-			pub, err := o.st.LivePublication(ctx, id, "held")
+			pub, err := o.st.LivePublication(ctx, id, "held", true)
 			if err != nil || !pub.Active(time.Now().UnixMilli()) || pub.ExportID != p.ExportID || !bytes.Equal(pub.Plan, p.Plan) || (pub.Sessions == 1) != (mode == "reader") {
 				t.Fatal("lost retained publisher", err)
 			}
@@ -242,7 +243,7 @@ func TestLiveLastReaderReschedulesPausedCleanup(t *testing.T) {
 	if err = o.st.AdmitLive(ctx, l); err != nil {
 		t.Fatal(err)
 	}
-	if err = o.st.WithdrawLive(ctx, id, "held", p.InstanceID); err != nil {
+	if err = o.st.WithdrawLive(ctx, p, root); err != nil {
 		t.Fatal(err)
 	}
 	if err = o.DeleteCheckpoint(ctx, f.apiKey, id, "held"); err != nil {
@@ -282,6 +283,7 @@ func TestLiveRuntimeDigestRevision(t *testing.T) {
 		}
 	}
 	var cache liveRuntimeDigest
+	defer cache.close()
 	reads := 0
 	hash := func(r io.Reader) (string, error) {
 		reads++
@@ -310,6 +312,12 @@ func TestLiveRuntimeDigestRevision(t *testing.T) {
 	}
 	write(path, "third")
 	if err := os.Chtimes(path, before.ModTime(), before.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	// Force a stat collision even on high resolution filesystems. Only
+	// the mutation notification distinguishes the two same-size writes.
+	cache.info, err = os.Stat(path)
+	if err != nil {
 		t.Fatal(err)
 	}
 	check("third", 3)
@@ -421,7 +429,7 @@ func TestLiveReconcileFreesIndependentReader(t *testing.T) {
 	if _, err = o.st.ReserveLive(ctx, b, "whole", "", 3); !errors.Is(err, store.ErrLiveBusy) {
 		t.Fatal("missing cap", err)
 	}
-	if err = o.st.WithdrawLive(ctx, a.SandboxID, a.CheckpointID, a.InstanceID); err != nil {
+	if err = o.st.WithdrawLive(ctx, a, root); err != nil {
 		t.Fatal(err)
 	}
 	if ok, err := o.st.DeleteCheckpoint(ctx, a.SandboxID, a.CheckpointID); !ok || err != nil {
@@ -493,14 +501,41 @@ func TestLiveDeletingParentHidesUnpublishedSibling(t *testing.T) {
 	if err = o.st.AdmitLive(ctx, l); err != nil {
 		t.Fatal(err)
 	}
-	if err = o.st.WithdrawLive(ctx, sb.ID, "held", sb.InstanceID); err != nil {
+	if err = o.st.WithdrawLive(ctx, p, types.ResumeSource{Kind: types.ResumeSourceSandbox, Ref: "file://held.sandbox"}); err != nil {
 		t.Fatal(err)
 	}
 	before, err := o.ListCheckpoints(ctx, key, sb.ID)
 	if err != nil || len(before) != 2 {
 		t.Fatal("before", before, err)
 	}
-	if ok, err := o.st.BeginSandboxDelete(ctx, sb); err != nil || !ok {
+	// The admitted reader stays visible on both sides of the transition.
+	var callers, ready sync.WaitGroup
+	start := make(chan struct{})
+	for range 32 {
+		ready.Add(1)
+		callers.Go(func() {
+			ready.Done()
+			<-start
+			for range 5 {
+				rows, e := o.ListCheckpoints(ctx, key, sb.ID)
+				found := false
+				for _, r := range rows {
+					if r.CheckpointID == "held" && r.LiveSessions == 1 {
+						found = true
+					}
+				}
+				if e != nil || !found {
+					t.Error("lost admitted reader", rows, e)
+					return
+				}
+			}
+		})
+	}
+	ready.Wait()
+	close(start)
+	ok, err := o.st.BeginSandboxDelete(ctx, sb)
+	callers.Wait()
+	if err != nil || !ok {
 		t.Fatal(ok, err)
 	}
 	for _, enabled := range []bool{true, false} {

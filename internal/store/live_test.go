@@ -39,6 +39,27 @@ func liveFixture(t *testing.T, s *Store, id string, limit int) (LivePublication,
 	return p, source
 }
 
+func TestLiveWithdrawWithoutReadingPlan(t *testing.T) {
+	ctx, s := t.Context(), testStore(t)
+	p, source := liveFixture(t, s, "damaged", 1)
+	if _, err := s.db.ExecContext(ctx, `UPDATE live_publications SET plan=? WHERE export_id=?`, []byte("invalid"), p.ExportID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.LivePublication(ctx, p.SandboxID, p.CheckpointID, true); err == nil {
+		t.Fatal("corrupt plan accepted for renewal")
+	}
+	metadata, err := s.LivePublication(ctx, p.SandboxID, p.CheckpointID, false)
+	if err != nil || metadata.Plan != nil {
+		t.Fatal("withdrawal needs metadata only", err)
+	}
+	if err = s.WithdrawLive(ctx, metadata, source); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.ReserveLive(ctx, p, "whole", "", 1); !errors.Is(err, ErrLiveClosed) {
+		t.Fatal("withdrawn plan admitted a reader", err)
+	}
+}
+
 func TestLiveGenerationQuotaAndLogicalDeletion(t *testing.T) {
 	ctx, s := context.Background(), testStore(t)
 	p, source := liveFixture(t, s, "left", 1)
@@ -61,7 +82,7 @@ func TestLiveGenerationQuotaAndLogicalDeletion(t *testing.T) {
 	if err = s.IdentifyLive(ctx, a); err != nil {
 		t.Fatal(err)
 	}
-	if err = s.WithdrawLive(ctx, p.SandboxID, p.CheckpointID, p.InstanceID); err != nil {
+	if err = s.WithdrawLive(ctx, p, source); err != nil {
 		t.Fatal(err)
 	}
 	closed, err := s.LiveByExport(ctx, p.ExportID)
@@ -101,7 +122,13 @@ func TestLiveGenerationQuotaAndLogicalDeletion(t *testing.T) {
 	if err = s.AdmitLive(ctx, b); err != nil {
 		t.Fatal(err)
 	}
-	if err = s.WithdrawLive(ctx, p.SandboxID, p.CheckpointID, p.InstanceID); err != nil {
+	if err = s.WithdrawLive(ctx, p, source); !errors.Is(err, ErrLiveStale) {
+		t.Fatal("old revision withdrew new plan", err)
+	}
+	if err = s.WithdrawLive(ctx, reopened, types.ResumeSource{}); !errors.Is(err, ErrLiveStale) {
+		t.Fatal("different pair withdrew new plan", err)
+	}
+	if err = s.WithdrawLive(ctx, reopened, source); err != nil {
 		t.Fatal(err)
 	}
 	if ok, err := s.DeleteCheckpoint(ctx, p.SandboxID, p.CheckpointID); !ok || err != nil {
@@ -148,9 +175,9 @@ func TestLiveRenewExpiryAndProtectedRetention(t *testing.T) {
 	ctx, s := context.Background(), testStore(t)
 	for i := 0; i < 129; i++ {
 		id := fmt.Sprintf("id%03d", i)
-		p, _ := liveFixture(t, s, id, 1)
+		p, source := liveFixture(t, s, id, 1)
 		if i == 128 {
-			if err := s.WithdrawLive(ctx, id, "same", p.InstanceID); err != nil {
+			if err := s.WithdrawLive(ctx, p, source); err != nil {
 				t.Fatal(err)
 			}
 		}

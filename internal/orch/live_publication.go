@@ -114,41 +114,36 @@ func (o *Orchestrator) PublishCheckpoint(ctx context.Context, key, sid string, r
 		return nil, err
 	}
 	defer end()
-	guard, unlock, err := o.lockLifecycleMutation(ctx, sid)
+	sb, cp, p, err := o.liveCheckpoint(ctx, key, sid, req.CheckpointID, true)
 	if err != nil {
 		return nil, err
 	}
-	sb, err := o.Get(guard, sid, key)
-	if err != nil {
+	op := ctx
+	if p.ExportID == "" {
+		// Only first-time planning needs the files. Recheck after waiting
+		// for the grant: another caller may have finished the plan.
+		guard, unlock, err := o.lockLifecycleMutation(ctx, sid)
+		if err != nil {
+			return nil, err
+		}
+		current, saved, publication, err := o.liveCheckpoint(guard, key, sid, req.CheckpointID, true)
+		if err != nil {
+			unlock()
+			return nil, err
+		}
+		if current.InstanceID != sb.InstanceID || saved.Source != cp.Source {
+			unlock()
+			return nil, api.ErrWorkspaceConflict
+		}
+		sb, cp, p = current, saved, publication
+		var release func()
+		op, release, err = retainSourceOperation(guard)
 		unlock()
-		return nil, err
+		if err != nil {
+			return nil, err
+		}
+		defer release()
 	}
-	if sb.State == types.StateDeleting {
-		unlock()
-		return nil, api.ErrNotFound
-	}
-	cp, err := o.st.Checkpoint(guard, sid, req.CheckpointID)
-	if err != nil {
-		unlock()
-		return nil, err
-	}
-	if cp == nil {
-		unlock()
-		return nil, api.ErrNotFound
-	}
-	p, err := o.st.LivePublication(guard, sid, cp.ID)
-	if err != nil {
-		unlock()
-		return nil, err
-	}
-	// Keep only the source grant through planning. Other callers wait outside
-	// lifecycle admission and then reuse the winner's immutable plan.
-	op, release, err := retainSourceOperation(guard)
-	unlock()
-	if err != nil {
-		return nil, err
-	}
-	defer release()
 	var f frozenLive
 	if p.ExportID == "" {
 		p.InstanceID = sb.InstanceID
@@ -295,19 +290,39 @@ func liveTemplateID(profile types.Profile, route livesource.Route, rt manifest.R
 	return id, err
 }
 
-func (o *Orchestrator) WithdrawCheckpoint(ctx context.Context, key, sid, cid string) error {
-	unlock := o.lifecycle.Lock(sid)
-	defer unlock()
+// An existing publication is an immutable plan. Reads need no file grant.
+// Both mutations fence the selected instance, source, revision and deletion
+// at commit so a concurrent upload cannot stall renewal or withdrawal.
+func (o *Orchestrator) liveCheckpoint(ctx context.Context, key, sid, cid string, withPlan bool) (*types.Sandbox, *types.SandboxCheckpoint, store.LivePublication, error) {
+	var p store.LivePublication
 	sb, err := o.Get(ctx, sid, key)
 	if err != nil {
-		return err
+		return nil, nil, p, err
+	}
+	if sb.State == types.StateDeleting {
+		return nil, nil, p, api.ErrNotFound
 	}
 	cp, err := o.st.Checkpoint(ctx, sid, cid)
 	if err != nil {
-		return err
+		return nil, nil, p, err
 	}
 	if cp == nil {
-		return api.ErrNotFound
+		return nil, nil, p, api.ErrNotFound
 	}
-	return o.st.WithdrawLive(ctx, sid, cid, sb.InstanceID)
+	p, err = o.st.LivePublication(ctx, sid, cid, withPlan)
+	if err == nil && p.ExportID != "" && p.InstanceID != sb.InstanceID {
+		err = api.ErrNotFound
+	}
+	return sb, cp, p, err
+}
+
+func (o *Orchestrator) WithdrawCheckpoint(ctx context.Context, key, sid, cid string) error {
+	_, cp, p, err := o.liveCheckpoint(ctx, key, sid, cid, false)
+	if err != nil || p.ExportID == "" || p.Withdrawn {
+		return err
+	}
+	if err = o.st.WithdrawLive(ctx, p, cp.Source); errors.Is(err, store.ErrLiveStale) {
+		return api.ErrWorkspaceConflict
+	}
+	return err
 }

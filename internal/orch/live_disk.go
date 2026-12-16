@@ -57,12 +57,18 @@ func (o *Orchestrator) saveLiveDisks(ctx context.Context, sb *types.Sandbox) err
 // Caller holds the lifecycle lock. An acknowledgement timeout does not imply
 // rollback. Only the same owner can confirm commit or fence a late transfer.
 func (o *Orchestrator) reconcileLiveDisks(ctx context.Context, sb *types.Sandbox) error {
+	return o.reconcileLiveDiskBindings(ctx, sb, "")
+}
+
+// A new attach only needs the outcome of a previous bind to the same slot.
+// Whole-sandbox operations pass the empty name to reconcile every disk.
+func (o *Orchestrator) reconcileLiveDiskBindings(ctx context.Context, sb *types.Sandbox, name string) error {
 	if sb.Import == nil {
 		return nil
 	}
 	for i := len(sb.Import.Disks) - 1; i >= 0; i-- {
 		d := sb.Import.Disks[i]
-		if !d.Pending {
+		if !d.Pending || name != "" && d.Name != name {
 			continue
 		}
 		if d.Run != sb.RunID || sb.State != types.StateRunning {
@@ -183,7 +189,7 @@ func (o *Orchestrator) attachLive(ctx context.Context, sb *types.Sandbox, entry 
 		return err
 	}
 	if err = ctl.BindDiskWithFiles(ctx, o.diskSocket(sb), liveBindRequest(b), []*os.File{file}); err != nil {
-		if e := o.reconcileLiveDisks(ctx, sb); e != nil {
+		if e := o.reconcileLiveDiskBindings(ctx, sb, entry.Name); e != nil {
 			return e
 		}
 		if len(sb.Import.Disks) == index {

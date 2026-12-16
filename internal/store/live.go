@@ -122,8 +122,13 @@ func scanPublication(row interface{ Scan(...any) error }, plan bool) (LivePublic
 	return p, nil
 }
 
-func (s *Store) LivePublication(ctx context.Context, sid, cid string) (LivePublication, error) {
-	p, err := scanPublication(s.db.QueryRowContext(ctx, `SELECT `+liveColumns+`,plan,digest FROM live_publications p WHERE sandbox_id=? AND checkpoint_id=?`, sid, cid), true)
+// Withdrawal must remain possible even if the plan cannot be loaded.
+func (s *Store) LivePublication(ctx context.Context, sid, cid string, withPlan bool) (LivePublication, error) {
+	columns := liveColumns
+	if withPlan {
+		columns += ",plan,digest"
+	}
+	p, err := scanPublication(s.db.QueryRowContext(ctx, `SELECT `+columns+` FROM live_publications p WHERE sandbox_id=? AND checkpoint_id=?`, sid, cid), withPlan)
 	if errors.Is(err, sql.ErrNoRows) {
 		return LivePublication{SandboxID: sid, CheckpointID: cid}, nil
 	}
@@ -157,6 +162,8 @@ func (s *Store) LiveStates(ctx context.Context, sid string) (map[string]LivePubl
 	return out, rows.Err()
 }
 
+const liveRetainedPair = `EXISTS(SELECT 1 FROM sandbox_checkpoints c JOIN sandboxes s ON s.id=c.sandbox_id WHERE c.sandbox_id=? AND c.checkpoint_id=? AND s.instance_id=? AND s.state<>'deleting' AND c.source_kind=? AND c.source_ref=? AND c.sandbox_ref=?)`
+
 func (s *Store) PublishLive(ctx context.Context, p LivePublication, source types.ResumeSource) error {
 	if len(p.Plan) == 0 || p.InstanceID == "" || p.MaxSessions <= 0 || p.ExportID == "" || p.Generation <= 0 {
 		return ErrLiveStale
@@ -173,7 +180,7 @@ func (s *Store) PublishLive(ctx context.Context, p LivePublication, source types
 	// Reset replaces the current resume source, never this retained
 	// checkpoint. Keep the exact retained pair and parent as the fence.
 	var valid bool
-	err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sandbox_checkpoints c JOIN sandboxes s ON s.id=c.sandbox_id WHERE c.sandbox_id=? AND c.checkpoint_id=? AND s.instance_id=? AND s.state<>'deleting' AND c.source_kind=? AND c.source_ref=? AND c.sandbox_ref=?)`, p.SandboxID, p.CheckpointID, p.InstanceID, source.Kind, source.Ref, source.SandboxRef).Scan(&valid)
+	err = tx.QueryRowContext(ctx, `SELECT `+liveRetainedPair, p.SandboxID, p.CheckpointID, p.InstanceID, source.Kind, source.Ref, source.SandboxRef).Scan(&valid)
 	if err != nil {
 		return err
 	}
@@ -209,9 +216,18 @@ func (s *Store) PublishLive(ctx context.Context, p LivePublication, source types
 	return tx.Commit()
 }
 
-func (s *Store) WithdrawLive(ctx context.Context, sid, cid, instance string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE live_publications SET withdrawn=1,revision=revision+1 WHERE sandbox_id=? AND checkpoint_id=? AND instance_id=? AND withdrawn=0 AND deleting_at=0`, sid, cid, instance)
-	return err
+func (s *Store) WithdrawLive(ctx context.Context, p LivePublication, source types.ResumeSource) error {
+	r, err := s.db.ExecContext(ctx, `UPDATE live_publications SET withdrawn=1,revision=revision+1
+ WHERE export_id=? AND revision=? AND sandbox_id=? AND checkpoint_id=? AND instance_id=? AND withdrawn=0 AND deleting_at=0 AND `+liveRetainedPair,
+		p.ExportID, p.Revision, p.SandboxID, p.CheckpointID, p.InstanceID,
+		p.SandboxID, p.CheckpointID, p.InstanceID, source.Kind, source.Ref, source.SandboxRef)
+	if err != nil {
+		return err
+	}
+	if n, _ := r.RowsAffected(); n != 1 {
+		return ErrLiveStale
+	}
+	return nil
 }
 
 const noActiveLive = `NOT EXISTS(SELECT 1 FROM live_publications lp WHERE lp.sandbox_id=sandboxes.id AND lp.withdrawn=0 AND lp.deleting_at=0 AND (lp.expires_at=0 OR lp.expires_at>CAST(unixepoch('subsec')*1000 AS INTEGER)))`

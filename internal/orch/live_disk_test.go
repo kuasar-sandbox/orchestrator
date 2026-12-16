@@ -3,8 +3,11 @@ package orch
 import (
 	"context"
 	"errors"
+	"github.com/kuasar-sandbox/orchestrator/internal/configresolve"
+	"github.com/kuasar-sandbox/orchestrator/internal/workspace"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 
 	"github.com/google/uuid"
@@ -22,8 +25,9 @@ func TestLiveDiskReconcileWithoutUpstream(t *testing.T) {
 		reply error
 	}{{"accepted", nil}, {"undecided", ctl.ErrDiskPending}, {"absent", ctl.ErrDiskNotFound}} {
 		t.Run(tc.name, func(t *testing.T) {
-			o, sb, _ := runningWorkspaceFixture(t)
+			o, sb, key := runningWorkspaceFixture(t)
 			sb.RunID = "original"
+			sb.WorkspacePlan = append(sb.WorkspacePlan, workspace.Prepared{Name: "data", Mounts: []workspace.Mount{{Path: "/second"}}})
 			root := manifest.NewLiveObjectRef([32]byte{9}).String()
 			src := livesource.Source{Route: livesource.Route{ExportID: uuid.NewString(), Address: "localhost:1"}, DiskName: "old", Refs: []string{root}}
 			size := int64(8192)
@@ -54,7 +58,18 @@ func TestLiveDiskReconcileWithoutUpstream(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { os.RemoveAll(dir) })
-			srv := &ctl.Server{Path: path, DiskBindLiveHandler: func(ctx context.Context, r ctl.BindDiskRequest, f []*os.File) error {
+			var probes, binds atomic.Int32
+			srv := &ctl.Server{Path: path, DiskListHandler: func() (ctl.DiskStateReport, error) {
+				capacity := int64(16 << 20)
+				return ctl.DiskStateReport{Disks: []ctl.DiskState{{Name: "data", State: "unbound", SizeBytes: &capacity}}}, nil
+			}, DiskBindHandler: func(r ctl.BindDiskRequest) error {
+				if r.SlotName != "data" {
+					t.Errorf("unexpected slot %q", r.SlotName)
+				}
+				binds.Add(1)
+				return nil
+			}, DiskBindLiveHandler: func(ctx context.Context, r ctl.BindDiskRequest, f []*os.File) error {
+				probes.Add(1)
 				if len(f) != 0 || !r.ReconcileOnly || r.ExpectedRunID != b.Run || r.AttemptID != b.Attempt || r.SlotName != b.Name || r.Disk.Identity() != scopedLiveDisk(b).Identity() {
 					t.Error("unexpected reconcile")
 				}
@@ -73,6 +88,24 @@ func TestLiveDiskReconcileWithoutUpstream(t *testing.T) {
 					t.Error(e)
 				}
 			}()
+			if tc.reply == ctl.ErrDiskPending {
+				binDir := t.TempDir()
+				if err = os.WriteFile(filepath.Join(binDir, "sandbox-ctl"), []byte("#!/bin/sh\ncat >/dev/null\n"), 0700); err != nil {
+					t.Fatal(err)
+				}
+				o.SetExecutables(configresolve.ExecutablesForNodeCtl(filepath.Join(binDir, "node-ctl")))
+				o.cfg.Sandbox.Boot.WorkspaceDiffTemplate = "mkfs://ext4?size=16MiB"
+				if err = o.AttachWorkspace(ctx, sb.ID, key, "data", []byte("{}")); err != nil {
+					t.Fatal("independent slot", err)
+				}
+				if probes.Load() != 0 || binds.Load() != 1 {
+					t.Fatal("unrelated reconcile", probes.Load(), binds.Load())
+				}
+				sb, err = o.st.Get(ctx, sb.ID)
+				if err != nil || sb.Import == nil || len(sb.Import.Disks) != 1 || sb.Import.Disks[0].Attempt != b.Attempt || !sb.Import.Disks[0].Pending {
+					t.Fatal("other pending bind lost", err)
+				}
+			}
 			err = o.reconcileLiveDisks(ctx, sb)
 			if tc.reply == ctl.ErrDiskPending {
 				if !errors.Is(err, api.ErrWorkspaceUnavailable) {

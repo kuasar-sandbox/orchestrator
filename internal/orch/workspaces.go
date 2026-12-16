@@ -129,7 +129,7 @@ func (o *Orchestrator) AttachWorkspace(ctx context.Context, id, apiKey, name str
 		return api.ErrWorkspaceConflict
 	}
 
-	if err := o.reconcileLiveDisks(ctx, sb); err != nil {
+	if err := o.reconcileLiveDiskBindings(ctx, sb, name); err != nil {
 		return err
 	}
 	var live *livesource.Source
