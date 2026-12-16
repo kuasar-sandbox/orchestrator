@@ -83,18 +83,33 @@ func resetLiveStorage(ctx context.Context, req Request, key string) (out Result,
 }
 
 // Reset has fenced the old run. Its recovered E is now the authority for
-// whether a lost hot-bind reply actually published a medium. Recover the
-// same private source identity that the runner pinned in SlotBinding.
+// both initial choices and hot binds. Recover the same private source
+// identity that the runner pinned in SlotBinding.
 func (a *workspaceArchive) resetLiveBind(ctx context.Context, req *ctl.BindDiskRequest) (ctl.DiskState, error) {
 	var result ctl.DiskState
-	if req == nil || !req.ReconcileOnly || req.ValidateLive(0) != nil || req.Disk.Size == nil || len(req.LiveFrom) != 1 {
+	if req == nil || req.SlotName == "" || req.Disk.Size == nil || !req.IsLive() {
+		return result, ErrSelection
+	}
+	if req.ReconcileOnly {
+		if req.ValidateLive(0) != nil || len(req.LiveFrom) != 1 {
+			return result, ErrSelection
+		}
+	} else if req.AttemptID != "" || req.ExpectedRunID != "" || len(req.LiveFrom) != 0 {
 		return result, ErrSelection
 	}
 	for _, d := range a.config.Boot.Disks {
-		if d.Name != req.SlotName || d.Slot == nil {
+		if d.Name != req.SlotName {
 			continue
 		}
 		result.Name = d.Name
+		if d.Slot == nil {
+			// Inline Create disks are already part of the boot layout.
+			if req.ReconcileOnly {
+				return result, artifact.ErrDiskLayout
+			}
+			result.State = "ready"
+			return result, nil
+		}
 		if d.Unbound() {
 			result.State = "unbound"
 			return result, nil
@@ -102,15 +117,21 @@ func (a *workspaceArchive) resetLiveBind(ctx context.Context, req *ctl.BindDiskR
 		if d.Binding.SizeBytes != *req.Disk.Size {
 			return result, artifact.ErrDiskLayout
 		}
-		owner, err := a.base.OpenLiveCheckpoint(ctx, filepath.Join(a.dir, ".live", "binds", req.AttemptID))
-		if err != nil {
-			return result, err
+		// Create staged its aliases at the checkpoint root. Only hot
+		// attempts use a separate owner in the attempt directory.
+		access := a.storage
+		if req.ReconcileOnly {
+			owner, err := a.base.OpenLiveCheckpoint(ctx, filepath.Join(a.dir, ".live", "binds", req.AttemptID))
+			if err != nil {
+				return result, err
+			}
+			defer owner.Close()
+			if _, ok := owner.BindingID(req.LiveFrom[0].Source); !ok {
+				return result, artifact.ErrDiskLayout
+			}
+			access = a.base.WithLiveOwner(owner)
 		}
-		defer owner.Close()
-		if _, ok := owner.BindingID(req.LiveFrom[0].Source); !ok {
-			return result, artifact.ErrDiskLayout
-		}
-		access := a.base.WithLiveOwner(owner)
+		var err error
 		disk := req.Disk
 		disk.BaseFromRefs = slices.Clone(disk.BaseFromRefs)
 		if disk.Base, err = access.ScopeLiveRef(disk.Base); err != nil {

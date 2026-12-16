@@ -55,8 +55,6 @@ type launchAttempt struct {
 	// successes so the two paths never race duplicate Stop/Detach operations.
 	cleanupMu sync.Mutex
 	cleanup   *launchCleanupProgress
-	// Written and consumed only by the launch worker.
-	liveCreate *liveCreateReceivers
 
 	finishOnce sync.Once
 }

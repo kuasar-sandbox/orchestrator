@@ -17,6 +17,14 @@ type ImportState struct {
 	Cold                        bool
 	Status                      []workspace.FrozenStatus
 	Disks                       []LiveDiskBinding
+	Create                      *LiveCreateReceivers `json:",omitempty"`
+}
+
+// LiveCreateReceivers is an immutable pre-handoff snapshot, scoped to this
+// encrypted starting row and the precise checkpoint directory incarnation.
+type LiveCreateReceivers struct {
+	Device, Inode uint64
+	Aliases       map[string]bool
 }
 
 type LiveDiskBinding struct {

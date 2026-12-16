@@ -2,9 +2,11 @@ package orch
 
 import (
 	"context"
-	"github.com/kuasar-sandbox/orchestrator/internal/api"
-	"github.com/kuasar-sandbox/orchestrator/internal/types"
 	"reflect"
+
+	"github.com/kuasar-sandbox/orchestrator/internal/api"
+	"github.com/kuasar-sandbox/orchestrator/internal/livesource"
+	"github.com/kuasar-sandbox/orchestrator/internal/types"
 )
 
 // Both credentials have already been authenticated. Compare the unprojected
@@ -18,19 +20,37 @@ func (o *Orchestrator) refreshImport(ctx context.Context, old, next *types.Sandb
 		return nil, api.ErrAlreadyExists
 	}
 	r, t := *a.Root, *b.Root
-	r.Address = t.Address
-	if r.ExpiresAt != 0 && (t.ExpiresAt == 0 || t.ExpiresAt > r.ExpiresAt) {
-		r.ExpiresAt = t.ExpiresAt
+	// A replay with a shorter lifetime cannot redirect the longer lease.
+	if t.ExpiresAt == 0 || r.ExpiresAt != 0 && t.ExpiresAt >= r.ExpiresAt {
+		r.Address, r.ExpiresAt = t.Address, t.ExpiresAt
 	}
-	t.ExpiresAt = r.ExpiresAt
+	t.Address, t.ExpiresAt = r.Address, r.ExpiresAt
 	if !reflect.DeepEqual(r, t) {
 		return nil, api.ErrAlreadyExists
 	}
-	if reflect.DeepEqual(r, *a.Root) {
+	// Preserve the frozen template kind and runtime. Only the locator of
+	// this same Live publication follows an explicitly renewed route.
+	id := old.TemplateID
+	tmpl, err := types.ParseTemplateID(id)
+	if err != nil {
+		return nil, api.ErrAlreadyExists
+	}
+	if tmpl.Live() {
+		prior, rt, err := livesource.ParseLocator(tmpl.Ref, tmpl.Kind == types.KindSnp)
+		if err != nil || prior.ExportID != r.ExportID {
+			return nil, api.ErrAlreadyExists
+		}
+		id, err = liveTemplateID(old.Profile, r.Route, rt)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if id == old.TemplateID && reflect.DeepEqual(r, *a.Root) {
 		return old, nil
 	}
-	a.Root = &r
-	if err := o.st.SaveImport(ctx, old); err != nil {
+	old = cloneSandbox(old)
+	old.Import.Root = &r
+	if err := o.st.RefreshImport(ctx, old, id); err != nil {
 		return nil, err
 	}
 	o.cache(old)

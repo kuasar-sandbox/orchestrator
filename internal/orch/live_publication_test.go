@@ -212,7 +212,7 @@ func TestManagedLiveSystemd(t *testing.T) {
 	}
 	token = prior
 	bTarget = load()
-	if bTarget.Import.Root.ExpiresAt != renewed.Import.Root.ExpiresAt {
+	if bTarget.TemplateID != sb.TemplateID || bTarget.Import.Root.ExpiresAt != renewed.Import.Root.ExpiresAt {
 		t.Fatal("old token shortened renewal")
 	}
 	unrelated := cloneSandbox(bTarget)
@@ -319,6 +319,17 @@ func TestManagedLiveSystemd(t *testing.T) {
 	// Use real private receiver metadata with a recovered E. Neither
 	// reconciliation nor a conflicting identity may dial the publisher.
 	testLiveResetSlots(t, receiver, fresh, binding, portable, data)
+	initial, err := newLiveDisk("reserved", d, *origin, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	staged := cloneSandbox(fresh)
+	staged.Import.Disks = []types.LiveDiskBinding{initial}
+	if err = receiver.receiveLive(ctx, staged, tmpl); err != nil {
+		t.Fatal("initial choice receive", err)
+	}
+	waitReleased()
+	testLiveResetSlots(t, receiver, staged, initial, portable, data)
 	req := livewire.Request{Authority: route.Address, ExportID: route.ExportID, View: "workspace", Disk: "work"}
 	conn, rawView, err := livewire.Dial(ctx, req, sb.APISecret)
 	if err != nil {
@@ -644,7 +655,11 @@ func testLiveResetSlots(t *testing.T, o *Orchestrator, sb *types.Sandbox, bindin
 		t.Fatal(err)
 	}
 	defer st.Close()
-	owner, err := st.OpenLiveCheckpoint(ctx, filepath.Join(dir, ".live", "binds", binding.Attempt))
+	receiver := dir
+	if binding.Attempt != "" {
+		receiver = filepath.Join(dir, ".live", "binds", binding.Attempt)
+	}
+	owner, err := st.OpenLiveCheckpoint(ctx, receiver)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -659,14 +674,22 @@ func testLiveResetSlots(t *testing.T, o *Orchestrator, sb *types.Sandbox, bindin
 	}
 	r.Source = "b" + id
 	pinned.Base = r.String()
+	saved := cfg.Boot.Disks[1]
+	defer func() { cfg.Boot.Disks[1] = saved }()
+	kind := "hot"
+	if binding.Attempt == "" {
+		kind = "initial"
+	}
 	for _, state := range []string{"empty", "committed", "conflict"} {
-		t.Run("reset-"+state, func(t *testing.T) {
+		t.Run("reset-"+kind+"-"+state, func(t *testing.T) {
 			old := cloneSandbox(sb)
 			old.DeadRunID = binding.Run
 			intent := binding
-			intent.Pending = true
+			intent.Pending = binding.Attempt != ""
+			old.Import.EverRan = intent.Pending
 			old.Import.Disks = []types.LiveDiskBinding{intent}
 			slot := &cfg.Boot.Disks[1]
+			*slot = saved
 			if state != "empty" {
 				slot.PureBlock, slot.Base = true, pinned.Base
 				slot.Binding = &rtconfig.SlotBinding{ID: "medium", SizeBytes: *pinned.Size, SourceID: pinned.Identity()}
@@ -703,10 +726,49 @@ func testLiveResetSlots(t *testing.T, o *Orchestrator, sb *types.Sandbox, bindin
 					t.Fatal("lost reply", err)
 				}
 			case "conflict":
-				if !errors.Is(err, api.ErrWorkspaceConflict) || len(got) != 1 || !got[0].Pending {
+				if !errors.Is(err, api.ErrWorkspaceConflict) || len(got) != 1 || got[0].Pending != intent.Pending {
 					t.Fatal("unexpected medium", err)
 				}
 			}
 		})
+	}
+}
+
+func TestLiveTemplateRefreshDurable(t *testing.T) {
+	dir := t.TempDir()
+	o := migrationOrchestrator(t, dir, []byte("runtime"))
+	ctx := t.Context()
+	old := migrationSandbox(t, dir, "live-renew", strings.Repeat("6", 64), "manifest://"+strings.Repeat("b", 64))
+	route := livesource.Route{Address: "127.0.0.1:8000", ExportID: "50000000-0000-4000-8000-000000000000", ExpiresAt: 10}
+	rt := manifest.RuntimeIdentity{Basename: "runtime.erofs", Digest: strings.Repeat("a", 64)}
+	id, err := liveTemplateID(old.Profile, route, rt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old.TemplateID = id
+	old.Import = &types.ImportState{Imported: true, Original: old.ResumeSource, Root: &livesource.Source{Route: route}}
+	if err := o.st.Put(ctx, old); err != nil {
+		t.Fatal(err)
+	}
+	next := cloneSandbox(old)
+	next.Import.Root.Address = "127.0.0.1:8001"
+	next.Import.Root.ExpiresAt = 20
+	want, err := liveTemplateID(old.Profile, next.Import.Root.Route, rt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	current, err := o.refreshImport(ctx, old, next)
+	if err != nil || current.TemplateID != want || old.TemplateID != id || old.Import.Root.ExpiresAt != 10 {
+		t.Fatal("extend frozen snapshot locator", err)
+	}
+	if err := o.st.RefreshImport(ctx, old, id); err == nil {
+		t.Fatal("stale revision overwrote renewal")
+	}
+	if _, err = o.refreshImport(ctx, current, old); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := o.st.Get(ctx, old.ID)
+	if err != nil || stored.TemplateID != want || stored.Import.Root.Route != next.Import.Root.Route {
+		t.Fatal("route and locator diverged after replay", err)
 	}
 }

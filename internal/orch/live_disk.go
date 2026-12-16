@@ -95,18 +95,25 @@ func (o *Orchestrator) reconcileResetLiveDisks(ctx context.Context, sb *types.Sa
 	}
 	for i := len(sb.Import.Disks) - 1; i >= 0; i-- {
 		disk := sb.Import.Disks[i]
-		if !disk.Pending {
+		// At first Create the receiver is staged before the VM starts.
+		// A saved empty slot still needs a subsequent BindDisk. If the
+		// launch died between binds, only the recovered E knows which won.
+		initial := !sb.Import.EverRan && disk.Attempt == "" && disk.Run == "" && !disk.Pending
+		if !initial && !disk.Pending {
 			continue
 		}
-		if disk.Run == "" || disk.Run != sb.DeadRunID {
+		if disk.Pending && (disk.Run == "" || disk.Run != sb.DeadRunID) {
 			return api.ErrWorkspaceConflict
 		}
 		dir, err := o.ownedLocalArtifactDir(sb, source)
 		if err != nil {
 			return err
 		}
-		bind := liveBindRequest(disk)
-		bind.ReconcileOnly = true
+		bind := ctl.BindDiskRequest{SlotName: disk.Name, Disk: scopedLiveDisk(disk)}
+		if disk.Pending {
+			bind = liveBindRequest(disk)
+			bind.ReconcileOnly = true
+		}
 		result, err := o.callWorkspaceStorage(ctx, sb.ManifestKey, workspacedisk.Request{
 			Operation: "reset-live-bind", SourceDir: dir, Source: checkpointFile(source.Ref),
 			ManifestConfig: o.cfg.ManifestConfig, ResetBind: &bind,
@@ -119,6 +126,14 @@ func (o *Orchestrator) reconcileResetLiveDisks(ctx context.Context, sb *types.Sa
 		}
 		switch result.States[0].State {
 		case "unbound":
+			if initial {
+				for j := range sb.WorkspacePlan {
+					p := &sb.WorkspacePlan[j]
+					if p.Name == disk.Name {
+						p.Disk, p.RefLocations, p.AuthorizeLayers = nil, nil, false
+					}
+				}
+			}
 			sb.Import.Disks = slices.Delete(sb.Import.Disks, i, i+1)
 		case "ready":
 			sb.Import.Disks[i].Pending = false

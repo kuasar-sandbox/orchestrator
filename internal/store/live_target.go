@@ -33,6 +33,19 @@ func decodePlan(plain []byte, sb *types.Sandbox) error {
 // SaveImport performs a compare-and-set on the particular run and dependency
 // revision. No stale callback can replace a newer disk or launch choice.
 func (s *Store) SaveImport(ctx context.Context, sb *types.Sandbox) error {
+	return s.saveImport(ctx, sb, nil)
+}
+
+// RefreshImport replaces the public template locator in the same guarded
+// write as its encrypted route. Ordinary updates never rewrite provenance.
+func (s *Store) RefreshImport(ctx context.Context, sb *types.Sandbox, templateID string) error {
+	if sb.State != types.StatePaused || templateID == "" {
+		return ErrLiveStale
+	}
+	return s.saveImport(ctx, sb, &templateID)
+}
+
+func (s *Store) saveImport(ctx context.Context, sb *types.Sandbox, templateID *string) error {
 	if sb.Import == nil {
 		return ErrLiveStale
 	}
@@ -66,7 +79,7 @@ func (s *Store) SaveImport(ctx context.Context, sb *types.Sandbox) error {
 	if err != nil {
 		return err
 	}
-	r, err := tx.ExecContext(ctx, `UPDATE sandboxes SET workspace_plan_enc=? WHERE id=? AND instance_id=? AND state=? AND run_id=? AND workspace_plan_enc=?`, encrypted, sb.ID, sb.InstanceID, sb.State, sb.RunID, before)
+	r, err := tx.ExecContext(ctx, `UPDATE sandboxes SET workspace_plan_enc=?,template_id=COALESCE(?,template_id) WHERE id=? AND instance_id=? AND state=? AND run_id=? AND workspace_plan_enc=? AND (? IS NULL OR template_id=?)`, encrypted, templateID, sb.ID, sb.InstanceID, sb.State, sb.RunID, before, templateID, sb.TemplateID)
 	if err != nil {
 		return err
 	}
@@ -75,6 +88,9 @@ func (s *Store) SaveImport(ctx context.Context, sb *types.Sandbox) error {
 	}
 	if err = tx.Commit(); err == nil {
 		sb.Import = &next
+		if templateID != nil {
+			sb.TemplateID = *templateID
+		}
 	}
 	return err
 }

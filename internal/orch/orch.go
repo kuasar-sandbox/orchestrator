@@ -594,14 +594,11 @@ func (o *Orchestrator) launchSandbox(ctx context.Context, attempt *launchAttempt
 		return launchFailed("prepare", errors.New("orch: launch resources were not preflighted"))
 	}
 	if sb.Import.HasLive() {
+		receive := o.receiveLive
 		if attempt.Kind() == launchCreate && sb.ResumeSource.Empty() && !sb.Import.EverRan {
-			receivers, err := trackLiveCreate(sb)
-			if err != nil {
-				return launchFailed("live_source", err)
-			}
-			attempt.liveCreate = receivers
+			receive = o.receiveLiveCreate
 		}
-		if err := o.receiveLive(ctx, sb, tmpl); err != nil {
+		if err := receive(ctx, sb, tmpl); err != nil {
 			return launchFailed("live_source", err)
 		}
 		preparation.Source = sandboxcfg.SourceForLaunch(sb, tmpl)
@@ -776,7 +773,7 @@ func (o *Orchestrator) launchSandbox(ctx context.Context, attempt *launchAttempt
 	if err := launchCtx.Err(); err != nil {
 		return launchFailed("commit", err)
 	}
-	changed, err = o.st.CommitStartingRunning(launchCtx, sb.ID, sb.RunID)
+	changed, err = o.st.CommitImageRunning(launchCtx, sb)
 	if err != nil {
 		return launchFailed("commit", fmt.Errorf("orch: commit launch %s: %w", sb.ID, err))
 	}
@@ -793,6 +790,7 @@ func (o *Orchestrator) launchSandbox(ctx context.Context, attempt *launchAttempt
 	// must never replace the authoritative cached record after acceptance.
 	running := o.mutateCached(sb.ID, func(cached *types.Sandbox) {
 		cached.State = types.StateRunning
+		cached.Import = cloneSandbox(sb).Import
 		cached.PauseReason, cached.ResourceObligation = "", false
 		cached.PressureVersion++
 		cached.RunningSinceUnixNano = time.Now().UnixNano()
@@ -1011,8 +1009,8 @@ func (o *Orchestrator) stepLaunchCleanup(ctx context.Context, attempt *launchAtt
 	if err := attempt.cleanup.step(ctx, o, sb, includeLocal); err != nil {
 		return err
 	}
-	if includeLocal && attempt.liveCreate != nil && attempt.cleanup.runID == "" {
-		return attempt.liveCreate.rollback(ctx)
+	if includeLocal && attempt.cleanup.runID == "" {
+		return o.rollbackLiveCreate(ctx, sb)
 	}
 	return nil
 }
@@ -3087,6 +3085,9 @@ func (o *Orchestrator) ReconcileSandboxes(ctx context.Context) error {
 			o.queueRecoveredResume(recovered)
 			o.observeSandboxUpsert(recovered)
 			continue
+		}
+		if err := o.rollbackLiveCreate(ctx, sb); err != nil {
+			return fmt.Errorf("reconcile: retire interrupted Live create %s: %w", sb.ID, err)
 		}
 		changed, err := o.st.RollbackStartingDead(ctx, sb)
 		if err != nil {

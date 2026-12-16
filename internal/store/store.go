@@ -1136,16 +1136,42 @@ func (s *Store) ResetStartingOwnershipForRecovery(ctx context.Context, id, expec
 // CommitStartingRunning commits a successfully initialized sandbox only while
 // the exact runner bound by the assignment callback still owns it.
 func (s *Store) CommitStartingRunning(ctx context.Context, id, runID string) (bool, error) {
+	return s.commitStartingRunning(ctx, id, runID, nil)
+}
+
+// CommitImageRunning clears the pre-run receiver snapshot and accepts the
+// IMG disk dependencies in the same write as the exact runner transition.
+func (s *Store) CommitImageRunning(ctx context.Context, sb *types.Sandbox) (bool, error) {
+	if sb.Import == nil || sb.Import.Create == nil {
+		return s.CommitStartingRunning(ctx, sb.ID, sb.RunID)
+	}
+	next := *sb.Import
+	next.Create, next.EverRan = nil, true
+	next.Revision++
+	candidate := *sb
+	candidate.Import = &next
+	plan, err := s.encryptWorkspacePlan(&candidate)
+	if err != nil {
+		return false, err
+	}
+	ok, err := s.commitStartingRunning(ctx, sb.ID, sb.RunID, plan)
+	if ok && err == nil {
+		sb.Import = &next
+	}
+	return ok, err
+}
+
+func (s *Store) commitStartingRunning(ctx context.Context, id, runID string, plan any) (bool, error) {
 	if runID == "" {
 		return false, fmt.Errorf("store: commit starting running sandbox %s: empty run id", id)
 	}
 	result, err := s.db.ExecContext(ctx, `
-		UPDATE sandboxes SET state=?, launch_mode='', pause_reason='', resource_obligation=0, pressure_version=pressure_version+1, pressure_since_ns=0, running_since_ns=?
+		UPDATE sandboxes SET state=?, launch_mode='', pause_reason='', resource_obligation=0, pressure_version=pressure_version+1, pressure_since_ns=0, running_since_ns=?,workspace_plan_enc=COALESCE(?,workspace_plan_enc)
 		 WHERE id=? AND state=? AND run_id=? AND sandbox_result_run_id=''
 		   AND ((launch_mode='image' AND resume_source_kind='' AND resume_source_ref='' AND resume_sandbox_ref='') OR
 		        (resume_source_ref<>'' AND ((resume_source_kind='snapshot' AND resume_sandbox_ref<>'') OR
 		                                   (resume_source_kind='sandbox' AND resume_sandbox_ref=''))))`,
-		string(types.StateRunning), time.Now().UnixNano(), id, string(types.StateStarting), runID)
+		string(types.StateRunning), time.Now().UnixNano(), plan, id, string(types.StateStarting), runID)
 	if err != nil {
 		return false, fmt.Errorf("store: commit starting running sandbox %s: %w", id, err)
 	}
@@ -1191,6 +1217,7 @@ func (s *Store) CommitPreparedRunning(ctx context.Context, expected *types.Sandb
 		if expected.LiveSandboxOnly() {
 			next.Cold = true
 		}
+		next.Create = nil
 		next.EverRan = true
 		next.Revision++
 		candidate.Import = &next

@@ -613,6 +613,13 @@ def live_handoff():
                                {"token": issued, "sandboxID": "hop-" + os.urandom(10).hex()})["sandboxID"]
                 live.add(hop)
                 assert tid != template and request("GET", f"/sandboxes/{hop}")["templateID"] == tid
+                renewed = request("POST", endpoint, {**view, "ttl": "15m"})["result"]
+                extended = request("POST", endpoint, {**view, "toTemplate": True})["result"]
+                assert extended != tid
+                for token in (renewed, issued):
+                    again = request("POST", "/sandboxes/import", {"token": token, "sandboxID": hop})
+                    assert again["sandboxID"] == hop
+                    assert request("GET", f"/sandboxes/{hop}")["templateID"] == extended
                 delete(hop)
             finally:
                 request("DELETE", f"/sandboxes/{child}/checkpoints/{cid}/live", status=204)
