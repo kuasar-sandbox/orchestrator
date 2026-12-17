@@ -550,7 +550,9 @@ checkpoint 始终归属于 sandbox，父对象删除时一并删除，不建立�
 既有 checkpoint schema 仍拒绝缺少 `max_checkpoints` 的数据库；本次 Reset 元数据采用 additive
 升级，已有对象默认 autoReset=false（[状态存储(sqlite)](node_zh.md#sqlite-state)）。
 
-`checkpoint.mode` 只接受 `local|bundle`。节点在冷启动和 restore 时传 `run --enable-checkpoint --checkpoint-mode <local|bundle>`，由运行实例固定新内存转储的格式。checkpoint create 不再传 mode；磁盘 checkpoint 创建只固定版本，不生成 payload：
+冷启动和恢复使用 `run --enable-checkpoint`。节点启动实例、创建 checkpoint 和前置接收 Live 时均不传交付格式。
+新 E/S 描述和自动接收的 Live 文件使用 local tarstream，加密遵循 `crypto.local`。
+已有的有效 provider 或已完成的 Bundle 仍可复用。磁盘 checkpoint 创建只固定版本。
 
 ```text
 CaptureSnapshot:
@@ -566,7 +568,7 @@ CaptureSandbox:
 
 checkpoint create 返回生产者的实际身份：`--snapshot=true --json` 返回
 `{checkpointId,snapshotRef,sandboxRef,removedRefs}`, `--snapshot=false --json` 返回
-`{checkpointId,sandboxRef,removedRefs}`. 节点核对返回的 ID 与请求 UUID 一致。capture 的差集为 `[]`. Snapshot Bundle 在同一物理文件
+`{checkpointId,sandboxRef,removedRefs}`. 节点核对返回的 ID 与请求 UUID 一致。capture 的差集为 `[]`. 旧版 Snapshot Bundle 可在同一物理文件
 中携带 S 和 E 两个 selector. 本地引用保留身份限定符, 只公开 basename; checkpoint
 目录由 owner 派生，属于执行上下文。 适配器先验证完整
 结构化结果, 再原子提交 pausing→paused; Snapshot 保存实际 S/E 对, E-only capture
@@ -602,7 +604,7 @@ BaseDir/checkpoint 保留。受管理捕获即使丢失命令响应，也按已�
 
 每次实际命名捕获都生成新的 UUID v7，根盘和全部可写数据盘共用该 ID。
 UUID 生成失败时尚不启动捕获命令；没有再次捕获的重复请求不创建新版本。
-`checkpoint.mode` 在启动时选择小型 E/S 载体，在发布时选择新物化 payload 的载体；已有文件载体直接继承。新命名内存 checkpoint 使用共享累计 DIFF，接受并忽略 merge_ref=false；drop_caches 保留原语义。E 在 `checkpoint.json` 中记录固定磁盘版本，本次捕获不复制普通磁盘 payload。
+`checkpoint.mode` 为交付时新生成的文件选择格式，已有 payload 继承实际载体。新命名内存 checkpoint 使用共享累计 DIFF，接受并忽略 merge_ref=false，drop_caches 保留原语义。E 在 `checkpoint.json` 中记录固定磁盘版本，本次捕获不复制普通磁盘 payload。
 
 所有托管 Pause/Capture 都调用 `sandbox-ctl checkpoint create`；memory 选择 `--snapshot=true|false`。请求的 `Checkpoint` 只控制长期版本登记。没有退出码 78 的普通捕获重试或旧二进制协商；必须成套部署匹配的 SDK、sandbox-ctl 与 node-ctl。运行中的 owner、Builder 和 holder 通过既有退役/恢复流程交接，不因替换可执行文件就视为完成。
 
@@ -1267,7 +1269,7 @@ Pause 与 Build 的 checkpoint 输入仍只接受 `merge_ref`/`drop_caches`；�
 | `sandbox.network.hostname` | `sandbox` | guest 主机名:sethostname + `/etc/hosts` 条目([guest profile:envd 与工具链](node_zh.md#guest-runtime)) |
 | `sandbox.network.dns` | `[169.254.169.253]` | 注入 guest `/etc/resolv.conf` 的 nameserver;该地址需部署侧路由到真实 DNS |
 | `sandbox.network.e2b` / `.bare` | `169.254.0.21/30`+`169.254.0.22` / `169.254.1.1/31`+`169.254.1.0` | 按 profile 的 guest 内 `{inner_ip, nexthop}`:每 profile 复用同一对,沙箱唯一身份是 floatingip;e2b 的 /30 + 网关让 envd 端口转发可用 |
-| `checkpoint.mode` | `local` | 新 payload 的文件载体：`local` 为 tarstream，`bundle` 为 Manifest Bundle。新内存转储在实例启动时固定；新磁盘 checkpoint payload 在发布物化时选择。复制或仅改引用继承实际载体，E/S 独立；不改变 Store 或 ImageClass 策略。 |
+| `checkpoint.mode` | `local` | 整机与 Workspace 发布、Builder 普通模板快照生成新文件时的格式。`local` 使用 tarstream，`bundle` 使用 Manifest Bundle。E 和 S 分别继承已有载体。Store 和 ImageClass 策略保持不变。 |
 | `checkpoint.merge_ref` / `.drop_caches` | 未设置 | 托管内存 Pause 通过 `sandbox-ctl checkpoint create --snapshot=true` 传递显式 true/false；省略或 YAML `null` 时沿用 sandboxer 默认值。仅磁盘的 Pause 使用 `--snapshot=false`，不传内存策略。 |
 | `checkpoint.remote.ref_location_parent` | 空 | 可选 absolute hostless `file://` URI；Builder checkpoint 类 graph、`export-sandbox` 和 workspace export 的 named-location parent，也用于解析 located Build image Bundle 及 workspace 层；不改变 Pause capture mode |
 | `checkpoint.remote.manifest` | `false` | `false`：Build image 类进入 Manifest store；`true`：image 类不写 Manifest store，而以 single-root Manifest Bundle 物化到上述 named location，且 parent 必填。它不改变 `checkpoint.mode` 或 checkpoint 类 policy（[按目标执行与发布](node-build_zh.md#execution-and-publication)） |

@@ -21,7 +21,7 @@ PY_BODY
 EXEC_TOKEN="$(issue_exec_session "$SID" "$AK")"
 exec_through_connect "$SID" "$EXEC_TOKEN" "READY_$RANDOM"
 wait_sandbox_state "$SID" running 1200 || fail "sandbox did not reach running"
-assert_run_option_value "$CHECKPOINT_COLD_RUN" "$SID" --checkpoint-mode local || fail "cold run checkpoint mode"
+assert_checkpoint_run "$CHECKPOINT_COLD_RUN" "$SID" || fail "cold run checkpoint arguments"
 MARK="STATE_$RANDOM"
 . "$SCRIPT_DIR/guest_service.sh"
 start_freeze_service
@@ -289,7 +289,7 @@ wait_sandbox_state "$SID" missing 120 || fail "KMT sandbox delete finalizer reta
 unset KMT_EXEC_TOKEN
 SID_UNSET="$SID"
 
-# ---- bundle Pause -> local restore -> exact Store promotion ---------------
+# ---- local Pause -> local restore -> Bundle and Store delivery ---------------
 stop_orchestrator
 write_orchestrator_config unset controller bundle
 cat >> "$WORK/config.yaml" <<'EOF'
@@ -307,7 +307,7 @@ ENVD_SOCK="$EXECUTE_RUN_ROOT/sandboxes/$SID/envd.sock"
 EXEC_TOKEN="$(issue_exec_session "$SID" "$AK")" || fail "issue bundle sandbox exec capability"
 exec_through_connect "$SID" "$EXEC_TOKEN" "BUNDLE_START_$RANDOM"
 wait_sandbox_state "$SID" running 20 || fail "bundle sandbox did not reach running"
-assert_run_option_value "$BUNDLE_COLD_RUN" "$SID" --checkpoint-mode bundle || fail "bundle cold run checkpoint mode"
+assert_checkpoint_run "$BUNDLE_COLD_RUN" "$SID" || fail "bundle cold run checkpoint arguments"
 BUNDLE_PERSIST="BUNDLE_PERSIST_$RANDOM"
 python3 "$WORK/envd_exec.py" "$ENVD_SOCK" "$ENVD_TOKEN" \
     "echo $BUNDLE_PERSIST > /home/user/bundle-persist.txt" >"$WORK/bundle-write.out" 2>&1 || true
@@ -323,21 +323,21 @@ assert_snapshot_argv "$BUNDLE_CALL" \
 BUNDLE_LOCAL="$CHECKPOINT_ROOT/$SID/checkpoint/$SID.snapshot"
 [ -L "$BUNDLE_LOCAL" ] || fail "bundle Pause did not retain $BUNDLE_LOCAL symlink"
 BUNDLE_TARGET=$(readlink -f "$BUNDLE_LOCAL")
-case "$BUNDLE_TARGET" in *.bundle) ;; *) fail "bundle symlink target is not .bundle: $BUNDLE_TARGET" ;; esac
-BUNDLE_A_KEY=$(basename "$BUNDLE_TARGET" .bundle)
+case "$BUNDLE_TARGET" in *.snapshot) ;; *) fail "expected local S descriptor: $BUNDLE_TARGET" ;; esac
+BUNDLE_A_KEY=$(basename "$BUNDLE_TARGET" .snapshot)
 BUNDLE_A_PAIR=$(checkpoint_pair "$SID" snapshot "$BUNDLE_LOCAL") || fail "invalid Bundle A capture pair"
 MANIFEST_KEY="$MK" "$BIN/sandbox-ctl" info --json --manifest-config "$WORK/manifest.yaml" \
     "$BUNDLE_LOCAL" >"$WORK/bundle-local.json" \
-    || fail "local Manifest Bundle is unreadable"
+    || fail "local checkpoint is unreadable"
 
 BUNDLE_RESTORE_RUN=$(run_argv_count)
 exec_through_connect "$SID" "$EXEC_TOKEN" "BUNDLE_RESTORE_$RANDOM"
-wait_sandbox_state "$SID" running 20 || fail "local Manifest Bundle did not restore"
-assert_run_option_value "$BUNDLE_RESTORE_RUN" "$SID" --checkpoint-mode bundle || fail "bundle restore checkpoint mode"
+wait_sandbox_state "$SID" running 20 || fail "local checkpoint did not restore"
+assert_checkpoint_run "$BUNDLE_RESTORE_RUN" "$SID" || fail "bundle restore checkpoint arguments"
 python3 "$WORK/envd_exec.py" "$ENVD_SOCK" "$ENVD_TOKEN" \
     "cat /home/user/bundle-persist.txt" >"$WORK/bundle-read.out" 2>&1 || true
 grep -q "$BUNDLE_PERSIST" "$WORK/bundle-read.out" \
-    || { sed 's/^/  guest| /' "$WORK/bundle-read.out"; fail "local Manifest Bundle restore lost guest state"; }
+    || { sed 's/^/  guest| /' "$WORK/bundle-read.out"; fail "local checkpoint restore lost guest state"; }
 
 BUNDLE_B_CALL=$(snapshot_argv_count)
 code=$(req POST "/sandboxes/$SID/pause" "$AK" '{}')
@@ -346,21 +346,24 @@ assert_snapshot_argv "$BUNDLE_B_CALL" \
     checkpoint create --json --path-id "$SID" --run-root "$EXECUTE_RUN_ROOT/sandboxes" --snapshot=true \
     || fail "bundle B Pause capture arguments changed"
 BUNDLE_B_TARGET=$(readlink -f "$BUNDLE_LOCAL")
-BUNDLE_B_KEY=$(basename "$BUNDLE_B_TARGET" .bundle)
-[[ "$BUNDLE_B_TARGET" == *.bundle && "$BUNDLE_B_KEY" =~ ^[0-9a-f]{64}$ ]] \
-    || fail "bundle B target does not encode its root ManifestKey: $BUNDLE_B_TARGET"
+BUNDLE_B_KEY=$(basename "$BUNDLE_B_TARGET" .snapshot)
+[[ "$BUNDLE_B_TARGET" == *.snapshot && "$BUNDLE_B_KEY" =~ ^[0-9a-f]{64}$ ]] \
+    || fail "bundle B target must be a local descriptor: $BUNDLE_B_TARGET"
 MANIFEST_KEY="$MK" "$BIN/sandbox-ctl" info --json --manifest-config "$WORK/manifest.yaml" \
     "$BUNDLE_B_TARGET" >"$WORK/bundle-b.json" || fail "bundle B snapshot.cfg is unreadable"
 BUNDLE_B_PAIR=$(checkpoint_pair "$SID" snapshot "$BUNDLE_LOCAL") || fail "invalid Bundle B capture pair"
-# Bundle capture also creates cumulative memory. Its public snapshot.cfg
+# The local checkpoint records cumulative memory. Its public snapshot.cfg
 # retains only the external suffix, and B can retire the obsolete A carriers.
 python3 - "$WORK/bundle-b.json" "$WORK/bundle-local.json" "$BUNDLE_A_PAIR" "$BUNDLE_B_PAIR" "$BUNDLE_B_KEY" <<'PY_BUNDLE_LOCAL_B' \
-    || fail "local Bundle B changed its external suffix or capture identity"
+    || fail "local checkpoint B changed its external suffix or capture identity"
 import json, sys
 current, first = (json.load(open(path)) for path in sys.argv[1:3])
 assert (current.get("FromRefs") or []) == (first.get("FromRefs") or []), (current, first)
 before, after = (json.loads(raw) for raw in sys.argv[3:5])
-assert after[2].split("@runtime:", 1)[0] == "file://" + sys.argv[5] + ".bundle@manifest:" + sys.argv[5], after
+assert after[2].split("@runtime:", 1)[0] in {
+    f"file://{sys.argv[5]}.snapshot@{scheme}:{sys.argv[5]}" for scheme in ("digest", "hmac")
+}, after
+assert ".sandbox@" in after[3] and "@manifest:" not in after[3], after
 assert before[2].split("@runtime:", 1)[0] != after[2].split("@runtime:", 1)[0] and before[3] != after[3], (before, after)
 PY_BUNDLE_LOCAL_B
 PYTHONPATH="$SCRIPT_DIR" python3 - "$BUNDLE_B_TARGET" "$BUNDLE_TARGET" <<'PY_BUNDLE_GC'
@@ -375,8 +378,8 @@ PY_BUNDLE_GC
 # location stores each logical object in its own Bundle; obsolete A is absent.
 BUNDLE_PUBLISH_DIR="$WORK/bundle-portable"
 BUNDLE_B_PORTABLE_REF=$(MANIFEST_KEY="$MK" "$BIN/sandbox-ctl" publish --quiet \
-    --manifest-config "$WORK/manifest.yaml" --to-ref-location "bundle=file://$BUNDLE_PUBLISH_DIR" "$BUNDLE_B_TARGET") \
-    || fail "publish local Bundle B to portable Bundle graph"
+    --manifest-config "$WORK/manifest.yaml" --mode bundle --to-ref-location "bundle=file://$BUNDLE_PUBLISH_DIR" "$BUNDLE_B_TARGET") \
+    || fail "publish local checkpoint B to portable Bundle graph"
 MANIFEST_KEY="$MK" "$BIN/sandbox-ctl" info --json --manifest-config "$WORK/manifest.yaml" \
     --ref-location "bundle=file://$BUNDLE_PUBLISH_DIR" "$BUNDLE_B_PORTABLE_REF" >"$WORK/bundle-b-portable.json" \
     || fail "portable Bundle B is unreadable"
@@ -426,7 +429,7 @@ if bad:
 PY_BUNDLE_B
 
 exec_through_connect "$SID" "$EXEC_TOKEN" "BUNDLE_CHAIN_RESTORE_$RANDOM"
-wait_sandbox_state "$SID" running 20 || fail "local Bundle B with descriptor memory history did not restore"
+wait_sandbox_state "$SID" running 20 || fail "local checkpoint B with descriptor memory history did not restore"
 python3 "$WORK/envd_exec.py" "$ENVD_SOCK" "$ENVD_TOKEN" \
     "cat /home/user/bundle-persist.txt" >"$WORK/bundle-chain-read.out" 2>&1 || true
 grep -q "$BUNDLE_PERSIST" "$WORK/bundle-chain-read.out" \
@@ -439,20 +442,23 @@ assert_snapshot_argv "$BUNDLE_PROMOTE_CALL" \
     checkpoint create --json --path-id "$SID" --run-root "$EXECUTE_RUN_ROOT/sandboxes" --snapshot=true \
     || fail "bundle C Pause capture arguments changed"
 BUNDLE_PROMOTE_TARGET=$(readlink -f "$BUNDLE_LOCAL")
-BUNDLE_ROOT_KEY=$(basename "$BUNDLE_PROMOTE_TARGET" .bundle)
-[[ "$BUNDLE_PROMOTE_TARGET" == *.bundle && "$BUNDLE_ROOT_KEY" =~ ^[0-9a-f]{64}$ ]] \
-    || fail "bundle C target does not encode its root ManifestKey: $BUNDLE_PROMOTE_TARGET"
+BUNDLE_ROOT_KEY=$(basename "$BUNDLE_PROMOTE_TARGET" .snapshot)
+[[ "$BUNDLE_PROMOTE_TARGET" == *.snapshot && "$BUNDLE_ROOT_KEY" =~ ^[0-9a-f]{64}$ ]] \
+    || fail "bundle C target must be a local descriptor: $BUNDLE_PROMOTE_TARGET"
 wait_paused_cleanup "$SID" || fail "Bundle C checkpoint cleanup remained pending"
 MANIFEST_KEY="$MK" "$BIN/sandbox-ctl" info --json --manifest-config "$WORK/manifest.yaml" \
     "$BUNDLE_PROMOTE_TARGET" >"$WORK/bundle-c.json" || fail "bundle C snapshot.cfg is unreadable"
 BUNDLE_LOCAL_PAIR=$(checkpoint_pair "$SID" snapshot "$BUNDLE_LOCAL") || fail "invalid Bundle C capture pair"
 python3 - "$WORK/bundle-c.json" "$WORK/bundle-local.json" "$BUNDLE_B_PAIR" "$BUNDLE_LOCAL_PAIR" "$BUNDLE_ROOT_KEY" <<'PY_BUNDLE_LOCAL_C' \
-    || fail "local Bundle C changed its external suffix or capture identity"
+    || fail "local checkpoint C changed its external suffix or capture identity"
 import json, sys
 current, first = (json.load(open(path)) for path in sys.argv[1:3])
 assert (current.get("FromRefs") or []) == (first.get("FromRefs") or []), (current, first)
 before, after = (json.loads(raw) for raw in sys.argv[3:5])
-assert after[2].split("@runtime:", 1)[0] == "file://" + sys.argv[5] + ".bundle@manifest:" + sys.argv[5], after
+assert after[2].split("@runtime:", 1)[0] in {
+    f"file://{sys.argv[5]}.snapshot@{scheme}:{sys.argv[5]}" for scheme in ("digest", "hmac")
+}, after
+assert ".sandbox@" in after[3] and "@manifest:" not in after[3], after
 assert before[2].split("@runtime:", 1)[0] != after[2].split("@runtime:", 1)[0] and before[3] != after[3], (before, after)
 PY_BUNDLE_LOCAL_C
 PYTHONPATH="$SCRIPT_DIR" python3 - "$BUNDLE_PROMOTE_TARGET" "$BUNDLE_B_TARGET" "$BUNDLE_TARGET" <<'PY_BUNDLE_GC'
@@ -463,8 +469,8 @@ print(json.dumps(wait_memory_collected(pathlib.Path(sys.argv[1]).parent,
       evidence["descriptor"]["memory_id"], sys.argv[2:])))
 PY_BUNDLE_GC
 BUNDLE_C_PORTABLE_REF=$(MANIFEST_KEY="$MK" "$BIN/sandbox-ctl" publish --quiet \
-    --manifest-config "$WORK/manifest.yaml" --to-ref-location "bundle=file://$BUNDLE_PUBLISH_DIR" "$BUNDLE_PROMOTE_TARGET") \
-    || fail "publish local Bundle C to portable Bundle graph"
+    --manifest-config "$WORK/manifest.yaml" --mode bundle --to-ref-location "bundle=file://$BUNDLE_PUBLISH_DIR" "$BUNDLE_PROMOTE_TARGET") \
+    || fail "publish local checkpoint C to portable Bundle graph"
 MANIFEST_KEY="$MK" "$BIN/sandbox-ctl" info --json --manifest-config "$WORK/manifest.yaml" \
     --ref-location "bundle=file://$BUNDLE_PUBLISH_DIR" "$BUNDLE_C_PORTABLE_REF" >"$WORK/bundle-c-portable.json" \
     || fail "portable Bundle C is unreadable"
@@ -502,7 +508,7 @@ BUNDLE_TOKEN=$(json_field "$WORK/bundle-publish.json" result)
 case "$BUNDLE_TOKEN" in kmt1.*) ;; *) fail "bundle export returned a non-KMT result" ;; esac
 # After paused cleanup, keep-source retains the resume pair and local checkpoint
 # (#336). Publication materializes an ordinary portable graph, whose new identity
-# comes from the public export report rather than the local Checkpoint Bundle.
+# comes from the public export report.
 [ "$(checkpoint_pair "$SID" snapshot "$BUNDLE_LOCAL")" = "$BUNDLE_LOCAL_PAIR" ] \
     || fail "Bundle keep-source export rewrote the S/E pair"
 [ -e "$CHECKPOINT_ROOT/$SID/checkpoint" ] || fail "bundle keep-source export removed the retained checkpoint"
@@ -527,7 +533,7 @@ wait_sandbox_state "$SID" running 20 || fail "retained Bundle C did not resume f
 python3 "$WORK/envd_exec.py" "$ENVD_SOCK" "$ENVD_TOKEN" \
     "cat /home/user/bundle-persist.txt" >"$WORK/bundle-store-read.out" 2>&1 || true
 grep -q "$BUNDLE_PERSIST" "$WORK/bundle-store-read.out" \
-    || { sed 's/^/  guest| /' "$WORK/bundle-store-read.out"; fail "local Bundle C resume lost A state"; }
+    || { sed 's/^/  guest| /' "$WORK/bundle-store-read.out"; fail "local checkpoint C resume lost A state"; }
 
 E_BUNDLE_EXPORT_CALL=$(export_argv_count)
 code=$(req POST "/sandboxes/$SID/pause" "$AK" '{"memory":false}')
@@ -539,7 +545,7 @@ E_BUNDLE_LOCAL="$CHECKPOINT_ROOT/$SID/checkpoint/$SID.sandbox"
 [ -L "$E_BUNDLE_LOCAL" ] || fail "Bundle Sandbox E did not retain $E_BUNDLE_LOCAL symlink"
 E_BUNDLE_TARGET=$(readlink -f "$E_BUNDLE_LOCAL")
 # Disk capture retains a metadata-only descriptor even when checkpoint.mode is
-# bundle; the mode applies to new payload created during publication.
+# bundle. The mode applies to new payloads created during publication.
 case "$E_BUNDLE_TARGET" in *.sandbox) ;; *) fail "disk checkpoint target is not .sandbox: $E_BUNDLE_TARGET" ;; esac
 python3 "$SCRIPT_DIR/disk_checkpoint.py" metadata "$WORK/lib/node-ctl.db" "$SID" \
     >"$WORK/bundle-e-checkpoint.json" \
@@ -635,5 +641,5 @@ wait_sandbox_state "$SID" missing 120 || fail "portable E move finalizer retaine
 MANIFEST_KEY="$MK" "$BIN/sandbox-ctl" info --json --manifest-config "$WORK/manifest.yaml" \
     "$E_BUNDLE_REMOTE_REF" >"$WORK/portable-e-moved-remote.json" \
     || fail "portable E move removed shared published output"
-echo "==> PASS: Bundle drove local S history and bounded portable publication, E capture, retained-local Wake, and cold Store restore via KMT"
+echo "==> PASS: local S history, bounded Bundle delivery, E capture, retained-local Wake and cold Store restore via KMT"
 echo "PASS orchestrator.snapshot.sh"

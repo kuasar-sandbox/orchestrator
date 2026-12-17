@@ -498,6 +498,12 @@ def live_handoff():
         wait_running(one, "staged-memory", time.monotonic())
         assert guest(one, "cat /proc/sys/kernel/random/boot_id", capture=True) == boot_id
         check(one)
+        # Both the workspace staged before launch and the remaining memory
+        # inputs use the local receiver even on a Bundle delivery node.
+        received = [obj for obj in objects(one) if not obj.get("deleted")]
+        assert set(staged) <= {obj["id"] for obj in received}
+        assert all(obj["complete"] and obj["local_ref"].startswith("file://")
+                   and "@manifest:" not in obj["local_ref"] for obj in received), received
         pause(one, False)
         deadline = time.monotonic() + 60
         while True:

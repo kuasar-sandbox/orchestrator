@@ -322,7 +322,9 @@ func (o *Orchestrator) receiveOne(ctx context.Context, sb *types.Sandbox, tmpl t
 		return err
 	}
 	defer file.Close()
-	req := workspacedisk.Request{Operation: "live-receive", Name: in.alias, SourceDir: in.dir, SandboxID: sb.ID, Mode: o.cfg.Checkpoint.Mode, LiveRefs: in.requiredRefs(), DataFD: 3, HolderExecutable: o.executables.SandboxCtl(), ManifestConfig: o.cfg.ManifestConfig}
+	// Stage Live inputs with the receiver's local default. The node delivery
+	// policy is applied only when generating a portable artifact.
+	req := workspacedisk.Request{Operation: "live-receive", Name: in.alias, SourceDir: in.dir, SandboxID: sb.ID, LiveRefs: in.requiredRefs(), DataFD: 3, HolderExecutable: o.executables.SandboxCtl(), ManifestConfig: o.cfg.ManifestConfig}
 	_, err = o.callWorkspaceStorage(ctx, sb.ManifestKey, req, file)
 	return err
 }

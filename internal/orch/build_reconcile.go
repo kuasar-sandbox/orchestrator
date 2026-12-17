@@ -489,7 +489,7 @@ func (o *Orchestrator) continueRecoveredBuildPreparation(
 		return nil, "", false, nil, buildFailed("resource_resolve", err)
 	}
 	if buildProducesMemorySandbox(build, pend.sourceHasBuildCommands) {
-		pend.checkpointPolicy, err = o.resolveSnapshotPolicy(build.Metadata, sandboxcfg.SnapshotPolicy{})
+		pend.checkpointPolicy, err = o.resolveBuildSnapshotPolicy(build.Metadata)
 		if err != nil {
 			return nil, "", false, nil, buildFailed("resource_resolve", err)
 		}

@@ -188,10 +188,10 @@ builder:
 #   # rate_limits: { memory_grant_per_sec_factor: 0.05 }
 #   # admission: { rate: 4, burst: 16, startup_ttl: 30s, queue_ttl: 30s, queue_max_depth: 256 }
 
-# Paused-state capture. mode=local writes the existing tarstream; mode=bundle writes
-# one multi-Manifest ZIP Bundle. Optional bools are tri-state: omit/null delegates
-# to sandbox-ctl, while true/false is passed explicitly. Local capture is always
-# written below the owning Sandbox BaseDir/checkpoint; publish separately via export.
+# Delivery format for new Sandbox and Workspace publication files and Builder
+# template snapshots. Choose local for tarstream or bundle for Manifest Bundle.
+# Local checkpoint descriptors and Live pre-receive use the local codec policy.
+# Omit merge_ref or drop_caches to delegate to sandbox-ctl.
 checkpoint:
   mode: local
   # merge_ref: false
