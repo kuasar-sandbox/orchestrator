@@ -132,11 +132,7 @@ func prepareWorkspaceSandbox(ctx context.Context, spec configsock.ArtifactPrepar
 	}
 	child.Metadata[workspace.Namespace] = workspace.TopologyJSON(captured)
 	// The checkpoint budget includes both saved and newly appended disks.
-	payload, err := workspaceLivePayload(root, parent, spec.SBXCreateWorkspaces)
-	if err != nil {
-		return "", nil, err
-	}
-	content, err := rtconfig.MarshalPortableSandboxConfig(child)
+	payload, content, err := workspaceLivePayload(root, parent, spec.SBXCreateWorkspaces)
 	if err != nil {
 		return "", nil, err
 	}
@@ -183,38 +179,58 @@ func workspaceRoot(ctx context.Context, raw string, storage *artifact.ProcessSto
 // layer consists entirely of holes, so reads fall through to the parent
 // payload and then its original lower layers. Direct EROFS images require
 // their embedded config and a full chain cannot accept another lower.
-func workspaceLivePayload(root *sandboxfile.Root, parent string, choices []workspace.Prepared) (sparse.Source, error) {
+func workspaceLivePayload(root *sandboxfile.Root, parent string, choices []workspace.Prepared) (sparse.Source, []byte, error) {
+	original := func() (sparse.Source, []byte, error) {
+		content, err := rtconfig.MarshalPortableSandboxConfig(root.Portable)
+		return root.Payload, content, err
+	}
 	disk := &root.Portable.Boot.Root
 	var refs *[]string
 	switch {
 	case parent == "" || root.ImageConfig != nil:
-		return root.Payload, nil
+		return original()
 	case disk.Base == "self":
 		refs = &disk.BaseFromRefs
 	case disk.Overlay != nil && disk.Overlay.Base == "self":
 		refs = &disk.Overlay.BaseFromRefs
 	default:
-		return root.Payload, nil
+		return original()
 	}
-	if !canAddLiveParent(root.Portable, len(*refs), choices) {
-		return root.Payload, nil
+	limit := liveParentConfigLimit(root.Portable, len(*refs), choices)
+	if limit <= 0 {
+		return original()
+	}
+	// Encode the candidate once on the fast path. Even if the child fits,
+	// retaining or exporting it can still exceed the canonical YAML limit.
+	lowers := *refs
+	*refs = append([]string{parent}, lowers...)
+	content, err := rtconfig.MarshalPortableSandboxConfig(root.Portable)
+	if err != nil || len(content) > limit {
+		*refs = lowers
+		return original()
 	}
 	size := root.Payload.Size()
 	holes, err := sparse.NewSource(bytes.NewReader(nil), size, []sparse.Extent{{Size: size}})
 	if err != nil {
-		return nil, err
+		*refs = lowers
+		return nil, nil, err
 	}
-	*refs = append([]string{parent}, (*refs)...)
-	return holes, nil
+	return holes, content, nil
 }
 
 // The parent costs one reference now. Managed startup binds self to the
 // derived file, which becomes another lower on the next checkpoint export.
-func canAddLiveParent(cfg *rtconfig.PortableSandboxConfig, rootLowers int, choices []workspace.Prepared) bool {
+func liveParentConfigLimit(cfg *rtconfig.PortableSandboxConfig, rootLowers int, choices []workspace.Prepared) int {
 	const extra = 2
 	if rootLowers+extra > rtconfig.MaxPortableLayerRefs {
-		return false
+		return 0
 	}
+	// Reserve 64 KiB for the derived file binding, up to eight disk tops,
+	// slot bindings and YAML structure. User-supplied layers for deferred
+	// binds can be much longer and are absent from the child, so count them
+	// separately. This only limits the optional sparse representation.
+	const checkpointHeadroom = 64 << 10
+	limit := rtconfig.MaxPortableConfigBytes - checkpointHeadroom
 	refs := len(workspacedisk.PortableArtifactRefs(cfg)) + extra
 	exportDelta := 0
 	for _, disk := range cfg.Boot.Disks {
@@ -229,6 +245,10 @@ func canAddLiveParent(cfg *rtconfig.PortableSandboxConfig, rootLowers int, choic
 			if d := choices[i].Disk; d != nil && d.Base != "" {
 				pure, lowers = true, len(d.BaseFromRefs)
 				refs += 1 + lowers
+				limit -= len(d.Base)
+				for _, ref := range d.BaseFromRefs {
+					limit -= len(ref)
+				}
 			}
 		}
 		// Materialization adds a top per bound disk. A full pure block
@@ -239,7 +259,10 @@ func canAddLiveParent(cfg *rtconfig.PortableSandboxConfig, rootLowers int, choic
 			exportDelta++
 		}
 	}
-	return refs <= rtconfig.MaxPortableArtifactRefs && refs+exportDelta <= rtconfig.MaxPortableArtifactRefs
+	if refs > rtconfig.MaxPortableArtifactRefs || refs+exportDelta > rtconfig.MaxPortableArtifactRefs {
+		return 0
+	}
+	return limit
 }
 
 func copyWorkspaceLayer(ctx context.Context, raw string, storage *artifact.ProcessStorage, locations rtconfig.RefLocations, sink *snapshot.FileSink) (_ string, retErr error) {
