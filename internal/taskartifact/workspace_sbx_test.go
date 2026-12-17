@@ -393,7 +393,7 @@ func TestWorkspaceLivePayloadKeepsDataCold(t *testing.T) {
 		}
 		*lower = []string{"older", "oldest"}
 		root := &sandboxfile.Root{Portable: cfg, Payload: &coldWorkspaceRoot{}}
-		child, err := workspaceLivePayload(root, "parent")
+		child, err := workspaceLivePayload(root, "parent", nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -405,36 +405,56 @@ func TestWorkspaceLivePayloadKeepsDataCold(t *testing.T) {
 			t.Fatal("self must fall through over its full size", err)
 		}
 		*lower = make([]string, rtconfig.MaxPortableLayerRefs)
-		if payload, err := workspaceLivePayload(root, "parent"); err != nil || payload != root.Payload || len(*lower) != rtconfig.MaxPortableLayerRefs {
+		if payload, err := workspaceLivePayload(root, "parent", nil); err != nil || payload != root.Payload || len(*lower) != rtconfig.MaxPortableLayerRefs {
 			t.Fatal("full chain changed", err)
 		}
 	}
 }
 
 func TestWorkspaceLivePayloadRespectsWholeGraphLimit(t *testing.T) {
+	const capacity = 32 << 20
+	size := int64(capacity)
+	empty := workspace.Prepared{Name: "reserved", Disk: &rtconfig.DiskV1{Kind: "disk", Version: 1, Size: &size}}
+	fromSlot := workspace.Prepared{Name: "reserved", DefaultFromSlot: true}
+	seed := func(refs int) workspace.Prepared {
+		d := &rtconfig.DiskV1{Kind: "disk", Version: 1, Base: fmt.Sprintf("manifest://%064x", 1000)}
+		for i := 1; i < refs; i++ {
+			d.BaseFromRefs = append(d.BaseFromRefs, fmt.Sprintf("manifest://%064x", 1000+i))
+		}
+		return workspace.Prepared{Name: "reserved", Disk: d}
+	}
 	for _, tc := range []struct {
 		name          string
 		rootLowers    int
 		overlay       bool
 		diskRefs      []int // Includes each disk's base.
+		bind          workspace.Prepared
 		cold          bool
 		existingLimit string
 	}{
-		{"root-at-limit", 62, false, nil, true, ""},
-		{"root-one-left", 63, false, nil, false, ""},
-		{"root-full", 64, false, nil, false, "export"},
-		{"overlay-at-limit", 62, true, nil, true, ""},
-		{"overlay-one-left", 63, true, nil, false, ""},
-		{"export-at-limit", 0, false, []int{64, 64, 64, 58}, true, ""},
-		{"export-one-over", 0, false, []int{64, 64, 64, 59}, false, ""},
-		{"added-disk-top", 0, false, []int{64, 64, 64, 57, 1}, false, ""},
+		{name: "root-at-limit", rootLowers: 62, cold: true},
+		{name: "root-one-left", rootLowers: 63},
+		{name: "root-full", rootLowers: 64, existingLimit: "export"},
+		{name: "overlay-at-limit", rootLowers: 62, overlay: true, cold: true},
+		{name: "overlay-one-left", rootLowers: 63, overlay: true},
+		{name: "export-at-limit", diskRefs: []int{64, 64, 64, 58}, cold: true},
+		{name: "export-one-over", diskRefs: []int{64, 64, 64, 59}},
+		{name: "added-disk-top", diskRefs: []int{64, 64, 64, 57, 1}},
 		// A pure block disk with 64 lowers collapses at export, but its
-		// 65 references are still present during startup.
-		{"startup-at-limit", 0, false, []int{65, 64, 64, 61}, true, ""},
-		{"startup-one-over", 0, false, []int{65, 64, 64, 62}, false, ""},
-		{"one-left", 0, false, []int{64, 64, 64, 63}, false, "export"},
-		{"full", 0, false, []int{64, 64, 64, 64}, false, "startup"},
-		{"last-ref-in-added-disk", 0, false, []int{64, 64, 64, 63, 1}, false, "startup"},
+		// 65 references are still present during startup and slot binding.
+		{name: "startup-at-limit", diskRefs: []int{65, 64, 64, 61}, cold: true},
+		{name: "startup-one-over", diskRefs: []int{65, 64, 64, 62}},
+		{name: "one-left", diskRefs: []int{64, 64, 64, 63}, existingLimit: "export"},
+		{name: "full", diskRefs: []int{64, 64, 64, 64}, existingLimit: "startup"},
+		{name: "last-ref-in-added-disk", diskRefs: []int{64, 64, 64, 63, 1}, existingLimit: "startup"},
+		{name: "bind-empty", diskRefs: []int{64, 64, 64, 58}, bind: empty},
+		{name: "bind-default", diskRefs: []int{64, 64, 64, 58}, bind: fromSlot},
+		{name: "bind-default-at-limit", diskRefs: []int{64, 64, 64, 57}, bind: fromSlot, cold: true},
+		{name: "bind-base", diskRefs: []int{64, 64, 64, 57}, bind: seed(1)},
+		{name: "bind-base-at-limit", diskRefs: []int{64, 64, 64, 56}, bind: seed(1), cold: true},
+		{name: "bind-lowers", diskRefs: []int{64, 64, 64, 56}, bind: seed(2)},
+		{name: "bind-before-collapse", diskRefs: []int{65, 64, 64, 61}, bind: seed(1)},
+		{name: "bind-collapsing-disk", diskRefs: []int{64, 64, 61}, bind: seed(65), cold: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			digest := strings.Repeat("a", 64)
@@ -468,15 +488,22 @@ func TestWorkspaceLivePayloadRespectsWholeGraphLimit(t *testing.T) {
 				cfg.Boot.Disks = append(cfg.Boot.Disks, d)
 				cfg.Mounts = append(cfg.Mounts, rtconfig.MountConfig{Type: "disk", Source: name, Target: "/" + name})
 			}
+			choices := []workspace.Prepared{{Name: "extra"}}
+			if tc.bind.Name != "" {
+				fixed := "32MiB"
+				cfg.Boot.Disks = append(cfg.Boot.Disks, rtconfig.PortableDiskConfig{Name: tc.bind.Name, Slot: &rtconfig.DiskSlotConfig{Size: &fixed}})
+				cfg.Mounts = append(cfg.Mounts, rtconfig.MountConfig{Type: "disk", Source: tc.bind.Name, Target: "/reserved"})
+				choices = append(choices, tc.bind)
+			}
 			cfg.Boot.Disks = append(cfg.Boot.Disks, rtconfig.PortableDiskConfig{Name: "extra", Slot: &rtconfig.DiskSlotConfig{}})
 			cfg.Mounts = append(cfg.Mounts, rtconfig.MountConfig{Type: "disk", Source: "extra", Target: "/extra"})
 			root := &sandboxfile.Root{Portable: cfg, Payload: &coldWorkspaceRoot{}}
-			payload, err := workspaceLivePayload(root, "manifest://"+digest)
+			payload, err := workspaceLivePayload(root, "manifest://"+digest, choices)
 			if err != nil {
 				t.Fatal(err)
 			}
 			if (payload != root.Payload) != tc.cold || (len(*lowers) == tc.rootLowers+1) != tc.cold {
-				t.Fatal("unexpected parent decision")
+				t.Error("unexpected parent decision")
 			}
 			if _, err := rtconfig.MarshalPortableSandboxConfig(cfg); err != nil {
 				t.Fatal(err)
@@ -491,6 +518,22 @@ func TestWorkspaceLivePayloadRespectsWholeGraphLimit(t *testing.T) {
 			}
 			if err != nil {
 				t.Fatal("startup", err)
+			}
+			if tc.bind.Name != "" {
+				selected, err := tc.bind.ResolveDefault(capacity)
+				if err != nil {
+					t.Fatal(err)
+				}
+				slot := &cp.Boot.Disks[len(tc.diskRefs)]
+				if !slot.Unbound() {
+					t.Fatal("bound before runtime")
+				}
+				slot.PureBlock = true
+				slot.Binding = &rtconfig.SlotBinding{ID: "bind", SourceID: "source", SizeBytes: capacity}
+				slot.Base, slot.BaseFromRefs = selected.Disk.Base, selected.Disk.BaseFromRefs
+				if err = cp.Validate(); err != nil {
+					t.Fatal("bind", err)
+				}
 			}
 			tops := make([]string, len(cp.Boot.Disks))
 			for i, disk := range cp.Boot.Disks {

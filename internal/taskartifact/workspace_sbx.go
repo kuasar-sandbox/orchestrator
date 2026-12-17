@@ -132,7 +132,7 @@ func prepareWorkspaceSandbox(ctx context.Context, spec configsock.ArtifactPrepar
 	}
 	child.Metadata[workspace.Namespace] = workspace.TopologyJSON(captured)
 	// The checkpoint budget includes both saved and newly appended disks.
-	payload, err := workspaceLivePayload(root, parent)
+	payload, err := workspaceLivePayload(root, parent, spec.SBXCreateWorkspaces)
 	if err != nil {
 		return "", nil, err
 	}
@@ -183,7 +183,7 @@ func workspaceRoot(ctx context.Context, raw string, storage *artifact.ProcessSto
 // layer consists entirely of holes, so reads fall through to the parent
 // payload and then its original lower layers. Direct EROFS images require
 // their embedded config and a full chain cannot accept another lower.
-func workspaceLivePayload(root *sandboxfile.Root, parent string) (sparse.Source, error) {
+func workspaceLivePayload(root *sandboxfile.Root, parent string, choices []workspace.Prepared) (sparse.Source, error) {
 	disk := &root.Portable.Boot.Root
 	var refs *[]string
 	switch {
@@ -196,7 +196,7 @@ func workspaceLivePayload(root *sandboxfile.Root, parent string) (sparse.Source,
 	default:
 		return root.Payload, nil
 	}
-	if !canAddLiveParent(root.Portable, len(*refs)) {
+	if !canAddLiveParent(root.Portable, len(*refs), choices) {
 		return root.Payload, nil
 	}
 	size := root.Payload.Size()
@@ -210,27 +210,36 @@ func workspaceLivePayload(root *sandboxfile.Root, parent string) (sparse.Source,
 
 // The parent costs one reference now. Managed startup binds self to the
 // derived file, which becomes another lower on the next checkpoint export.
-func canAddLiveParent(cfg *rtconfig.PortableSandboxConfig, rootLowers int) bool {
+func canAddLiveParent(cfg *rtconfig.PortableSandboxConfig, rootLowers int, choices []workspace.Prepared) bool {
 	const extra = 2
 	if rootLowers+extra > rtconfig.MaxPortableLayerRefs {
 		return false
 	}
 	refs := len(workspacedisk.PortableArtifactRefs(cfg)) + extra
-	if refs > rtconfig.MaxPortableArtifactRefs {
-		return false
-	}
-	// Materialization adds a top per bound disk. Only a full pure block
-	// chain collapses to one top, and only after the startup check above.
+	exportDelta := 0
 	for _, disk := range cfg.Boot.Disks {
+		pure, lowers := disk.PureBlock, len(disk.BaseFromRefs)
 		if disk.Unbound() {
-			continue
+			// Create binds selected existing slots after startup. An empty
+			// disk (including disk:{}) adds no base, but still gets a top.
+			i := slices.IndexFunc(choices, func(p workspace.Prepared) bool { return p.Name == disk.Name })
+			if i < 0 || (choices[i].Disk == nil && !choices[i].DefaultFromSlot) {
+				continue
+			}
+			if d := choices[i].Disk; d != nil && d.Base != "" {
+				pure, lowers = true, len(d.BaseFromRefs)
+				refs += 1 + lowers
+			}
 		}
-		if disk.PureBlock && len(disk.BaseFromRefs) == rtconfig.MaxPortableLayerRefs {
-			refs -= 1 + len(disk.BaseFromRefs)
+		// Materialization adds a top per bound disk. A full pure block
+		// chain collapses to a single top only after all binds succeed.
+		if pure && lowers == rtconfig.MaxPortableLayerRefs {
+			exportDelta -= lowers
+		} else {
+			exportDelta++
 		}
-		refs++
 	}
-	return refs <= rtconfig.MaxPortableArtifactRefs
+	return refs <= rtconfig.MaxPortableArtifactRefs && refs+exportDelta <= rtconfig.MaxPortableArtifactRefs
 }
 
 func copyWorkspaceLayer(ctx context.Context, raw string, storage *artifact.ProcessStorage, locations rtconfig.RefLocations, sink *snapshot.FileSink) (_ string, retErr error) {
