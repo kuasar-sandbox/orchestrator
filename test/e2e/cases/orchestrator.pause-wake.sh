@@ -24,7 +24,7 @@ create_guest
 EXEC_TOKEN="$(issue_exec_session "$SID" "$AK")"
 exec_through_connect "$SID" "$EXEC_TOKEN" "READY_$RANDOM"
 wait_sandbox_state "$SID" running 1200 || fail "sandbox did not reach running"
-assert_run_option_value "$CHECKPOINT_COLD_RUN" "$SID" --checkpoint-mode local || fail "cold run checkpoint mode"
+assert_checkpoint_run "$CHECKPOINT_COLD_RUN" "$SID" || fail "cold run checkpoint arguments"
 MARK="STATE_$RANDOM"
 . "$SCRIPT_DIR/guest_service.sh"
 start_freeze_service

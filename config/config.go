@@ -39,10 +39,10 @@ const (
 	AuthEnforce = "enforce" // reject mismatches with 401 (default)
 )
 
-// Checkpoint modes select where a paused sandbox's snapshot lands.
+// Checkpoint modes select the format of newly generated delivery files.
 const (
-	CheckpointLocal  = "local"  // sandbox-ctl snapshot --mode local → node-local tarstream (default; node-bound)
-	CheckpointBundle = "bundle" // sandbox-ctl snapshot --mode bundle → node-local Manifest Bundle (node-bound)
+	CheckpointLocal  = "local"  // tarstream delivery (default)
+	CheckpointBundle = "bundle" // Manifest Bundle delivery
 )
 
 // Conductor is the declarative configuration consumed by the node conductor.
@@ -948,10 +948,10 @@ func (f *FilesStorageConfig) PresignExpiryDur() time.Duration {
 	return time.Hour
 }
 
-// CheckpointConfig is the paused-state capture policy. Mode applies to both
-// CaptureSnapshot and CaptureSandbox, whose local output is always the owning
-// Sandbox BaseDir/checkpoint; MergeRef and DropCaches apply only to
-// CaptureSnapshot and override sandbox-ctl's snapshot defaults when set.
+// CheckpointConfig controls checkpoint capture and artifact delivery.
+// Mode selects new file payloads for whole-sandbox and workspace publication
+// and Builder template snapshots. Local capture and Live reception use their
+// own defaults. MergeRef and DropCaches apply only to memory snapshots.
 type CheckpointConfig struct {
 	LiveListen  LiveListen             `yaml:"live_listen" json:"live_listen"`
 	MigrationV2 bool                   `yaml:"migration_v2" json:"migration_v2"`

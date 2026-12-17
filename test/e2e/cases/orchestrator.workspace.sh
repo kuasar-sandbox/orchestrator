@@ -19,7 +19,8 @@ path.write_text(text.replace("overlay_diff_template: ",
     'workspace_diff_template: "mkfs://ext4?size=1GiB", overlay_diff_template: '))
 PY
 }
-write_workspace_config
+# Exercise automatic Live pre-receive under a Bundle delivery policy.
+write_workspace_config bundle
 live_unit="$UNIT_DIR/sandbox-live-publish@.service"
 execute_state_path_absent "$live_unit" || fail "refusing to replace an existing Live publisher template"
 OURS+=("$live_unit")

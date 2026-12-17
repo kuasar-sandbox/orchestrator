@@ -1596,7 +1596,6 @@ func (o *Orchestrator) pauseSandboxLocked(ctx context.Context, sb *types.Sandbox
 	o.log.Info("pause capture resolved",
 		"sid", sb.ID,
 		"capture_kind", request.Kind,
-		"mode", o.cfg.Checkpoint.Mode,
 		"merge_ref", checkpointPolicyValue(request.SnapshotPolicy.MergeRef),
 		"drop_caches", checkpointPolicyValue(request.SnapshotPolicy.DropCaches))
 	sb = cloneSandbox(sb)
@@ -1801,17 +1800,12 @@ func (o *Orchestrator) resolveSnapshotPolicy(metadata map[string]string, actionO
 	if err != nil {
 		return sandboxcfg.SnapshotPolicy{}, fmt.Errorf("%w: %v", api.ErrBadRequest, err)
 	}
-	switch o.cfg.Checkpoint.Mode {
-	case config.CheckpointLocal, config.CheckpointBundle:
-		policy := sandboxcfg.OverlaySnapshotPolicy(o.nodeSnapshotPolicy(), metadataPolicy)
-		resolved := sandboxcfg.OverlaySnapshotPolicy(policy, actionOverride)
-		if resolved.MergeRef != nil && !*resolved.MergeRef {
-			resolved.MergeRef = nil
-		}
-		return resolved, nil
-	default:
-		return sandboxcfg.SnapshotPolicy{}, fmt.Errorf("%w: unsupported checkpoint.mode %q", api.ErrBadRequest, o.cfg.Checkpoint.Mode)
+	policy := sandboxcfg.OverlaySnapshotPolicy(o.nodeSnapshotPolicy(), metadataPolicy)
+	resolved := sandboxcfg.OverlaySnapshotPolicy(policy, actionOverride)
+	if resolved.MergeRef != nil && !*resolved.MergeRef {
+		resolved.MergeRef = nil
 	}
+	return resolved, nil
 }
 
 func (o *Orchestrator) Connect(ctx context.Context, id, apiKey, migrationToken string, options api.ConnectOptions) (*types.Sandbox, error) {
@@ -2786,14 +2780,9 @@ func (o *Orchestrator) sandboxFinalLaunchSpec(sb *types.Sandbox, tmpl types.Temp
 	// --run-root pins sandbox-ctl's socket/staging dir (ch.sock, ctl.sock, …) to the
 	// ordinary Sandbox roots, so the persisted RunDir/BaseDir match the exact
 	// directories sandbox-ctl owns and local control commands find ctl.sock.
-	checkpointMode := o.cfg.Checkpoint.Mode
-	if checkpointMode == "" {
-		checkpointMode = config.CheckpointLocal
-	}
 	args := []string{
 		"run", "--sandbox-id", sb.ID,
 		"--enable-checkpoint",
-		"--checkpoint-mode", checkpointMode,
 		"--retain-instance", sb.InstanceID,
 		"--run-id", sb.RunID,
 		"--path-id", sb.ID,

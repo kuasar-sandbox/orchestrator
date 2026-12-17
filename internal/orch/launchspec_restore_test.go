@@ -88,13 +88,8 @@ func TestSandboxLaunchSpecColdBootHasNoRestoreArg(t *testing.T) {
 
 func assertSandboxPathArgs(t *testing.T, cfg *config.Config, sb *types.Sandbox, spec *configsock.LaunchSpec) {
 	t.Helper()
-	mode := cfg.Checkpoint.Mode
-	if mode == "" {
-		mode = config.CheckpointLocal
-	}
+	assertLocalCheckpointLaunch(t, spec.Args)
 	if spec.Workdir != sb.RunDir ||
-		!hasArg(spec.Args, "--enable-checkpoint") ||
-		!hasArgPair(spec.Args, "--checkpoint-mode", mode) ||
 		!hasArgPair(spec.Args, "--path-id", sb.ID) ||
 		!hasArgPair(spec.Args, "--run-root", nodepath.SandboxRunRoot(cfg.Paths.RunRoot)) ||
 		!hasArgPair(spec.Args, "--base-root", nodepath.SandboxBaseRoot(cfg.Paths.BaseRoot)) {
@@ -127,4 +122,16 @@ func hasArgPair(args []string, key, value string) bool {
 		}
 	}
 	return false
+}
+
+func assertLocalCheckpointLaunch(t *testing.T, args []string) {
+	t.Helper()
+	if !hasArg(args, "--enable-checkpoint") {
+		t.Fatalf("checkpoint disabled: %v", args)
+	}
+	for _, arg := range args {
+		if key, _, _ := strings.Cut(arg, "="); key == "--checkpoint-mode" || key == "--mode" {
+			t.Fatalf("delivery mode leaked into run: %v", args)
+		}
+	}
 }

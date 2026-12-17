@@ -22,6 +22,7 @@ import (
 	conductorextension "github.com/kuasar-sandbox/orchestrator/app/conductor/extension"
 	"github.com/kuasar-sandbox/orchestrator/internal/api"
 	"github.com/kuasar-sandbox/orchestrator/internal/buildcfg"
+	"github.com/kuasar-sandbox/orchestrator/internal/config"
 	"github.com/kuasar-sandbox/orchestrator/internal/configresolve"
 	"github.com/kuasar-sandbox/orchestrator/internal/configsock"
 	"github.com/kuasar-sandbox/orchestrator/internal/keys"
@@ -1383,7 +1384,7 @@ func (o *Orchestrator) runBuildUnit(ctx context.Context, b *types.Build) (result
 		return nil, buildFailed("resource_resolve", err)
 	}
 	if buildProducesMemorySandbox(b, pend.sourceHasBuildCommands) {
-		pend.checkpointPolicy, err = o.resolveSnapshotPolicy(b.Metadata, sandboxcfg.SnapshotPolicy{})
+		pend.checkpointPolicy, err = o.resolveBuildSnapshotPolicy(b.Metadata)
 		if err != nil {
 			return nil, buildFailed("resource_resolve", err)
 		}
@@ -1704,6 +1705,17 @@ func buildProducesSandbox(build *types.Build, sourceHasCommands bool) bool {
 		return build.Builder.Target.Kind == types.BuildTargetSandbox
 	}
 	return buildProducesMemorySandbox(build, sourceHasCommands)
+}
+
+// A memory template is a delivery artifact. Recheck its output mode before
+// network attachment on both new and recovered builds, after resolving Auto.
+func (o *Orchestrator) resolveBuildSnapshotPolicy(metadata map[string]string) (sandboxcfg.SnapshotPolicy, error) {
+	switch o.cfg.Checkpoint.Mode {
+	case config.CheckpointLocal, config.CheckpointBundle:
+		return o.resolveSnapshotPolicy(metadata, sandboxcfg.SnapshotPolicy{})
+	default:
+		return sandboxcfg.SnapshotPolicy{}, fmt.Errorf("%w: unsupported checkpoint.mode %q", api.ErrBadRequest, o.cfg.Checkpoint.Mode)
+	}
 }
 
 // Only memory targets consume checkpoint policy and instance credentials.

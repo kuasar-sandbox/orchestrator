@@ -99,6 +99,17 @@ if want == "restore" and not (".snapshot" in selected or selected.startswith("ma
 PY
 }
 
+assert_checkpoint_run() { # $1=index, $2=sid
+    python3 - "$RUN_ARGV_LOG" "$1" "$2" <<'PY'
+import json, sys
+call = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()][int(sys.argv[2])]
+if call[call.index("--sandbox-id") + 1] != sys.argv[3] or "--enable-checkpoint" not in call:
+    raise SystemExit(f"unexpected checkpoint instance: {call!r}")
+if any(arg.split("=", 1)[0] in ("--checkpoint-mode", "--mode") for arg in call):
+    raise SystemExit(f"delivery mode reached run: {call!r}")
+PY
+}
+
 assert_run_option_value() { # $1=index, $2=sid, $3=option name, $4=expected value
     python3 - "$RUN_ARGV_LOG" "$1" "$2" "$3" "$4" <<'PY'
 import json, sys

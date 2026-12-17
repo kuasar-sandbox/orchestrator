@@ -115,9 +115,7 @@ func TestPauseCheckpointModeAndPolicyArgv(t *testing.T) {
 			cfg.Checkpoint.DropCaches = tc.node.DropCaches
 			o, sb, apiKey, launcher, vs, argsPath := newCheckpointPauseFixture(t, cfg, tc.metadata)
 			launch := o.sandboxFinalLaunchSpec(sb, types.TemplateID{}, sandboxcfg.SandboxSpec{}, nil)
-			if !hasArgPair(launch.Args, "--checkpoint-mode", tc.mode) {
-				t.Fatalf("checkpoint mode missing from instance startup: %v", launch.Args)
-			}
+			assertLocalCheckpointLaunch(t, launch.Args)
 			if _, err := o.Pause(context.Background(), sb.ID, apiKey, orchSnapshotCapture(tc.action)); err != nil {
 				t.Fatal(err)
 			}
