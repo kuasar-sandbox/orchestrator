@@ -159,6 +159,33 @@ func TestManagedLiveSystemd(t *testing.T) {
 	if err != nil || route != origin.Route {
 		t.Fatal("template route")
 	}
+	// Issuing another view of an unchanged published graph is read-only,
+	// including when multiple clients request their credentials at once.
+	priorPub, err := o.st.LiveByExport(ctx, route.ExportID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, query := range []api.LiveExportOptions{opts, {CheckpointID: "same", Disk: "work", MaxSessions: 1}} {
+		results := make(chan error, 24)
+		start := make(chan struct{})
+		for range cap(results) {
+			go func() {
+				<-start
+				_, err := o.PublishCheckpoint(ctx, apiKey, sb.ID, query)
+				results <- err
+			}()
+		}
+		close(start)
+		for range cap(results) {
+			if err := <-results; err != nil {
+				t.Error("unchanged reissue", err)
+			}
+		}
+	}
+	now, err := o.st.LiveByExport(ctx, route.ExportID)
+	if err != nil || now.Revision != priorPub.Revision {
+		t.Fatal("reissue changed revision", priorPub.Revision, now.Revision, err)
+	}
 	if payload.TemplateID != sb.TemplateID {
 		t.Fatal("changed ordinary template provenance")
 	}
@@ -290,6 +317,15 @@ func TestManagedLiveSystemd(t *testing.T) {
 	if len(derived.SourceSandboxConfig.Boot.Disks) != 3 || derived.SourceSandboxConfig.Boot.Disks[2].Slot == nil || !types.IsPreparedSandboxRef(derived.Summary.DerivedSandboxRef) {
 		t.Fatal("missing derived empty slot")
 	}
+	parents := derived.SourceSandboxConfig.Boot.Root.BaseFromRefs
+	if len(parents) != 1 {
+		t.Fatal("missing embedded root parent", parents)
+	}
+	parent, err := manifest.ParseBaseRef(parents[0])
+	original, parseErr := manifest.ParseBaseRef(spec.RootRef)
+	if err != nil || parseErr != nil || parent.Source == "" || parent.Service().String() != original.Service().String() {
+		t.Fatal("derived E lost embedded root binding", err, parseErr)
+	}
 	refDisk, err := manifest.ParseBaseRef(derived.SourceSandboxConfig.Boot.Disks[0].Base)
 	if err != nil || refDisk.Scheme != manifest.RefSchemeLive || refDisk.Source == "" || refDisk.Service().String() != d.Base {
 		t.Fatal("derived E lost the exact Live binding", err)
@@ -335,6 +371,19 @@ func TestManagedLiveSystemd(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer access.Close()
+		full, _, err := view.OpenLive(ctx, parent)
+		if err != nil {
+			t.Fatal(err)
+		}
+		root, err := sandboxfile.Open(ctx, full)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer root.Close()
+		var check [1]byte
+		if _, err = root.Payload.ReadAt(ctx, check[:], 4097); err != nil || check[0] != 0x51 {
+			t.Fatal("derived root after localization", check, err)
+		}
 		stream, _, err := view.OpenLive(ctx, refDisk)
 		if err != nil {
 			t.Fatal(err)

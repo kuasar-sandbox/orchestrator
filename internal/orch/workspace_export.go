@@ -71,10 +71,13 @@ func (o *Orchestrator) ExportWorkspace(ctx context.Context, id, apiKey, name str
 		sb = cloneSandbox(sb)
 		sb.ResumeSource = selected.Source
 	} else {
-		if !workspaceDeclared(sb, name) && (len(sb.WorkspacePlan) > 0 || sb.State != types.StatePaused) {
-			return types.WorkspaceExportResult{}, api.ErrNotFound
-		}
+		// After an interrupted Create and Reset the saved plan may only
+		// contain overrides. For a paused sandbox, select from the same
+		// recovered E as ListWorkspaces, including inherited disks.
 		if sb.State != types.StatePaused {
+			if !workspaceDeclared(sb, name) {
+				return types.WorkspaceExportResult{}, api.ErrNotFound
+			}
 			return types.WorkspaceExportResult{}, api.ErrWorkspaceConflict
 		}
 		// Only the unstarted import has authoritative local status for

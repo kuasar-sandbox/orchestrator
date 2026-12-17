@@ -1465,10 +1465,17 @@ func (s *Store) BeginSandboxDelete(ctx context.Context, sb *types.Sandbox) (bool
 	if sb == nil || sb.ID == "" {
 		return false, errors.New("store: begin sandbox delete requires a sandbox")
 	}
-	if err := s.CheckLiveProtection(ctx, sb.ID, "", false); err != nil {
+	// BEGIN IMMEDIATE keeps re-publication from slipping between the
+	// protection decision and the exact ownership update.
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
 		return false, err
 	}
-	result, err := s.db.ExecContext(ctx, `
+	defer tx.Rollback()
+	if err := checkLiveProtection(ctx, tx, sb.ID, "", false); err != nil {
+		return false, err
+	}
+	result, err := tx.ExecContext(ctx, `
   UPDATE sandboxes SET
            pause_checkpoint_id='', delete_shutdown_run_id=CASE
              WHEN state='deleting' THEN delete_shutdown_run_id
@@ -1486,7 +1493,11 @@ func (s *Store) BeginSandboxDelete(ctx context.Context, sb *types.Sandbox) (bool
 	if err != nil {
 		return false, fmt.Errorf("store: begin sandbox delete %s: %w", sb.ID, err)
 	}
-	return sandboxUpdateChanged("begin delete", sb.ID, result)
+	changed, err := sandboxUpdateChanged("begin delete", sb.ID, result)
+	if err != nil || !changed {
+		return false, err
+	}
+	return true, tx.Commit()
 }
 
 // ClearRunningNetwork records that the exact running Sandbox incarnation no
@@ -1791,7 +1802,10 @@ func sandboxIdentityColumns(sb *types.Sandbox) (group, routeKey string, err erro
 
 // Get returns the sandbox or (nil, nil) if not found.
 func (s *Store) Get(ctx context.Context, id string) (*types.Sandbox, error) {
-	row := s.db.QueryRowContext(ctx, `SELECT `+cols+` FROM sandboxes WHERE id=?`, id)
+	return s.getSandbox(ctx, s.db, id)
+}
+func (s *Store) getSandbox(ctx context.Context, q checkpointQuerier, id string) (*types.Sandbox, error) {
+	row := q.QueryRowContext(ctx, `SELECT `+cols+` FROM sandboxes WHERE id=?`, id)
 	sb, err := s.scan(row)
 	if err == sql.ErrNoRows {
 		return nil, nil

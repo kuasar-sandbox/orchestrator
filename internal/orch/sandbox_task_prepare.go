@@ -121,6 +121,11 @@ func (o *Orchestrator) launchArtifactSandbox(ctx context.Context, attempt *launc
 		o.logLaunchPhase(attempt, sb, "runner_commit_duration", commitFinished.Sub(commitStarted))
 	}
 	if err != nil {
+		// A full runner pool can fail before any run is assigned.
+		// No artifact has been handed off or inspected at this point.
+		if commitStarted.IsZero() {
+			return launchFailed("placement", err)
+		}
 		return launchFailed("artifact_prepare", err)
 	}
 	if sb.RunID == "" {

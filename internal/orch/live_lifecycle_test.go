@@ -384,7 +384,10 @@ func TestLiveExportEmptyImportSlotDoesNotDial(t *testing.T) {
 	}
 }
 
-type exitedLiveSupervisor struct{ publisherSupervisor }
+type exitedLiveSupervisor struct {
+	launcher.Launcher
+	publisherSupervisor
+}
 
 func (exitedLiveSupervisor) LiveGone(context.Context, string, launcher.LiveProcess) (bool, error) {
 	return true, nil
@@ -432,26 +435,44 @@ func TestLiveReconcileFreesIndependentReader(t *testing.T) {
 	if err = o.st.WithdrawLive(ctx, a, root); err != nil {
 		t.Fatal(err)
 	}
+	// The supervisor can still account for both dead publishers if one
+	// withdrawn publication has an unreadable plan.
+	installStoreTrigger(t, f.dbPath, `UPDATE live_publications SET plan=x'01' WHERE withdrawn=1`)
+	if _, err = o.st.LiveByExport(ctx, a.ExportID); err == nil {
+		t.Fatal("corrupt plan served")
+	}
 	if ok, err := o.st.DeleteCheckpoint(ctx, a.SandboxID, a.CheckpointID); !ok || err != nil {
 		t.Fatal(ok, err)
 	}
-	service := &liveService{o: o, supervisor: exitedLiveSupervisor{}}
+	o.cfg.Checkpoint.LiveListen.Enabled = false
+	o.lc = exitedLiveSupervisor{Launcher: o.lc}
 	// A slow storage helper holds A's lifecycle lock. Even the last
 	// reader of a deleted root may not hold up the accounting on B.
 	unlock := o.lifecycle.Lock(a.SandboxID)
+	var stop func()
 	done := make(chan error, 1)
-	go func() { done <- service.reconcile(ctx) }()
+	go func() {
+		var e error
+		stop, e = o.StartLiveService(ctx)
+		done <- e
+	}()
 	select {
 	case err = <-done:
+		unlock()
 	case <-time.After(3 * time.Second):
 		unlock()
 		<-done
-		service.wg.Wait()
+		if stop != nil {
+			stop()
+		}
 		t.Fatal("blocked on unrelated lifecycle lock")
 	}
-	defer func() { unlock(); service.wg.Wait() }()
 	if err != nil {
 		t.Fatal(err)
+	}
+	defer stop()
+	if sessions, e := o.st.LiveSessions(ctx); e != nil || len(sessions) != 0 {
+		t.Fatal("exited publishers still counted", sessions, e)
 	}
 	if _, err = o.st.ReserveLive(ctx, b, "whole", "", 2); err != nil {
 		t.Fatal("reader quota was not released", err)
@@ -551,5 +572,110 @@ func TestLiveDeletingParentHidesUnpublishedSibling(t *testing.T) {
 	o.cfg.Checkpoint.LiveListen.Enabled = true
 	if after, err := o.ListCheckpoints(ctx, key, sb.ID); err != nil || len(after) != 0 {
 		t.Fatal("after last release", after, err)
+	}
+}
+
+func TestLiveFirstImportRetriesAfterRunnerShortage(t *testing.T) {
+	ctx := t.Context()
+	dir, err := os.MkdirTemp("", "live-pool-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	o := migrationOrchestrator(t, dir, []byte("runtime"))
+	sb := migrationSandbox(t, dir, "short", strings.Repeat("a", 64), "")
+	runDir := sb.RunDir
+	sb.RunDir = ""
+	ref := manifest.NewLiveObjectRef([32]byte{3}).String()
+	sb.ResumeSource = types.ResumeSource{Kind: types.ResumeSourceSandbox, Ref: ref}
+	sb.Import = &types.ImportState{Imported: true, Original: sb.ResumeSource, Root: &livesource.Source{Route: livesource.Route{ExportID: "50000000-0000-4000-8000-000000000000", Address: "localhost:1"}, Refs: []string{ref}}}
+	if err = o.st.Put(ctx, sb); err != nil {
+		t.Fatal(err)
+	}
+	begin := func() {
+		if ok, e := o.st.BeginResume(ctx, sb.ID, 0, types.LaunchCold, runDir, "", ""); e != nil || !ok {
+			t.Fatal("resume", ok, e)
+		}
+		sb, err = o.st.Get(ctx, sb.ID)
+		if err != nil || sb == nil || !sb.Import.FirstLiveImport() {
+			t.Fatal("import lost", err)
+		}
+	}
+	begin()
+	limit := 1
+	pool := &runPool{capacity: &limit, runs: &runIndex{}}
+	o.runnerPool = &runPools{pools: []*runPool{pool}}
+	occupied := pool.runs.reserve(pool)
+	if occupied == nil {
+		t.Fatal("failed to reserve sole slot")
+	}
+	attempt := &launchAttempt{sid: sb.ID, kind: launchResume, ctx: ctx}
+	err = o.launchArtifactSandbox(ctx, attempt, sb, types.TemplateID{}, &launchPreparation{})
+	if err == nil || !strings.Contains(err.Error(), "no runner supply") || sb.RunID != "" {
+		t.Fatal("expected pre-assignment shortage", err)
+	}
+	if err = o.rollbackLaunch(attempt, sb, failedFirstLiveImport(sb, err)); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := o.st.Get(ctx, sb.ID)
+	if err != nil || saved.State != types.StatePaused || saved.InstanceID != sb.InstanceID || saved.ResumeSource != sb.ResumeSource || saved.RunID != "" || saved.DeadRunID != "" {
+		t.Fatal("temporary shortage consumed first import", err)
+	}
+	occupied.release()
+	begin()
+	if ok, e := o.st.BindStartingRunner(ctx, sb.ID, "retry"); e != nil || !ok {
+		t.Fatal("retry", ok, e)
+	}
+}
+
+func TestLiveListWhileLastReaderExits(t *testing.T) {
+	f, p, root := retainedLiveFixture(t, false)
+	o, ctx := f.o, t.Context()
+	o.cfg.Checkpoint.LiveListen.Enabled = true
+	l, err := o.st.ReserveLive(ctx, p, "whole", "", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.Boot, l.Invocation, l.PID, l.StartTicks = "boot", "reader", 42, 1
+	if err = o.st.IdentifyLive(ctx, l); err != nil {
+		t.Fatal(err)
+	}
+	if err = o.st.AdmitLive(ctx, l); err != nil {
+		t.Fatal(err)
+	}
+	if err = o.st.WithdrawLive(ctx, p, root); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := o.st.DeleteCheckpoint(ctx, p.SandboxID, p.CheckpointID); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	check := func() int {
+		rows, e := o.ListCheckpoints(ctx, f.apiKey, p.SandboxID)
+		if e != nil || len(rows) > 1 || len(rows) == 1 && (!rows[0].Deleting || rows[0].LiveSessions != 1 || rows[0].CheckpointID != p.CheckpointID) {
+			t.Error("inconsistent draining row", rows, e)
+		}
+		return len(rows)
+	}
+	if check() != 1 {
+		t.Fatal("reader missing")
+	}
+	var pending, ready sync.WaitGroup
+	start := make(chan struct{})
+	for range 32 {
+		ready.Add(1)
+		pending.Go(func() {
+			ready.Done()
+			<-start
+			for range 5 {
+				check()
+			}
+		})
+	}
+	ready.Wait()
+	close(start)
+	removed, err := o.st.FinishLive(ctx, l)
+	pending.Wait()
+	if err != nil || !removed || check() != 0 {
+		t.Fatal("last reader", err)
 	}
 }

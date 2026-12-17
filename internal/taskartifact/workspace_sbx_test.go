@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/chunker"
 	manifestcrypto "github.com/kuasar-sandbox/accelerator/pkg/manifest/crypto"
 	"gopkg.in/yaml.v3"
@@ -15,6 +16,7 @@ import (
 	"testing"
 
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
+	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 	"github.com/kuasar-sandbox/orchestrator/internal/configsock"
 	"github.com/kuasar-sandbox/orchestrator/internal/types"
@@ -370,5 +372,98 @@ func checkAppendedSavedArtifacts(t *testing.T, childRef string, child *rtconfig.
 		if e != nil || !bytes.Equal(out, want) {
 			t.Fatalf("wrong exported child bytes from %s: %v", c.mode, e)
 		}
+	}
+}
+
+// Any attempt to read the original (still remote) payload fails the test.
+type coldWorkspaceRoot struct{ fetch.Stream }
+
+func (*coldWorkspaceRoot) Size() uint64 { return 8 << 20 }
+
+func TestWorkspaceLivePayloadKeepsDataCold(t *testing.T) {
+	for _, overlay := range []bool{false, true} {
+		cfg := &rtconfig.PortableSandboxConfig{}
+		disk := &cfg.Boot.Root
+		disk.Base = "self"
+		lower := &disk.BaseFromRefs
+		if overlay {
+			disk.Base = "image"
+			disk.Overlay = &rtconfig.PortableOverlayConfig{Base: "self"}
+			lower = &disk.Overlay.BaseFromRefs
+		}
+		*lower = []string{"older", "oldest"}
+		root := &sandboxfile.Root{Portable: cfg, Payload: &coldWorkspaceRoot{}}
+		child, err := workspaceLivePayload(root, "parent")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if child.Size() != root.Payload.Size() || !reflect.DeepEqual(*lower, []string{"parent", "older", "oldest"}) {
+			t.Fatal("parent size or precedence", child.Size(), *lower)
+		}
+		run, err := child.RunAt(0, child.Size())
+		if err != nil || run.Kind() != sparse.Hole || run.End() != child.Size() {
+			t.Fatal("self must fall through over its full size", err)
+		}
+		*lower = make([]string, rtconfig.MaxPortableLayerRefs)
+		if payload, err := workspaceLivePayload(root, "parent"); err != nil || payload != root.Payload || len(*lower) != rtconfig.MaxPortableLayerRefs {
+			t.Fatal("full chain changed", err)
+		}
+	}
+}
+
+func TestWorkspaceLivePayloadRespectsWholeGraphLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		existing, added int
+		cold            bool
+	}{
+		{"one-left", 255, 0, true},
+		{"full", 256, 0, false},
+		{"last-ref-in-added-disk", 255, 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			digest := strings.Repeat("a", 64)
+			cfg := &rtconfig.PortableSandboxConfig{
+				Version:   2,
+				Boot:      rtconfig.PortableBootConfig{Kernel: "file://kernel@digest:" + digest, Runtime: "file://runtime@digest:" + digest, Root: rtconfig.PortableRootConfig{Base: "self"}},
+				Resources: rtconfig.PortableResourcesConfig{Capacity: rtconfig.CapacityConfig{CPU: 1, Memory: "128MiB"}, Allocatable: rtconfig.AllocatableConfig{CPU: 1, Memory: "128MiB"}},
+				Launch:    rtconfig.PortableLaunchConfig{Exec: "/bin/true", Workdir: "/", Restart: "never"},
+			}
+			idx := 0
+			addDisk := func(count int) {
+				name := fmt.Sprintf("data%d", len(cfg.Boot.Disks))
+				d := rtconfig.PortableDiskConfig{Name: name, PureBlock: true}
+				for range count {
+					idx++
+					ref := fmt.Sprintf("manifest://%064x", idx)
+					if d.Base == "" {
+						d.Base = ref
+					} else {
+						d.BaseFromRefs = append(d.BaseFromRefs, ref)
+					}
+				}
+				cfg.Boot.Disks = append(cfg.Boot.Disks, d)
+				cfg.Mounts = append(cfg.Mounts, rtconfig.MountConfig{Type: "disk", Source: name, Target: "/" + name})
+			}
+			for left := tc.existing; left > 0; left -= 64 {
+				addDisk(min(64, left))
+			}
+			if tc.added > 0 {
+				addDisk(tc.added)
+			}
+			cfg.Boot.Disks = append(cfg.Boot.Disks, rtconfig.PortableDiskConfig{Name: "extra", Slot: &rtconfig.DiskSlotConfig{}})
+			cfg.Mounts = append(cfg.Mounts, rtconfig.MountConfig{Type: "disk", Source: "extra", Target: "/extra"})
+			root := &sandboxfile.Root{Portable: cfg, Payload: &coldWorkspaceRoot{}}
+			payload, err := workspaceLivePayload(root, "manifest://"+digest)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := rtconfig.MarshalPortableSandboxConfig(cfg); err != nil {
+				t.Fatal(err)
+			}
+			if (payload != root.Payload) != tc.cold || (len(cfg.Boot.Root.BaseFromRefs) == 1) != tc.cold {
+				t.Fatal("unexpected parent decision")
+			}
+		})
 	}
 }

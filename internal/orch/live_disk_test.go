@@ -5,6 +5,7 @@ import (
 	"errors"
 	"github.com/kuasar-sandbox/orchestrator/internal/configresolve"
 	"github.com/kuasar-sandbox/orchestrator/internal/workspace"
+	"net"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -125,6 +126,74 @@ func TestLiveDiskReconcileWithoutUpstream(t *testing.T) {
 				}
 			} else if len(bindings) != 1 || bindings[0].Pending != (tc.reply == ctl.ErrDiskPending) || bindings[0].Disk.Base != root {
 				t.Fatal("lost saved intent")
+			}
+		})
+	}
+}
+
+func TestAttachLiveChecksDeclaredSizeBeforeDial(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		capacity int64
+		want     error
+		dials    int32
+	}{
+		{"mismatch", 16384, api.ErrWorkspaceConflict, 0},
+		{"matching", 8192, api.ErrWorkspaceUnavailable, 1},
+		{"dynamic", 0, api.ErrWorkspaceUnavailable, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o, sb, _ := runningWorkspaceFixture(t)
+			dir, err := os.MkdirTemp("", "slot-")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer os.RemoveAll(dir)
+			o.cfg.Paths.RunRoot = dir
+			path := o.diskSocket(sb)
+			if err = os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+				t.Fatal(err)
+			}
+			var inventory, dials atomic.Int32
+			slot := ctl.DiskState{Name: "project", State: "unbound"}
+			if tc.capacity != 0 {
+				slot.SizeBytes = &tc.capacity
+			}
+			srv := &ctl.Server{Path: path, DiskListHandler: func() (ctl.DiskStateReport, error) {
+				inventory.Add(1)
+				return ctl.DiskStateReport{Disks: []ctl.DiskState{slot}}, nil
+			}}
+			if err = srv.Listen(); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			done := make(chan error, 1)
+			go func() { done <- srv.Serve(ctx) }()
+			defer func() {
+				cancel()
+				srv.Stop()
+				if err := <-done; err != nil {
+					t.Error(err)
+				}
+			}()
+			publisher, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer publisher.Close()
+			go func() {
+				if c, err := publisher.Accept(); err == nil {
+					dials.Add(1)
+					c.Close()
+				}
+			}()
+			root := manifest.NewLiveObjectRef([32]byte{9}).String()
+			src := livesource.Source{Route: livesource.Route{ExportID: uuid.NewString(), Address: publisher.Addr().String()}, DiskName: "work", Refs: []string{root}}
+			size := int64(8192)
+			d := rtconfig.DiskV1{Kind: "disk", Version: 1, Size: &size, Base: root}
+			err = o.attachLive(ctx, sb, sb.WorkspacePlan[0], d, src, nil)
+			if !errors.Is(err, tc.want) || inventory.Load() != 1 || dials.Load() != tc.dials {
+				t.Fatal("attach", err, "queries", inventory.Load(), "dials", dials.Load())
 			}
 		})
 	}

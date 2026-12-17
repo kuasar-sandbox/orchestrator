@@ -404,3 +404,52 @@ func TestLiveResetAfterExitBeforeRunningCommit(t *testing.T) {
 		})
 	}
 }
+
+func TestLiveRepeatedIssueWithdrawalAndDeleteRace(t *testing.T) {
+	ctx, s := t.Context(), testStore(t)
+	p, root := liveFixture(t, s, "reissue", 1)
+	for range 2 {
+		if err := s.ConfirmLive(ctx, p, root); err != nil {
+			t.Fatal("reissue", err)
+		}
+	}
+	if err := s.ConfirmLive(ctx, p, types.ResumeSource{}); !errors.Is(err, ErrLiveStale) {
+		t.Fatal("different root", err)
+	}
+	for range 2 {
+		if err := s.WithdrawLive(ctx, p, root); err != nil {
+			t.Fatal("idempotent withdrawal", err)
+		}
+	}
+	if err := s.ConfirmLive(ctx, p, root); !errors.Is(err, ErrLiveStale) {
+		t.Fatal("withdrawal lost", err)
+	}
+	current, err := s.LiveByExport(ctx, p.ExportID)
+	if err != nil || current.Revision != p.Revision+1 || !current.Withdrawn {
+		t.Fatal("unexpected revision", err)
+	}
+	reopened, err := current.Next(time.Now().UnixMilli(), 0, 1, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sb, err := s.Get(ctx, p.SandboxID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := make(chan struct{})
+	done := make(chan error, 1)
+	go func() { <-start; done <- s.PublishLive(ctx, reopened, root) }()
+	close(start)
+	accepted, delErr := s.BeginSandboxDelete(ctx, sb)
+	pubErr := <-done
+	if pubErr == nil {
+		if accepted || !errors.Is(delErr, ErrLiveProtected) {
+			t.Fatal("publication won without a protected conflict", accepted, delErr)
+		}
+		if err = s.WithdrawLive(ctx, p, root); !errors.Is(err, ErrLiveStale) {
+			t.Fatal("stale withdrawal closed a new generation", err)
+		}
+	} else if !errors.Is(pubErr, ErrLiveStale) || !accepted || delErr != nil {
+		t.Fatal("delete must fence publication", pubErr, accepted, delErr)
+	}
+}

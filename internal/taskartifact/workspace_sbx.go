@@ -1,6 +1,7 @@
 package taskartifact
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
+	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 	"github.com/kuasar-sandbox/orchestrator/internal/configsock"
 	"github.com/kuasar-sandbox/orchestrator/internal/workspacedisk"
 
@@ -49,7 +51,7 @@ func prepareWorkspaceSandbox(ctx context.Context, spec configsock.ArtifactPrepar
 			return "", nil, err
 		}
 	}
-	root, err := workspaceRoot(ctx, spec.RootRef, storage, locations, spec.RelativeDir)
+	root, parent, err := workspaceRoot(ctx, spec.RootRef, storage, locations, spec.RelativeDir)
 	if err != nil {
 		return "", nil, err
 	}
@@ -129,11 +131,17 @@ func prepareWorkspaceSandbox(ctx context.Context, spec configsock.ArtifactPrepar
 		child.Metadata = make(map[string]string)
 	}
 	child.Metadata[workspace.Namespace] = workspace.TopologyJSON(captured)
+	// Count all saved and newly appended disks before spending one
+	// more reference on the embedded parent.
+	payload, err := workspaceLivePayload(root, parent)
+	if err != nil {
+		return "", nil, err
+	}
 	content, err := rtconfig.MarshalPortableSandboxConfig(child)
 	if err != nil {
 		return "", nil, err
 	}
-	source, err := sandboxfile.BuildSourceContext(ctx, root.Payload, root.ImageConfig, content)
+	source, err := sandboxfile.BuildSourceContext(ctx, payload, root.ImageConfig, content)
 	if err != nil {
 		return "", nil, err
 	}
@@ -144,27 +152,61 @@ func prepareWorkspaceSandbox(ctx context.Context, spec configsock.ArtifactPrepar
 // A Live E already names immutable layers. Bind them to the exact receiver
 // before writing the child E, so its disks outlive the metadata view without
 // materializing them on the critical path. StageDiskTable still relocates.
-func workspaceRoot(ctx context.Context, raw string, storage *artifact.ProcessStorage, locations rtconfig.RefLocations, directory string) (*sandboxfile.Root, error) {
+func workspaceRoot(ctx context.Context, raw string, storage *artifact.ProcessStorage, locations rtconfig.RefLocations, directory string) (*sandboxfile.Root, string, error) {
 	if !strings.HasPrefix(raw, "live://") {
-		return stageSandboxRoot(ctx, raw, storage, locations, directory)
+		root, err := stageSandboxRoot(ctx, raw, storage, locations, directory)
+		return root, "", err
 	}
 	ref, err := manifest.ParseBaseRef(raw)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	stream, view, err := storage.OpenLive(ctx, ref)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	root, err := sandboxfile.Open(ctx, stream)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	root.Portable, err = view.ScopeLiveGraph(root.Portable)
 	if err != nil {
-		return nil, errors.Join(err, root.Close())
+		return nil, "", errors.Join(err, root.Close())
 	}
-	return root, nil
+	parent, err := view.ScopeLiveRef(raw)
+	if err != nil {
+		return nil, "", errors.Join(err, root.Close())
+	}
+	return root, parent, nil
+}
+
+// Keep the embedded ext4 data in the authenticated parent. The new self
+// layer consists entirely of holes, so reads fall through to the parent
+// payload and then its original lower layers. Direct EROFS images require
+// their embedded config and a full chain cannot accept another lower.
+func workspaceLivePayload(root *sandboxfile.Root, parent string) (sparse.Source, error) {
+	disk := &root.Portable.Boot.Root
+	var refs *[]string
+	switch {
+	case parent == "" || root.ImageConfig != nil:
+		return root.Payload, nil
+	case disk.Base == "self":
+		refs = &disk.BaseFromRefs
+	case disk.Overlay != nil && disk.Overlay.Base == "self":
+		refs = &disk.Overlay.BaseFromRefs
+	default:
+		return root.Payload, nil
+	}
+	if len(*refs) >= rtconfig.MaxPortableLayerRefs || len(workspacedisk.PortableArtifactRefs(root.Portable)) >= rtconfig.MaxPortableArtifactRefs {
+		return root.Payload, nil
+	}
+	size := root.Payload.Size()
+	holes, err := sparse.NewSource(bytes.NewReader(nil), size, []sparse.Extent{{Size: size}})
+	if err != nil {
+		return nil, err
+	}
+	*refs = append([]string{parent}, (*refs)...)
+	return holes, nil
 }
 
 func copyWorkspaceLayer(ctx context.Context, raw string, storage *artifact.ProcessStorage, locations rtconfig.RefLocations, sink *snapshot.FileSink) (_ string, retErr error) {

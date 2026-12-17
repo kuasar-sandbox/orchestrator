@@ -181,3 +181,29 @@ func TestLiveReceiveDoesNotHoldDiagnosticPipe(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// An interrupted first Create can leave only the user's selection in the
+// plan after Reset. The recovered E still owns the inherited disk.
+func TestPausedExportUsesRecoveredTable(t *testing.T) {
+	o, sb, key := runningWorkspaceFixture(t)
+	sb.State = types.StatePaused
+	sb.WorkspacePlan[0].Name = "reserved"
+	sb.ResumeSource = types.ResumeSource{Kind: types.ResumeSourceSandbox, Ref: "manifest://" + strings.Repeat("e", 64)}
+	if err := o.st.Put(t.Context(), sb); err != nil {
+		t.Fatal(err)
+	}
+	size := int64(8192)
+	disk := rtconfig.DiskV1{Kind: "disk", Version: 1, Size: &size, Base: "manifest://" + strings.Repeat("a", 64)}
+	file := installWorkspaceResult(t, o, workspacedisk.Result{Disk: &disk, Report: &artifact.DiskReport{Refs: true, DiskRefs: []string{disk.Base}, RemovedRefs: []string{}}})
+	if _, err := o.ExportWorkspace(t.Context(), sb.ID, key, "work", api.WorkspaceExportOptions{}); err != nil {
+		t.Fatal("inherited disk", err)
+	}
+	var req workspacedisk.Request
+	if raw, err := os.ReadFile(file + ".request"); err != nil || json.Unmarshal(raw, &req) != nil || req.Name != "work" || req.Source != sb.ResumeSource.Ref {
+		t.Fatal("did not select inherited disk from E", err)
+	}
+	installWorkspaceResult(t, o, workspacedisk.Result{Error: "not_found"})
+	if _, err := o.ExportWorkspace(t.Context(), sb.ID, key, "missing", api.WorkspaceExportOptions{}); !errors.Is(err, api.ErrNotFound) {
+		t.Fatal("unknown disk", err)
+	}
+}
