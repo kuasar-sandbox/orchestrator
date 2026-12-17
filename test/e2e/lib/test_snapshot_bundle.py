@@ -80,25 +80,35 @@ class SnapshotBundleGraph(unittest.TestCase):
                                     text=True, capture_output=True, timeout=5)
             self.assertNotEqual(result.returncode, 0)
 
-    def test_local_bundle_capture_has_a_new_carrier_with_or_without_runtime_metadata(self):
+    def test_bundle_delivery_retains_new_local_snapshot_and_sandbox(self):
         annotation = "@runtime:runtime.bundle:digest:" + "1" * 64
-        for marker in ("PY_BUNDLE_LOCAL_B", "PY_BUNDLE_LOCAL_C"):
-            parser = shipped_assertion(marker)
-            with tempfile.TemporaryDirectory() as directory:
-                cfg = Path(directory) / "config.json"
-                cfg.write_text('{"FromRefs":[]}')
-                for suffix in ("", annotation):
-                    before = ["paused", "snapshot", "file://" + A + ".bundle@manifest:" + A, "old-E", ""]
-                    after = ["paused", "snapshot", "file://" + B + ".bundle@manifest:" + B + suffix, "new-E", ""]
-                    def run():
+        with tempfile.TemporaryDirectory() as directory:
+            cfg = Path(directory) / "config.json"
+            cfg.write_text('{"FromRefs":[]}')
+            for marker in ("PY_BUNDLE_LOCAL_B", "PY_BUNDLE_LOCAL_C"):
+                parser = shipped_assertion(marker)
+                for scheme in ("digest", "hmac"):
+                    old_s = f"file://{A}.snapshot@{scheme}:{A}"
+                    new_s = f"file://{B}.snapshot@{scheme}:{B}"
+                    old_e = f"file://{BASE}.sandbox@{scheme}:{BASE}"
+                    new_e = f"file://{LOWER}.sandbox@{scheme}:{LOWER}"
+
+                    def run(snapshot, sandbox, previous=old_s):
+                        before = ["paused", "snapshot", previous, old_e, ""]
+                        after = ["paused", "snapshot", snapshot, sandbox, ""]
                         return subprocess.run([sys.executable, "-", str(cfg), str(cfg),
                                                json.dumps(before), json.dumps(after), B],
                                               input=parser, text=True, capture_output=True, timeout=5)
-                    result = run()
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    # Changing only scheduling metadata cannot stand in for a new S.
-                    before[2] = "file://" + B + ".bundle@manifest:" + B
-                    self.assertNotEqual(run().returncode, 0)
+
+                    with self.subTest(marker=marker, scheme=scheme):
+                        for suffix in ("", annotation):
+                            result = run(new_s + suffix, new_e)
+                            self.assertEqual(result.returncode, 0, result.stderr)
+                        # Runtime metadata alone cannot stand in for a new S.
+                        self.assertNotEqual(run(new_s + annotation, new_e, previous=new_s).returncode, 0)
+                        self.assertNotEqual(run(new_s, old_e).returncode, 0)
+                        self.assertNotEqual(run(f"file://{B}.bundle@manifest:{B}", new_e).returncode, 0)
+                        self.assertNotEqual(run(new_s, f"file://{LOWER}.bundle@manifest:{LOWER}").returncode, 0)
 
     def test_runtime_declaration_does_not_change_root_identity(self):
         annotation = "@runtime:sandbox-runtime.bundle:digest:" + "1" * 64
