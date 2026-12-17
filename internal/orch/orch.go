@@ -2675,6 +2675,14 @@ func (o *Orchestrator) SandboxTaskSpecFor(ctx context.Context, sandboxID, runID 
 	if sb.ResumeSource.Empty() && tmpl.Kind == types.KindSbx && sb.LaunchMode == types.LaunchCold && len(sb.WorkspacePlan) > 0 {
 		response.Prepare.SBXCreateWorkspaces = sb.WorkspacePlan
 		response.Prepare.SBXCreateMounts = cfgSpec.Mounts
+		if strings.HasPrefix(taskRootRef, "live://") {
+			cfgSpec.WorkspacePlan = sb.WorkspacePlan
+			p := sandboxcfg.Params{Spec: cfgSpec, EnvVars: sb.Env, Network: cfgSpec.Network, Cmdline: o.cfg.Sandbox.Boot.Cmdline}
+			response.Prepare.SBXCreateOverrideBytes, err = p.SandboxCreateOverrideBytes()
+			if err != nil {
+				return nil, false, fmt.Errorf("orch: size Live Create overrides: %w", err)
+			}
+		}
 	}
 	if (sb.ResumeSource.Empty() && tmpl.Kind == types.KindSnp || sb.Import != nil && !sb.Import.EverRan) && sb.LaunchMode == types.LaunchMemory {
 		runtimePath, err := filepath.Abs(o.runtimeFileFor(sb.Profile))

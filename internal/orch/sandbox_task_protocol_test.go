@@ -2,6 +2,7 @@ package orch
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -16,9 +17,11 @@ import (
 	"github.com/kuasar-sandbox/orchestrator/internal/config"
 	"github.com/kuasar-sandbox/orchestrator/internal/configsock"
 	"github.com/kuasar-sandbox/orchestrator/internal/nodepath"
+	"github.com/kuasar-sandbox/orchestrator/internal/sandboxcfg"
 	"github.com/kuasar-sandbox/orchestrator/internal/store"
 	"github.com/kuasar-sandbox/orchestrator/internal/types"
 	"github.com/kuasar-sandbox/orchestrator/internal/vswitch"
+	"github.com/kuasar-sandbox/orchestrator/internal/workspace"
 )
 
 type blockedRestoreVS struct {
@@ -536,6 +539,43 @@ func TestSandboxTaskBootstrapUsesExactRunAndDoesNoArtifactIO(t *testing.T) {
 	task, found, err = o.SandboxTaskSpecFor(context.Background(), sb.ID, sb.RunID)
 	if err != nil || !found || task.Prepare.AbsoluteDeadlineUnixNano != 0 {
 		t.Fatalf("default bootstrap must follow attempt owner: %+v/%v", task, err)
+	}
+}
+
+func TestSandboxTaskBootstrapReservesLiveCreateOverrides(t *testing.T) {
+	ctx := t.Context()
+	o := testOrchCfg(t, &config.Config{})
+	key := strings.Repeat("7", 64)
+	content := strings.Repeat("x", 32000)
+	files, err := json.Marshal([]map[string]string{{"path": "/request", "content": content}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sb := &types.Sandbox{
+		ID: "live-override", Profile: types.ProfileBare, State: types.StateStarting, RunID: "run-current", LaunchMode: types.LaunchCold,
+		TemplateID:    types.TemplateID{Profile: types.ProfileBare, Kind: types.KindSbx, Ref: "manifest://" + strings.Repeat("a", 64)}.String(),
+		Import:        &types.ImportState{Template: true, Original: types.ResumeSource{Kind: types.ResumeSourceSandbox, Ref: "live://" + strings.Repeat("a", 42) + "A"}},
+		WorkspacePlan: []workspace.Prepared{{Name: "extra", Mounts: []workspace.Mount{{Path: "/extra"}}}},
+		Metadata:      map[string]string{sandboxcfg.NsFiles: string(files)}, Env: map[string]string{"PAYLOAD": content},
+		RunDir: t.TempDir(), BaseDir: t.TempDir(), APISecret: deriveTestAPISecret(t, key), ManifestKey: key,
+	}
+	materializeTestSandboxCredentials(t, sb)
+	if err = o.st.InsertSandbox(ctx, sb); err != nil {
+		t.Fatal(err)
+	}
+	attempt, err := o.launches.Claim(ctx, sb.ID, launchCreate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer o.launches.Finish(attempt, nil)
+	attempt.SetRunID(sb.RunID)
+	task, found, err := o.SandboxTaskSpecFor(ctx, sb.ID, sb.RunID)
+	if err != nil || !found || task.Prepare == nil {
+		t.Fatal("bootstrap", found, err)
+	}
+	raw, err := json.Marshal(task.Prepare)
+	if err != nil || len(raw) >= len(content) || task.Prepare.SBXCreateOverrideBytes < 2*len(content) {
+		t.Fatal("expected only a size estimate for files and environment", len(raw), task.Prepare.SBXCreateOverrideBytes, err)
 	}
 }
 

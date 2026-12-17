@@ -2,6 +2,7 @@ package orch
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"github.com/kuasar-sandbox/orchestrator/internal/configresolve"
 	"github.com/kuasar-sandbox/orchestrator/internal/workspace"
@@ -15,6 +16,7 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
 	"github.com/kuasar-sandbox/orchestrator/internal/api"
 	"github.com/kuasar-sandbox/orchestrator/internal/livesource"
+	"github.com/kuasar-sandbox/orchestrator/internal/migrationtoken"
 	"github.com/kuasar-sandbox/orchestrator/internal/types"
 	rtconfig "github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/ctl"
@@ -196,5 +198,48 @@ func TestAttachLiveChecksDeclaredSizeBeforeDial(t *testing.T) {
 				t.Fatal("attach", err, "queries", inventory.Load(), "dials", dials.Load())
 			}
 		})
+	}
+}
+
+func TestAttachLiveSavedCapacity(t *testing.T) {
+	o, sb, key := runningWorkspaceFixture(t)
+	ctx := t.Context()
+	binDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(binDir, "sandbox-ctl"), []byte("#!/bin/sh\ncat >/dev/null\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	o.SetExecutables(configresolve.ExecutablesForNodeCtl(filepath.Join(binDir, "node-ctl")))
+	root := manifest.NewLiveObjectRef([32]byte{9}).String()
+	src := livesource.Source{Route: livesource.Route{ExportID: uuid.NewString(), Address: "127.0.0.1:1"}, DiskName: "work"}
+	size := int64(8192)
+	d := rtconfig.DiskV1{Kind: "disk", Version: 1, Base: root, Size: &size}
+	w := migrationtoken.LiveWorkspace{Kind: "live-workspace", Version: 1, Source: src, Disk: d}
+	inventory, err := w.Inventory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := newLiveDisk("project", d, inventory, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.Attempt, b.Run = ctl.NewBindAttemptID(), sb.RunID
+	sb.Import = &types.ImportState{EverRan: true, Disks: []types.LiveDiskBinding{b}}
+	if err = o.st.SaveImport(ctx, sb); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []int64{16384, 8192} {
+		w.Disk.Size = &n
+		token, err := migrationtoken.SealLiveWorkspace(ctx, migrationtoken.KeyMaterial{APISecret: sb.APISecret, ManifestKey: sb.ManifestKey}, w)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := json.Marshal(map[string]string{"migrationToken": token})
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = o.AttachWorkspace(ctx, sb.ID, key, "project", body)
+		if (n == size && err != nil) || (n != size && !errors.Is(err, api.ErrWorkspaceConflict)) {
+			t.Errorf("requested %d for saved %d: %v", n, size, err)
+		}
 	}
 }
