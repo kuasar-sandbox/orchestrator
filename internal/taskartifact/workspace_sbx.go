@@ -131,8 +131,7 @@ func prepareWorkspaceSandbox(ctx context.Context, spec configsock.ArtifactPrepar
 		child.Metadata = make(map[string]string)
 	}
 	child.Metadata[workspace.Namespace] = workspace.TopologyJSON(captured)
-	// Count all saved and newly appended disks before spending one
-	// more reference on the embedded parent.
+	// The checkpoint budget includes both saved and newly appended disks.
 	payload, err := workspaceLivePayload(root, parent)
 	if err != nil {
 		return "", nil, err
@@ -197,7 +196,7 @@ func workspaceLivePayload(root *sandboxfile.Root, parent string) (sparse.Source,
 	default:
 		return root.Payload, nil
 	}
-	if len(*refs) >= rtconfig.MaxPortableLayerRefs || len(workspacedisk.PortableArtifactRefs(root.Portable)) >= rtconfig.MaxPortableArtifactRefs {
+	if !canAddLiveParent(root.Portable, len(*refs)) {
 		return root.Payload, nil
 	}
 	size := root.Payload.Size()
@@ -207,6 +206,31 @@ func workspaceLivePayload(root *sandboxfile.Root, parent string) (sparse.Source,
 	}
 	*refs = append([]string{parent}, (*refs)...)
 	return holes, nil
+}
+
+// The parent costs one reference now. Managed startup binds self to the
+// derived file, which becomes another lower on the next checkpoint export.
+func canAddLiveParent(cfg *rtconfig.PortableSandboxConfig, rootLowers int) bool {
+	const extra = 2
+	if rootLowers+extra > rtconfig.MaxPortableLayerRefs {
+		return false
+	}
+	refs := len(workspacedisk.PortableArtifactRefs(cfg)) + extra
+	if refs > rtconfig.MaxPortableArtifactRefs {
+		return false
+	}
+	// Materialization adds a top per bound disk. Only a full pure block
+	// chain collapses to one top, and only after the startup check above.
+	for _, disk := range cfg.Boot.Disks {
+		if disk.Unbound() {
+			continue
+		}
+		if disk.PureBlock && len(disk.BaseFromRefs) == rtconfig.MaxPortableLayerRefs {
+			refs -= 1 + len(disk.BaseFromRefs)
+		}
+		refs++
+	}
+	return refs <= rtconfig.MaxPortableArtifactRefs
 }
 
 func copyWorkspaceLayer(ctx context.Context, raw string, storage *artifact.ProcessStorage, locations rtconfig.RefLocations, sink *snapshot.FileSink) (_ string, retErr error) {

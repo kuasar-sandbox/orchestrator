@@ -413,13 +413,28 @@ func TestWorkspaceLivePayloadKeepsDataCold(t *testing.T) {
 
 func TestWorkspaceLivePayloadRespectsWholeGraphLimit(t *testing.T) {
 	for _, tc := range []struct {
-		name            string
-		existing, added int
-		cold            bool
+		name          string
+		rootLowers    int
+		overlay       bool
+		diskRefs      []int // Includes each disk's base.
+		cold          bool
+		existingLimit string
 	}{
-		{"one-left", 255, 0, true},
-		{"full", 256, 0, false},
-		{"last-ref-in-added-disk", 255, 1, false},
+		{"root-at-limit", 62, false, nil, true, ""},
+		{"root-one-left", 63, false, nil, false, ""},
+		{"root-full", 64, false, nil, false, "export"},
+		{"overlay-at-limit", 62, true, nil, true, ""},
+		{"overlay-one-left", 63, true, nil, false, ""},
+		{"export-at-limit", 0, false, []int{64, 64, 64, 58}, true, ""},
+		{"export-one-over", 0, false, []int{64, 64, 64, 59}, false, ""},
+		{"added-disk-top", 0, false, []int{64, 64, 64, 57, 1}, false, ""},
+		// A pure block disk with 64 lowers collapses at export, but its
+		// 65 references are still present during startup.
+		{"startup-at-limit", 0, false, []int{65, 64, 64, 61}, true, ""},
+		{"startup-one-over", 0, false, []int{65, 64, 64, 62}, false, ""},
+		{"one-left", 0, false, []int{64, 64, 64, 63}, false, "export"},
+		{"full", 0, false, []int{64, 64, 64, 64}, false, "startup"},
+		{"last-ref-in-added-disk", 0, false, []int{64, 64, 64, 63, 1}, false, "startup"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			digest := strings.Repeat("a", 64)
@@ -430,26 +445,28 @@ func TestWorkspaceLivePayloadRespectsWholeGraphLimit(t *testing.T) {
 				Launch:    rtconfig.PortableLaunchConfig{Exec: "/bin/true", Workdir: "/", Restart: "never"},
 			}
 			idx := 0
-			addDisk := func(count int) {
+			nextRef := func() string {
+				idx++
+				return fmt.Sprintf("manifest://%064x", idx)
+			}
+			lowers := &cfg.Boot.Root.BaseFromRefs
+			if tc.overlay {
+				cfg.Boot.Root.Base = nextRef()
+				cfg.Boot.Root.Overlay = &rtconfig.PortableOverlayConfig{Base: "self"}
+				lowers = &cfg.Boot.Root.Overlay.BaseFromRefs
+			}
+			for range tc.rootLowers {
+				*lowers = append(*lowers, nextRef())
+			}
+			for _, count := range tc.diskRefs {
 				name := fmt.Sprintf("data%d", len(cfg.Boot.Disks))
 				d := rtconfig.PortableDiskConfig{Name: name, PureBlock: true}
-				for range count {
-					idx++
-					ref := fmt.Sprintf("manifest://%064x", idx)
-					if d.Base == "" {
-						d.Base = ref
-					} else {
-						d.BaseFromRefs = append(d.BaseFromRefs, ref)
-					}
+				d.Base = nextRef()
+				for range count - 1 {
+					d.BaseFromRefs = append(d.BaseFromRefs, nextRef())
 				}
 				cfg.Boot.Disks = append(cfg.Boot.Disks, d)
 				cfg.Mounts = append(cfg.Mounts, rtconfig.MountConfig{Type: "disk", Source: name, Target: "/" + name})
-			}
-			for left := tc.existing; left > 0; left -= 64 {
-				addDisk(min(64, left))
-			}
-			if tc.added > 0 {
-				addDisk(tc.added)
 			}
 			cfg.Boot.Disks = append(cfg.Boot.Disks, rtconfig.PortableDiskConfig{Name: "extra", Slot: &rtconfig.DiskSlotConfig{}})
 			cfg.Mounts = append(cfg.Mounts, rtconfig.MountConfig{Type: "disk", Source: "extra", Target: "/extra"})
@@ -458,11 +475,40 @@ func TestWorkspaceLivePayloadRespectsWholeGraphLimit(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			if (payload != root.Payload) != tc.cold || (len(*lowers) == tc.rootLowers+1) != tc.cold {
+				t.Fatal("unexpected parent decision")
+			}
 			if _, err := rtconfig.MarshalPortableSandboxConfig(cfg); err != nil {
 				t.Fatal(err)
 			}
-			if (payload != root.Payload) != tc.cold || (len(cfg.Boot.Root.BaseFromRefs) == 1) != tc.cold {
-				t.Fatal("unexpected parent decision")
+			// Full inputs already lack space for the immutable root binding.
+			cp, err := cfg.Checkpointed("file://derived.sandbox@digest:" + digest)
+			if tc.existingLimit == "startup" {
+				if err == nil {
+					t.Fatal("expected the original startup limit")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal("startup", err)
+			}
+			tops := make([]string, len(cp.Boot.Disks))
+			for i, disk := range cp.Boot.Disks {
+				if disk.Unbound() {
+					continue
+				}
+				if disk.PureBlock && len(disk.BaseFromRefs) == rtconfig.MaxPortableLayerRefs {
+					cp.Boot.Disks[i].PortableRootConfig = rtconfig.PortableRootConfig{}
+				}
+				tops[i] = nextRef()
+			}
+			_, err = cp.MaterializedCheckpoint(tops)
+			if tc.existingLimit == "export" {
+				if err == nil {
+					t.Fatal("expected the original export limit")
+				}
+			} else if err != nil {
+				t.Fatal("export", err)
 			}
 		})
 	}
