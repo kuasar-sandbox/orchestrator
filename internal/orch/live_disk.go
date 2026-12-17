@@ -159,6 +159,11 @@ func (o *Orchestrator) attachLive(ctx context.Context, sb *types.Sandbox, entry 
 			if saved.Attempt == "" || saved.Source.ExportID != src.ExportID || saved.Source.DiskName != src.DiskName || saved.Disk.Identity() != d.Identity() {
 				return api.ErrWorkspaceConflict
 			}
+			// Live workspace tokens carry an explicit size. Disk identity
+			// omits it, and this path does not call the runtime again.
+			if d.Size != nil && (saved.Disk.Size == nil || *saved.Disk.Size != *d.Size) {
+				return api.ErrWorkspaceConflict
+			}
 			return o.drainWorkspace(ctx, sb, entry)
 		}
 	}
