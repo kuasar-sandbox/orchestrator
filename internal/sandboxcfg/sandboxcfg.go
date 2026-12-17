@@ -588,20 +588,35 @@ func (p Params) BuildSandboxHostConfig() (*SandboxHostConfig, error) {
 		if err := ValidateLaunchForProfile(p.Template.Profile, p.Spec); err != nil {
 			return nil, err
 		}
-		c.Launch = p.Spec.launchOverlay(p.EnvVars)
-		c.Mounts = append([]rtconfig.MountConfig(nil), p.Spec.Mounts...)
-		c.Files = append([]rtconfig.FileConfig(nil), p.Spec.Files...)
-		c.Init = append([]rtconfig.InitConfig(nil), p.Spec.Init...)
-		c.Metadata = workspace.SetTopology(p.buildMetadata(), p.Spec.WorkspacePlan)
-		if len(c.Mounts) > 0 {
-			for _, e := range p.Spec.WorkspacePlan {
-				for _, m := range e.Mounts {
-					c.Mounts = append(c.Mounts, rtconfig.MountConfig{Type: "disk", Source: e.Name, Target: m.Path, Subpath: m.Subpath})
-				}
+		p.applySandboxCreateOverrides(c)
+	}
+	return c, nil
+}
+
+// SandboxCreateOverrideBytes estimates the persistent host fields added after
+// artifact preparation. Count replacements in full because the conductor has
+// no access to the original tenant config. Only the size crosses into Prepare.
+func (p Params) SandboxCreateOverrideBytes() (int, error) {
+	c := &SandboxHostConfig{}
+	c.Boot.Cmdline = p.Cmdline
+	p.applySandboxCreateOverrides(c)
+	raw, err := yaml.Marshal(c)
+	return len(raw), err
+}
+
+func (p Params) applySandboxCreateOverrides(c *SandboxHostConfig) {
+	c.Launch = p.Spec.launchOverlay(p.EnvVars)
+	c.Mounts = append([]rtconfig.MountConfig(nil), p.Spec.Mounts...)
+	c.Files = append([]rtconfig.FileConfig(nil), p.Spec.Files...)
+	c.Init = append([]rtconfig.InitConfig(nil), p.Spec.Init...)
+	c.Metadata = workspace.SetTopology(p.buildMetadata(), p.Spec.WorkspacePlan)
+	if len(c.Mounts) > 0 {
+		for _, e := range p.Spec.WorkspacePlan {
+			for _, m := range e.Mounts {
+				c.Mounts = append(c.Mounts, rtconfig.MountConfig{Type: "disk", Source: e.Name, Target: m.Path, Subpath: m.Subpath})
 			}
 		}
 	}
-	return c, nil
 }
 
 // BuildSnapshotHostConfig renders only fields admitted by ApplyRestoreRules.

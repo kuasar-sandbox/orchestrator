@@ -50,6 +50,8 @@ type ArtifactPrepareSpec struct {
 	SnapshotRuntime     string                 `json:"snapshot_runtime,omitempty"`
 	SBXCreateWorkspaces []workspace.Prepared   `json:"sbx_create_workspaces,omitempty"`
 	SBXCreateMounts     []rtconfig.MountConfig `json:"sbx_create_mounts,omitempty"`
+	// Size only. Persistent Create overrides are applied after Prepare.
+	SBXCreateOverrideBytes int `json:"sbx_create_override_bytes,omitempty"`
 	// PreflightImageBundle is Build-only. It verifies the named-location image
 	// Bundle configuration, task customer key, and write admission before the
 	// source E/S carrier or its image is scanned.

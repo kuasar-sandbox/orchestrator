@@ -19,6 +19,7 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 	"github.com/kuasar-sandbox/orchestrator/internal/configsock"
+	"github.com/kuasar-sandbox/orchestrator/internal/sandboxcfg"
 	"github.com/kuasar-sandbox/orchestrator/internal/types"
 	"github.com/kuasar-sandbox/orchestrator/internal/workspace"
 	"github.com/kuasar-sandbox/sandboxer/pkg/artifact"
@@ -405,7 +406,7 @@ func TestWorkspaceLivePayloadKeepsDataCold(t *testing.T) {
 		oldest := "manifest://" + strings.Repeat("d", 64)
 		*lower = []string{older, oldest}
 		root := &sandboxfile.Root{Portable: cfg, Payload: &coldWorkspaceRoot{}}
-		child, _, err := workspaceLivePayload(root, parent, nil)
+		child, _, err := workspaceLivePayload(root, parent, nil, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -420,7 +421,7 @@ func TestWorkspaceLivePayloadKeepsDataCold(t *testing.T) {
 		for i := range *lower {
 			(*lower)[i] = fmt.Sprintf("manifest://%064x", i+1)
 		}
-		if payload, _, err := workspaceLivePayload(root, parent, nil); err != nil || payload != root.Payload || len(*lower) != rtconfig.MaxPortableLayerRefs {
+		if payload, _, err := workspaceLivePayload(root, parent, nil, 0); err != nil || payload != root.Payload || len(*lower) != rtconfig.MaxPortableLayerRefs {
 			t.Fatal("full chain changed", err)
 		}
 	}
@@ -472,7 +473,7 @@ func TestWorkspaceLivePayloadReservesEncodedSpace(t *testing.T) {
 				t.Fatal(err)
 			}
 			root := &sandboxfile.Root{Portable: cfg, Payload: &coldWorkspaceRoot{}}
-			payload, content, err := workspaceLivePayload(root, parent, nil)
+			payload, content, err := workspaceLivePayload(root, parent, nil, 0)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -481,11 +482,81 @@ func TestWorkspaceLivePayloadReservesEncodedSpace(t *testing.T) {
 			}
 			if stage == "prepare" {
 				cfg.Metadata["last"] += "x"
-				if _, _, err := workspaceLivePayload(root, parent, nil); err == nil {
+				if _, _, err := workspaceLivePayload(root, parent, nil, 0); err == nil {
 					t.Fatal("oversized original child accepted")
 				}
 			}
 		})
+	}
+}
+
+func TestWorkspaceLivePayloadReservesConsumerFiles(t *testing.T) {
+	digest := strings.Repeat("a", 64)
+	parent := "manifest://" + digest
+	file := "file://" + digest + ".sandbox@digest:" + digest
+	// Materialization first encodes a private frozen handle. Its location
+	// makes this config larger than the final rewritten local file.
+	top := manifest.Ref{Scheme: manifest.RefSchemeFile, Path: digest + ".overlay", DigestScheme: "digest", Digest: digest, Location: "frozen-" + strings.Repeat("b", 32)}
+	child := func(reserve int) *rtconfig.PortableSandboxConfig {
+		t.Helper()
+		c := liveWorkspaceConfig()
+		c.Boot.Disks = []rtconfig.PortableDiskConfig{{Name: "work", PureBlock: true, PortableRootConfig: rtconfig.PortableRootConfig{Base: "manifest://" + strings.Repeat("c", 64)}}}
+		c.Mounts = []rtconfig.MountConfig{{Type: "disk", Source: "work", Target: "/work"}}
+		root := &sandboxfile.Root{Portable: c, Payload: &coldWorkspaceRoot{}}
+		_, _, err := workspaceLivePayload(root, parent, nil, reserve)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	var p sandboxcfg.Params
+	for i := range 16 {
+		p.Spec.Files = append(p.Spec.Files, rtconfig.FileConfig{Path: fmt.Sprintf("/file%d", i), Content: strings.Repeat("x", 63000)})
+	}
+	p.Spec.Files = append(p.Spec.Files, rtconfig.FileConfig{Path: "/last", Content: "x"})
+	last := &p.Spec.Files[16].Content
+	export := func(c *rtconfig.PortableSandboxConfig) ([]byte, error) {
+		t.Helper()
+		cp, err := c.Checkpointed(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cp.Files = p.Spec.Files
+		if _, err = rtconfig.MarshalPortableSandboxConfig(cp); err != nil {
+			t.Fatal("retention", err)
+		}
+		out, err := cp.MaterializedCheckpoint([]string{top.String()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rtconfig.MarshalPortableSandboxConfig(out)
+	}
+	sparseChild := child(0)
+	if len(sparseChild.Boot.Root.BaseFromRefs) != 1 {
+		t.Fatal("small template should stay sparse")
+	}
+	raw, err := export(sparseChild)
+	if err != nil {
+		t.Fatal(err)
+	}
+	*last += strings.Repeat("x", rtconfig.MaxPortableConfigBytes-len(raw))
+	if raw, err = export(sparseChild); err != nil || len(raw) != rtconfig.MaxPortableConfigBytes {
+		t.Fatal("exact fit", len(raw), err)
+	}
+	*last += "x"
+	if _, err = export(sparseChild); err == nil {
+		t.Fatal("missing intermediate overflow")
+	}
+	reserve, err := p.SandboxCreateOverrideBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	safe := child(reserve)
+	if len(safe.Boot.Root.BaseFromRefs) != 0 || len(safe.Files) != 0 {
+		t.Fatal("consumer files were not reserved separately")
+	}
+	if _, err = export(safe); err != nil {
+		t.Fatal("export", err)
 	}
 }
 
@@ -571,7 +642,7 @@ func TestWorkspaceLivePayloadRespectsWholeGraphLimit(t *testing.T) {
 			cfg.Boot.Disks = append(cfg.Boot.Disks, rtconfig.PortableDiskConfig{Name: "extra", Slot: &rtconfig.DiskSlotConfig{}})
 			cfg.Mounts = append(cfg.Mounts, rtconfig.MountConfig{Type: "disk", Source: "extra", Target: "/extra"})
 			root := &sandboxfile.Root{Portable: cfg, Payload: &coldWorkspaceRoot{}}
-			payload, content, err := workspaceLivePayload(root, "manifest://"+digest, choices)
+			payload, content, err := workspaceLivePayload(root, "manifest://"+digest, choices, 0)
 			if err != nil {
 				t.Fatal(err)
 			}

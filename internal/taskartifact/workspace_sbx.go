@@ -132,7 +132,7 @@ func prepareWorkspaceSandbox(ctx context.Context, spec configsock.ArtifactPrepar
 	}
 	child.Metadata[workspace.Namespace] = workspace.TopologyJSON(captured)
 	// The checkpoint budget includes both saved and newly appended disks.
-	payload, content, err := workspaceLivePayload(root, parent, spec.SBXCreateWorkspaces)
+	payload, content, err := workspaceLivePayload(root, parent, spec.SBXCreateWorkspaces, spec.SBXCreateOverrideBytes)
 	if err != nil {
 		return "", nil, err
 	}
@@ -179,7 +179,7 @@ func workspaceRoot(ctx context.Context, raw string, storage *artifact.ProcessSto
 // layer consists entirely of holes, so reads fall through to the parent
 // payload and then its original lower layers. Direct EROFS images require
 // their embedded config and a full chain cannot accept another lower.
-func workspaceLivePayload(root *sandboxfile.Root, parent string, choices []workspace.Prepared) (sparse.Source, []byte, error) {
+func workspaceLivePayload(root *sandboxfile.Root, parent string, choices []workspace.Prepared, overrideBytes int) (sparse.Source, []byte, error) {
 	original := func() (sparse.Source, []byte, error) {
 		content, err := rtconfig.MarshalPortableSandboxConfig(root.Portable)
 		return root.Payload, content, err
@@ -197,7 +197,7 @@ func workspaceLivePayload(root *sandboxfile.Root, parent string, choices []works
 		return original()
 	}
 	limit := liveParentConfigLimit(root.Portable, len(*refs), choices)
-	if limit <= 0 {
+	if overrideBytes < 0 || overrideBytes >= limit {
 		return original()
 	}
 	// Encode the candidate once on the fast path. Even if the child fits,
@@ -205,7 +205,7 @@ func workspaceLivePayload(root *sandboxfile.Root, parent string, choices []works
 	lowers := *refs
 	*refs = append([]string{parent}, lowers...)
 	content, err := rtconfig.MarshalPortableSandboxConfig(root.Portable)
-	if err != nil || len(content) > limit {
+	if err != nil || len(content) > limit-overrideBytes {
 		*refs = lowers
 		return original()
 	}
