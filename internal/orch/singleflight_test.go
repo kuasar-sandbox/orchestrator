@@ -94,8 +94,9 @@ func TestLaunchAttemptArtifactPrepareClonesNetworkSummary(t *testing.T) {
 		SchemaVersion:      configsock.ArtifactPrepareSchemaVersion,
 		PreparedSourceKind: "sandbox",
 		Network: configsock.ArtifactNetwork{
-			Hostname: "sandbox.local",
-			DNS:      []string{"1.1.1.1"},
+			Hostname:          "sandbox.local",
+			DNS:               []string{"1.1.1.1"},
+			TransitGeneveOpts: []string{"0102:02:", "0102:03:"},
 		},
 		ResolutionDigest: "digest",
 		RequiredRefCount: 1,
@@ -111,6 +112,7 @@ func TestLaunchAttemptArtifactPrepareClonesNetworkSummary(t *testing.T) {
 	// Mutating either the caller-owned request or a returned copy must not
 	// change the accepted replay identity stored by the launch attempt.
 	summary.Network.DNS[0] = "9.9.9.9"
+	summary.Network.TransitGeneveOpts[0] = "0102:04:"
 	summary.DiskTopology.Disks[0].Name = "mutated"
 	got, err := attempt.WaitPrepare(context.Background())
 	if err != nil {
@@ -122,15 +124,24 @@ func TestLaunchAttemptArtifactPrepareClonesNetworkSummary(t *testing.T) {
 	if len(got.DiskTopology.Disks) != 1 || got.DiskTopology.Disks[0].Name != "data" {
 		t.Fatalf("accepted disk topology = %+v, want immutable original", got.DiskTopology)
 	}
+	if len(got.Network.TransitGeneveOpts) != 2 || got.Network.TransitGeneveOpts[0] != "0102:02:" {
+		t.Fatalf("accepted GENEVE options = %v, want immutable original", got.Network.TransitGeneveOpts)
+	}
+	got.Network.TransitGeneveOpts[0] = "0102:05:"
 	got.Network.DNS[0] = "8.8.8.8"
 	got.DiskTopology.Disks[0].Name = "returned-copy-mutation"
 	replay := configsock.CloneArtifactPrepareSummary(got)
 	replay.Network.DNS[0] = "1.1.1.1"
+	replay.Network.TransitGeneveOpts[0] = "0102:02:"
 	replay.DiskTopology.Disks[0].Name = "data"
 	if identical, err := attempt.SubmitPrepare("run-1", replay); err != nil || !identical {
 		t.Fatalf("immutable replay = %t, %v", identical, err)
 	}
-	g.Finish(attempt, nil)
+	replay.Network.TransitGeneveOpts = []string{"0102:03:", "0102:02:"}
+	if _, err := attempt.SubmitPrepare("run-1", replay); !errors.Is(err, errArtifactPrepareConflict) {
+		t.Fatalf("reordered GENEVE options replay = %v, want conflict", err)
+	}
+	g.Finish(attempt, context.Canceled)
 }
 
 func TestLaunchAttemptArtifactPrepareConflictCancelsExactRun(t *testing.T) {

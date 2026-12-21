@@ -52,6 +52,10 @@ Trigger 允许重发完全相同的 `X-Kuasar-Sandbox-Network`，以及仅含已
 不携带通用配置头。Sandbox E/S 产物保留逻辑网络；Image 目标中的网络用于 Build
 执行，不会成为镜像级的 Sandbox 默认网络。
 
+注册时可在 `KUASAR_NETWORK_JSON` 中设置 [GENEVE 选项](sandbox-lifecycle_zh.md#network-and-egress)。
+如果 SDK 在 Trigger 重发 Network 头，规范化后的 `transit_geneve_opts` 列表必须与注册值一致，
+包括顺序和重复项。省略字段与传入 `[]` 含义不同。断言不匹配时返回 HTTP 400。
+
 检查上表要求的本地输入后再发起注册。注册即占用节点注册额度。保存返回的两个句柄，即使客户端随后退出，也可凭它们查询或清理此次注册。
 
 ```python

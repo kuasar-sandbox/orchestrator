@@ -102,11 +102,12 @@ func New(bin, sw string, opts ...Option) *CLI {
 // optional GENEVE transit parameters (tenant-network overlay) when overridden via
 // metadata (see internal/orch override). Zero-valued transit fields are omitted.
 type AttachReq struct {
-	Generation       uint32 // caller-supplied attachment generation
-	InnerIP          string // plain inner IP, required
-	TransitGatewayIP string // GENEVE gateway IP
-	TransitGeneveVNI uint32 // GENEVE VNI
-	TransitMAC       string // transit destination MAC
+	Generation        uint32   // caller-supplied attachment generation
+	InnerIP           string   // plain inner IP, required
+	TransitGatewayIP  string   // GENEVE gateway IP
+	TransitGeneveVNI  uint32   // GENEVE VNI
+	TransitGeneveOpts []string // ordered, validated CLASS:TYPE:DATA options
+	TransitMAC        string   // transit destination MAC
 }
 
 // GenerationBits returns the switch-level FloatingIP generation width. Older
@@ -160,6 +161,9 @@ func (c *CLI) Attach(ctx context.Context, req AttachReq) (*Port, error) {
 	}
 	if req.TransitGeneveVNI != 0 {
 		args = append(args, "--transit-geneve-vni="+strconv.FormatUint(uint64(req.TransitGeneveVNI), 10))
+	}
+	for _, opt := range req.TransitGeneveOpts {
+		args = append(args, "--transit-geneve-opt="+opt)
 	}
 	if req.TransitMAC != "" {
 		args = append(args, "--transit-mac-addr="+req.TransitMAC)
@@ -233,6 +237,9 @@ func (c *CLI) prepare(ctx context.Context, req AttachReq) (*Port, error) {
 	}
 	if req.TransitGeneveVNI != 0 {
 		fields = append(fields, "TRANSIT_GENEVE_VNI="+strconv.FormatUint(uint64(req.TransitGeneveVNI), 10))
+	}
+	if len(req.TransitGeneveOpts) > 0 {
+		fields = append(fields, "TRANSIT_GENEVE_OPTS="+strings.Join(req.TransitGeneveOpts, ","))
 	}
 	if req.TransitMAC != "" {
 		fields = append(fields, "TRANSIT_MAC="+req.TransitMAC)

@@ -3,6 +3,7 @@ package sandboxcfg
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -459,6 +460,53 @@ func TestApplyCapacityRoundTrip(t *testing.T) {
 	}
 	if got, err := ApplyCapacity(nil, 0, 0); err != nil || got != nil {
 		t.Fatal("zero cpu/memory must be a no-op")
+	}
+}
+
+func TestGeneveOptionsMergeAndMetadata(t *testing.T) {
+	source := NetworkSpec{TransitGeneveOpts: []string{"0102:03:"}}
+	for _, tc := range []struct {
+		name, raw string
+		want      []string
+	}{
+		{"inherit", `{}`, []string{"0102:03:"}},
+		{"clear", `{"transit_geneve_opts":[]}`, []string{}},
+		{"replace", `{"transit_geneve_opts":["102:2:0000002A","0102:83:","102:02:0000002a"]}`,
+			[]string{"0102:02:0000002a", "0102:83:", "0102:02:0000002a"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec, err := ParseSpec(map[string]string{NsNetwork: tc.raw})
+			if err != nil {
+				t.Fatal(err)
+			}
+			merged := MergeNetwork(source, spec.Network)
+			meta := (Params{Network: merged}).buildMetadata()
+			saved, err := ParseSpec(meta)
+			if err != nil || !reflect.DeepEqual(saved.Network.TransitGeneveOpts, tc.want) {
+				t.Fatalf("metadata = %v, options = %#v, want %#v, err = %v", meta, saved.Network.TransitGeneveOpts, tc.want, err)
+			}
+		})
+	}
+}
+
+func TestGeneveOptionsValidation(t *testing.T) {
+	parse := func(opts string) error {
+		_, err := ParseSpec(map[string]string{NsNetwork: `{"transit_geneve_opts":` + opts + `}`})
+		return err
+	}
+	// A single 60-byte payload plus the 4-byte option header fills the budget.
+	full := `"0102:02:` + strings.Repeat("ab", 60) + `"`
+	if err := parse("[" + full + "]"); err != nil {
+		t.Fatalf("64-byte option: %v", err)
+	}
+	for _, invalid := range []string{
+		`null`, `[null]`, `["0102:02:",null]`, `[7]`, `"0102:02:"`, `[""]`,
+		`["10000:02:"]`, `["0102:100:"]`, `["0102:02"]`, `["0102:02:ff"]`,
+		`["0102:02:0000000g"]`, `["0102:02:,0102:03:"]`, `[` + full + `,"0102:03:"]`,
+	} {
+		if err := parse(invalid); err == nil || !strings.Contains(err.Error(), "transit_geneve_opts") {
+			t.Errorf("options %s: expected a field error, got %v", invalid, err)
+		}
 	}
 }
 

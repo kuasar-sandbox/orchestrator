@@ -166,7 +166,7 @@ func validateBuildPrepareSummary(summary configsock.ArtifactPrepareSummary) (con
 		return configsock.ArtifactCapacity{}, sandboxcfg.NetworkSpec{}, fmt.Errorf("build: source config has invalid resources.allocatable.memory %q", summary.Capacity.AllocatableMemory)
 	}
 	inherited := artifactNetworkSpec(summary.Network)
-	if err := sandboxcfg.ValidateNetworkSpec(inherited); err != nil {
+	if err := inherited.ValidateAndNormalize(); err != nil {
 		return configsock.ArtifactCapacity{}, sandboxcfg.NetworkSpec{}, fmt.Errorf("build: source-template network summary: %w", err)
 	}
 	if err := validateArtifactDiskTopology(summary.DiskTopology); err != nil {

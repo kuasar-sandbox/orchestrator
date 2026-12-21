@@ -1102,6 +1102,7 @@ paused TTL、运行历史归档或远端 artifact 所有权。
 |---|---|---|
 | `transit_gateway_ip` | Egress/transit gateway 可达的 underlay IPv4 地址 | Create 或 Build Register 的 network namespace；Sandbox E/S 可继承已保存值 |
 | `transit_geneve_vni` | Connector Area VNI，例如 `7` | 同一个请求 namespace，须与 egress Area 一致 |
+| `transit_geneve_opts` | 出站 GENEVE 选项的有序数组 | 在 Create 或 Build Register 的网络对象中设置。省略则继承，`[]` 清空，非空数组整组替换。 |
 | `inner_ip` / `nexthop` | Guest 网卡 CIDR 与默认路由下一跳 | 请求 network namespace，或节点按 profile 的 `sandbox.network.e2b` / `.bare` 默认值 |
 | `dns` | 写入 guest 配置的 resolver 地址 | 请求 network namespace 或 `sandbox.network.dns`；所选路径必须实际可达这些 resolver |
 
@@ -1137,6 +1138,24 @@ Network 头作为等值断言；分步 [Build 配方](node-build_zh.md#client-wo
 从真实工作负载检查 guest DNS 及预期出站目的地，失败时检查 Connector 计数器。
 入站命令/文件使用 [Proxy/客户端诊断](node-proxy_zh.md#connect-a-client)。不要通过修改
 Envd 地址或客户端 HTTP 代理来补偿缺失的 transit/Area 匹配。
+
+**为单个沙箱设置 GENEVE 选项。** 如果网关需要额外的元数据，在同一个网络对象中加入
+`transit_geneve_opts`。例如，向 Area 7 的网关发送两个选项时，可使用以下请求头。
+
+```http
+X-Kuasar-Sandbox-Network: {"transit_gateway_ip":"192.0.2.10","transit_geneve_vni":7,"transit_geneve_opts":["0102:02:0000002a","0102:03:1122334455667788"]}
+```
+
+- 每个字符串表示一个十六进制 `CLASS:TYPE:DATA` 选项。DATA 长度必须为 4 字节的整数倍，
+  允许空值（`0102:02:`）。保留输入顺序和重复项。总长度上限为 64 字节，包含每项的
+  4 字节头。TLV locator 占用 8 字节，剩余 56 字节可用。Connector 在分配端口时
+  检查 locator 冲突和 MTU。
+- 要保留继承的网关和 VNI 并移除选项，可传入 `{"transit_geneve_opts":[]}`。
+  选项在分配端口时生效。从快照或已暂停的沙箱恢复时，来源制品的元数据保持不变。
+  已启用的端口不支持在线修改选项。
+- Connector 只在发往网关的出站报文中携带这些选项。选项可随普通网络元数据保存，
+  请勿传入密钥等敏感信息。启用前先升级所有读取该字段的 Orchestrator 组件，
+  并确认 Connector 支持 GENEVE 选项。未指定且未继承选项时，端口分配请求保持原样。
 
 <a id="request-configuration"></a>
 

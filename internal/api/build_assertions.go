@@ -35,16 +35,12 @@ func parseBuildTriggerAssertions(h http.Header) (*sandboxcfg.NetworkSpec, *types
 		}
 		for name := range fields {
 			switch name {
-			case "hostname", "dns", "inner_ip", "nexthop", "transit_gateway_ip", "transit_geneve_vni", "transit_mac":
+			case "hostname", "dns", "inner_ip", "nexthop", "transit_gateway_ip", "transit_geneve_vni", "transit_geneve_opts", "transit_mac":
 			default:
 				return nil, nil, fmt.Errorf("trigger network assertion: unknown field %q", name)
 			}
 		}
-		canonical, err := json.Marshal(input)
-		if err != nil {
-			return nil, nil, fmt.Errorf("trigger network assertion: %w", err)
-		}
-		if _, err := sandboxcfg.ParseSpec(map[string]string{sandboxcfg.NsNetwork: string(canonical)}); err != nil {
+		if err := input.ValidateAndNormalize(); err != nil {
 			return nil, nil, fmt.Errorf("trigger network assertion: %w", err)
 		}
 		network = &input

@@ -556,7 +556,7 @@ func validateArtifactPrepareSummary(summary configsock.ArtifactPrepareSummary, m
 		return rtconfig.CapacityConfig{}, sandboxcfg.NetworkSpec{}, errors.New("orch: artifact config has no usable resources.capacity")
 	}
 	inherited := artifactNetworkSpec(summary.Network)
-	if err := sandboxcfg.ValidateNetworkSpec(inherited); err != nil {
+	if err := inherited.ValidateAndNormalize(); err != nil {
 		return rtconfig.CapacityConfig{}, sandboxcfg.NetworkSpec{}, fmt.Errorf("orch: artifact network summary: %w", err)
 	}
 	if err := validateArtifactDiskTopology(summary.DiskTopology); err != nil {
@@ -602,7 +602,8 @@ func artifactNetworkSpec(network configsock.ArtifactNetwork) sandboxcfg.NetworkS
 		Hostname: network.Hostname, DNS: append([]string(nil), network.DNS...),
 		InnerIP: network.InnerIP, Nexthop: network.Nexthop,
 		TransitGatewayIP: network.TransitGatewayIP, TransitGeneveVNI: network.TransitGeneveVNI,
-		TransitMAC: network.TransitMAC,
+		TransitGeneveOpts: slices.Clone(network.TransitGeneveOpts),
+		TransitMAC:        network.TransitMAC,
 	}
 }
 

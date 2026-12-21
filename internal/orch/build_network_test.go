@@ -22,7 +22,7 @@ func TestImageBuildNetworkFromRegistrationToResult(t *testing.T) {
 		for _, explicit := range []bool{false, true} {
 			for _, carrier := range []string{"header", "metadata"} {
 				for _, network := range []struct{ name, json string }{
-					{"configured", `{"hostname":"image-builder","dns":["192.0.2.53"],"transit_gateway_ip":"192.0.2.1","transit_geneve_vni":9,"transit_mac":"aa:bb:cc:dd:ee:ff"}`},
+					{"configured", `{"hostname":"image-builder","dns":["192.0.2.53"],"transit_gateway_ip":"192.0.2.1","transit_geneve_vni":9,"transit_geneve_opts":["0102:02:0000002a","0102:03:"],"transit_mac":"aa:bb:cc:dd:ee:ff"}`},
 					{"empty", `{}`},
 				} {
 					targetName := "auto"
@@ -99,6 +99,13 @@ func TestImageBuildNetworkFromRegistrationToResult(t *testing.T) {
 						}
 						if network.name == "configured" && (task.Net.Hostname != "image-builder" || !reflect.DeepEqual(task.Net.DNS, []string{"192.0.2.53"}) || vs.req.TransitGatewayIP != "192.0.2.1" || vs.req.TransitGeneveVNI != 9 || vs.req.TransitMAC != "aa:bb:cc:dd:ee:ff") {
 							t.Fatalf("request network lost: guest=%+v attach=%+v", task.Net, vs.req)
+						}
+						var wantOpts []string
+						if network.name == "configured" {
+							wantOpts = []string{"0102:02:0000002a", "0102:03:"}
+						}
+						if !reflect.DeepEqual(vs.req.TransitGeneveOpts, wantOpts) || !reflect.DeepEqual(task.TemplateNetwork.TransitGeneveOpts, wantOpts) {
+							t.Fatalf("GENEVE options: attach=%v template=%v, want %v", vs.req.TransitGeneveOpts, task.TemplateNetwork.TransitGeneveOpts, wantOpts)
 						}
 						task.Env = buildTaskEnv(b)
 						result := builder.Run(ctx, task, nil, func(phase, _, _ string) error {

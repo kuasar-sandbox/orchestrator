@@ -720,7 +720,16 @@ boot:
 
 func TestPrepareManifestStoreSandboxAndSnapshotModes(t *testing.T) {
 	sandboxRef, snapshotRef, manifestConfig := writeTaskManifestStoreArtifacts(t,
-		"resources:\n  capacity: {cpu: 6, memory: 1536MiB}\nmetadata:\n  kuasar-sandbox.network: '{\"hostname\":\"remote-host\"}'\nboot: {}\n")
+		`resources:
+  capacity: {cpu: 6, memory: 1536MiB}
+metadata:
+  kuasar-sandbox.network: '{"hostname":"remote-host","transit_gateway_ip":"192.0.2.1","transit_geneve_opts":["0102:02:0000002a","0102:03:","0102:02:0000002a"]}'
+boot: {}
+`)
+	wantNetwork := configsock.ArtifactNetwork{
+		Hostname: "remote-host", TransitGatewayIP: "192.0.2.1",
+		TransitGeneveOpts: []string{"0102:02:0000002a", "0102:03:", "0102:02:0000002a"},
+	}
 
 	tests := []struct {
 		name       string
@@ -749,13 +758,30 @@ func TestPrepareManifestStoreSandboxAndSnapshotModes(t *testing.T) {
 				t.Fatalf("prepared source = %+v, summary=%+v, want %+v", result.PreparedSource, result.Summary, test.want)
 			}
 			if result.Summary.Capacity != (configsock.ArtifactCapacity{CPU: 6, Memory: "1536MiB", AllocatableCPU: 6, AllocatableMemory: "1536MiB"}) ||
-				!reflect.DeepEqual(result.Summary.Network, configsock.ArtifactNetwork{Hostname: "remote-host"}) {
+				!reflect.DeepEqual(result.Summary.Network, wantNetwork) {
 				t.Fatalf("remote summary = %+v", result.Summary)
 			}
 			if len(result.CarrierBindings) != 0 {
 				t.Fatalf("remote carrier bindings = %+v, want none", result.CarrierBindings)
 			}
 		})
+	}
+}
+
+func TestSummarizeNetworkPreservesGeneveOptionPresence(t *testing.T) {
+	for _, raw := range []string{`{}`, `{"transit_geneve_opts":[]}`} {
+		network, err := summarizeNetwork(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		summary := configsock.CloneArtifactPrepareSummary(configsock.ArtifactPrepareSummary{Network: network})
+		if configsock.EqualArtifactPrepareSummary(summary, configsock.ArtifactPrepareSummary{}) != (raw == `{}`) {
+			t.Fatalf("replay did not distinguish omitted and cleared GENEVE options for %s", raw)
+		}
+		encoded, err := json.Marshal(summary.Network)
+		if err != nil || string(encoded) != raw {
+			t.Fatalf("network %s encoded as %s: %v", raw, encoded, err)
+		}
 	}
 }
 
@@ -768,6 +794,8 @@ func TestPrepareRejectsUntrustedNetworkMetadataInsideTask(t *testing.T) {
 		{name: "duplicate key", raw: `{"hostname":"first","hostname":"second"}`},
 		{name: "unknown field", raw: `{"credential":"must-not-cross-task-boundary"}`},
 		{name: "null document", raw: `null`},
+		{name: "misaligned GENEVE option", raw: `{"transit_geneve_opts":["0102:02:ff"]}`},
+		{name: "null GENEVE option", raw: `{"transit_geneve_opts":[null]}`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			cfg := fmt.Sprintf("resources:\n  capacity: {cpu: 1, memory: 64MiB}\nmetadata:\n  kuasar-sandbox.network: %q\nboot: {}\n", test.raw)
