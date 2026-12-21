@@ -37,6 +37,64 @@ func TestAttachUsesTapFDSocketPrepare(t *testing.T) {
 	}
 }
 
+func TestAttachGeneveOptions(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		opts  []string
+		cli   string
+		tapfd string
+	}{
+		{name: "omitted"},
+		{name: "cleared", opts: []string{}},
+		{
+			name:  "ordered",
+			opts:  []string{"0102:83:0000002a", "0102:83:0000002a", "0102:02:"},
+			cli:   "--transit-geneve-opt=0102:83:0000002a\n--transit-geneve-opt=0102:83:0000002a\n--transit-geneve-opt=0102:02:\n",
+			tapfd: " TRANSIT_GENEVE_OPTS=0102:83:0000002a,0102:83:0000002a,0102:02:",
+		},
+	} {
+		req := AttachReq{
+			InnerIP: "169.254.0.21", Generation: 3,
+			TransitGatewayIP: "192.0.2.1", TransitGeneveVNI: 42,
+			TransitGeneveOpts: tt.opts, TransitMAC: "02:00:00:00:00:09",
+		}
+		t.Run("cli/"+tt.name, func(t *testing.T) {
+			bin := filepath.Join(t.TempDir(), "connector-ctl")
+			const script = `#!/bin/sh
+printf '%s\n' "$@" > "$0.args"
+printf '%s\n' '{"port":12,"mode":"tap"}'
+`
+			if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := New(bin, "sw0").Attach(t.Context(), req); err != nil {
+				t.Fatal(err)
+			}
+			args, err := os.ReadFile(bin + ".args")
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantArgs := "vswitch\nattach\nsw0\n--inner-ip=169.254.0.21\n--port=0\n--generation=3\n" +
+				"--transit-gateway-ip=192.0.2.1\n--transit-geneve-vni=42\n" + tt.cli + "--transit-mac-addr=02:00:00:00:00:09\n"
+			if string(args) != wantArgs {
+				t.Fatalf("args = %q, want %q", args, wantArgs)
+			}
+		})
+		t.Run("tapfd/"+tt.name, func(t *testing.T) {
+			sock, reqCh, closeFn := serveTapFDOnce(t, "TAPFD/1 OK port=12 mode=tap\n")
+			defer closeFn()
+			if _, err := New("missing-connector-ctl", "sw0", WithTapFDSocket(sock)).Attach(t.Context(), req); err != nil {
+				t.Fatal(err)
+			}
+			wantLine := "TAPFD/1 PREPARE VSWITCH=sw0 INNER_IP=169.254.0.21 GENERATION=3" +
+				" TRANSIT_GATEWAY_IP=192.0.2.1 TRANSIT_GENEVE_VNI=42" + tt.tapfd + " TRANSIT_MAC=02:00:00:00:00:09\n"
+			if got := <-reqCh; got != wantLine {
+				t.Fatalf("request = %q, want %q", got, wantLine)
+			}
+		})
+	}
+}
+
 func TestGenerationBitsReadsStatus(t *testing.T) {
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "connector-ctl")

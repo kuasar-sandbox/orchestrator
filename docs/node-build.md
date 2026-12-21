@@ -57,6 +57,12 @@ not general configuration headers. Sandbox E/S outputs retain their logical
 network; an Image output supplies the Build's network but does not turn that
 network into an image-level sandbox default.
 
+Set [GENEVE options](sandbox-lifecycle.md#network-and-egress) in
+`KUASAR_NETWORK_JSON` at registration. If an SDK repeats the Network header
+on Trigger, the normalized `transit_geneve_opts` list must match the registered
+list, including order and duplicates. Omitting the field and sending `[]`
+are distinct. A mismatch returns HTTP 400.
+
 Check the local inputs for the chosen target before registering. Registration consumes node registration capacity. Save both returned handles so you can inspect or clean up this registration if the client exits.
 
 ```python

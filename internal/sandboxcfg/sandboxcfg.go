@@ -8,13 +8,15 @@ package sandboxcfg
 import (
 	"encoding/json"
 	"fmt"
-	"github.com/kuasar-sandbox/orchestrator/internal/workspace"
 	"net"
 	"os"
+	"slices"
 	"strings"
 
+	connector "github.com/kuasar-sandbox/connector/pkg/vswitch"
 	"github.com/kuasar-sandbox/orchestrator/internal/difftemplate"
 	"github.com/kuasar-sandbox/orchestrator/internal/types"
+	"github.com/kuasar-sandbox/orchestrator/internal/workspace"
 	rtconfig "github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"gopkg.in/yaml.v3"
 )
@@ -48,6 +50,33 @@ type NetworkSpec struct {
 	TransitGatewayIP string   `json:"transit_gateway_ip,omitempty" yaml:"transit_gateway_ip,omitempty"`
 	TransitGeneveVNI uint32   `json:"transit_geneve_vni,omitempty" yaml:"transit_geneve_vni,omitempty"`
 	TransitMAC       string   `json:"transit_mac,omitempty" yaml:"transit_mac,omitempty"`
+	// nil inherits the source options. An explicit [] clears them, including
+	// after a round trip through template metadata or a Build preparation.
+	TransitGeneveOpts []string `json:"transit_geneve_opts,omitzero" yaml:"transit_geneve_opts,omitempty"`
+}
+
+// UnmarshalYAML keeps the existing network decoder for legacy fields. yaml.v3
+// silently drops null elements from []string, which would turn [null] into a
+// request to clear all options inherited from the template.
+func (n *NetworkSpec) UnmarshalYAML(node *yaml.Node) error {
+	if node.Kind == yaml.MappingNode {
+		for i := 0; i < len(node.Content); i += 2 {
+			if node.Content[i].Value != "transit_geneve_opts" {
+				continue
+			}
+			options := node.Content[i+1]
+			if options.Kind != yaml.SequenceNode {
+				return fmt.Errorf("network.transit_geneve_opts must be an array of strings")
+			}
+			for j, option := range options.Content {
+				if option.Kind != yaml.ScalarNode || option.ShortTag() != "!!str" {
+					return fmt.Errorf("network.transit_geneve_opts[%d] must be a string", j)
+				}
+			}
+		}
+	}
+	type plain NetworkSpec
+	return node.Decode((*plain)(n))
 }
 
 // RestoreSpec is the tenant-selectable restore prefetch request.
@@ -153,7 +182,7 @@ func ParseSpec(meta map[string]string) (SandboxSpec, error) {
 	if err := dec(NsMetadata, &s.Metadata); err != nil {
 		return s, err
 	}
-	if err := s.Network.validate(); err != nil {
+	if err := s.Network.ValidateAndNormalize(); err != nil {
 		return s, err
 	}
 	return s, nil
@@ -319,8 +348,9 @@ func MergeCreateMetadata(defaults, request map[string]string) (map[string]string
 	return out, nil
 }
 
-// validate format-checks the tenant network fields (CIDR / IP / MAC).
-func (n NetworkSpec) validate() error {
+// ValidateAndNormalize checks both request and artifact networks. Use the
+// Connector spelling for comparisons, persistence and both Attach transports.
+func (n *NetworkSpec) ValidateAndNormalize() error {
 	if n.InnerIP != "" {
 		if _, _, err := net.ParseCIDR(n.InnerIP); err != nil {
 			return fmt.Errorf("sandboxcfg: network.inner_ip %q is not a CIDR: %w", n.InnerIP, err)
@@ -337,20 +367,30 @@ func (n NetworkSpec) validate() error {
 			return fmt.Errorf("sandboxcfg: network.transit_mac %q is not a MAC: %w", n.TransitMAC, err)
 		}
 	}
+	if len(n.TransitGeneveOpts) > 0 {
+		// Only Connector knows the actual locator overhead and port MTU.
+		var wireBytes int
+		options := make([]string, 0, min(len(n.TransitGeneveOpts), int(connector.MaxGeneveOptsLen)/4))
+		for i, raw := range n.TransitGeneveOpts {
+			opt, err := connector.ParseGeneveOption(raw)
+			if err != nil {
+				return fmt.Errorf("sandboxcfg: network.transit_geneve_opts[%d]: %w", i, err)
+			}
+			wireBytes += 4 + len(opt.Data)
+			if wireBytes > int(connector.MaxGeneveOptsLen) {
+				return fmt.Errorf("sandboxcfg: network.transit_geneve_opts exceeds %d wire bytes", connector.MaxGeneveOptsLen)
+			}
+			options = append(options, opt.String())
+		}
+		n.TransitGeneveOpts = options
+	}
 	return nil
-}
-
-// ValidateNetworkSpec validates one already-decoded logical network. Artifact
-// preparation uses this after strict task-local decoding so no raw tenant
-// metadata needs to cross into the conductor.
-func ValidateNetworkSpec(n NetworkSpec) error {
-	return n.validate()
 }
 
 // IsZero reports whether the tenant supplied no network fields.
 func (n NetworkSpec) IsZero() bool {
 	return n.Hostname == "" && len(n.DNS) == 0 && n.InnerIP == "" && n.Nexthop == "" &&
-		n.TransitGatewayIP == "" && n.TransitGeneveVNI == 0 && n.TransitMAC == ""
+		n.TransitGatewayIP == "" && n.TransitGeneveVNI == 0 && n.TransitMAC == "" && n.TransitGeneveOpts == nil
 }
 
 // Params is everything needed to render one sandbox's config: the node-managed base
@@ -902,6 +942,10 @@ func MergeNetwork(base, over NetworkSpec) NetworkSpec {
 	if over.TransitGeneveVNI != 0 {
 		out.TransitGeneveVNI = over.TransitGeneveVNI
 	}
+	if over.TransitGeneveOpts != nil {
+		out.TransitGeneveOpts = over.TransitGeneveOpts
+	}
+	out.TransitGeneveOpts = slices.Clone(out.TransitGeneveOpts)
 	if over.TransitMAC != "" {
 		out.TransitMAC = over.TransitMAC
 	}

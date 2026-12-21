@@ -2451,13 +2451,14 @@ func (o *Orchestrator) resolveNetwork(profile types.Profile, specified sandboxcf
 		dns = specified.DNS
 	}
 	return sandboxcfg.NetworkSpec{
-		Hostname:         firstNonEmpty(specified.Hostname, defaultHostname),
-		DNS:              dns,
-		InnerIP:          innerCIDR,
-		Nexthop:          firstNonEmpty(specified.Nexthop, o.profileNet(profile).Nexthop),
-		TransitGatewayIP: specified.TransitGatewayIP,
-		TransitGeneveVNI: specified.TransitGeneveVNI,
-		TransitMAC:       specified.TransitMAC,
+		Hostname:          firstNonEmpty(specified.Hostname, defaultHostname),
+		DNS:               dns,
+		InnerIP:           innerCIDR,
+		Nexthop:           firstNonEmpty(specified.Nexthop, o.profileNet(profile).Nexthop),
+		TransitGatewayIP:  specified.TransitGatewayIP,
+		TransitGeneveVNI:  specified.TransitGeneveVNI,
+		TransitGeneveOpts: slices.Clone(specified.TransitGeneveOpts),
+		TransitMAC:        specified.TransitMAC,
 	}, nil
 }
 
@@ -2478,11 +2479,12 @@ func (o *Orchestrator) attachNetwork(ctx context.Context, network sandboxcfg.Net
 		return nil, err
 	}
 	return o.vs.Attach(ctx, vswitch.AttachReq{
-		Generation:       generation,
-		InnerIP:          ip.String(),
-		TransitGatewayIP: network.TransitGatewayIP,
-		TransitGeneveVNI: network.TransitGeneveVNI,
-		TransitMAC:       network.TransitMAC,
+		Generation:        generation,
+		InnerIP:           ip.String(),
+		TransitGatewayIP:  network.TransitGatewayIP,
+		TransitGeneveVNI:  network.TransitGeneveVNI,
+		TransitGeneveOpts: slices.Clone(network.TransitGeneveOpts),
+		TransitMAC:        network.TransitMAC,
 	})
 }
 

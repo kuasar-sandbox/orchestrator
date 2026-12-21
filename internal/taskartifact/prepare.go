@@ -532,14 +532,15 @@ func summarizeNetwork(raw string) (configsock.ArtifactNetwork, error) {
 	if err := strictjson.Decode([]byte(trimmed), &parsed); err != nil {
 		return configsock.ArtifactNetwork{}, err
 	}
-	if err := sandboxcfg.ValidateNetworkSpec(parsed); err != nil {
+	if err := parsed.ValidateAndNormalize(); err != nil {
 		return configsock.ArtifactNetwork{}, err
 	}
 	return configsock.ArtifactNetwork{
 		Hostname: parsed.Hostname, DNS: append([]string(nil), parsed.DNS...),
 		InnerIP: parsed.InnerIP, Nexthop: parsed.Nexthop,
 		TransitGatewayIP: parsed.TransitGatewayIP, TransitGeneveVNI: parsed.TransitGeneveVNI,
-		TransitMAC: parsed.TransitMAC,
+		TransitGeneveOpts: slices.Clone(parsed.TransitGeneveOpts),
+		TransitMAC:        parsed.TransitMAC,
 	}, nil
 }
 

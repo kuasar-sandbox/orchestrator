@@ -87,13 +87,14 @@ type ArtifactCapacity struct {
 // the tenant task after it has parsed and validated artifact metadata. The
 // conductor never receives or parses the original metadata document.
 type ArtifactNetwork struct {
-	Hostname         string   `json:"hostname,omitempty"`
-	DNS              []string `json:"dns,omitempty"`
-	InnerIP          string   `json:"inner_ip,omitempty"`
-	Nexthop          string   `json:"nexthop,omitempty"`
-	TransitGatewayIP string   `json:"transit_gateway_ip,omitempty"`
-	TransitGeneveVNI uint32   `json:"transit_geneve_vni,omitempty"`
-	TransitMAC       string   `json:"transit_mac,omitempty"`
+	Hostname          string   `json:"hostname,omitempty"`
+	DNS               []string `json:"dns,omitempty"`
+	InnerIP           string   `json:"inner_ip,omitempty"`
+	Nexthop           string   `json:"nexthop,omitempty"`
+	TransitGatewayIP  string   `json:"transit_gateway_ip,omitempty"`
+	TransitGeneveVNI  uint32   `json:"transit_geneve_vni,omitempty"`
+	TransitGeneveOpts []string `json:"transit_geneve_opts,omitzero"`
+	TransitMAC        string   `json:"transit_mac,omitempty"`
 }
 
 // ArtifactPrepareSummary is the non-secret immutable handoff from a runner to
@@ -122,6 +123,7 @@ func CloneArtifactPrepareSummary(summary ArtifactPrepareSummary) ArtifactPrepare
 		summary.Capacity.DeflateOnOOM = &value
 	}
 	summary.Network.DNS = append([]string(nil), summary.Network.DNS...)
+	summary.Network.TransitGeneveOpts = slices.Clone(summary.Network.TransitGeneveOpts)
 	summary.DiskTopology.Disks = append([]types.ArtifactDiskShape(nil), summary.DiskTopology.Disks...)
 	return summary
 }
@@ -139,6 +141,8 @@ func EqualArtifactPrepareSummary(a, b ArtifactPrepareSummary) bool {
 		a.Network.Nexthop == b.Network.Nexthop &&
 		a.Network.TransitGatewayIP == b.Network.TransitGatewayIP &&
 		a.Network.TransitGeneveVNI == b.Network.TransitGeneveVNI &&
+		(a.Network.TransitGeneveOpts == nil) == (b.Network.TransitGeneveOpts == nil) &&
+		slices.Equal(a.Network.TransitGeneveOpts, b.Network.TransitGeneveOpts) &&
 		a.Network.TransitMAC == b.Network.TransitMAC &&
 		a.DiskTopology.WorkspaceTopology == b.DiskTopology.WorkspaceTopology &&
 		a.DiskTopology.Root == b.DiskTopology.Root &&

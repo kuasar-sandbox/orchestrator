@@ -1192,6 +1192,7 @@ can work while guest outbound access is still unconfigured.
 |---|---|---|
 | `transit_gateway_ip` | Reachable underlay IPv4 address of the egress/transit gateway | Create or Build Register network namespace; inherited from Sandbox E/S when present |
 | `transit_geneve_vni` | Connector Area VNI, for example `7` | The same request namespace; must match the egress Area |
+| `transit_geneve_opts` | Ordered array of outbound GENEVE options | Create or Build Register network namespace. Omit to inherit, use `[]` to clear, or supply a replacement list. |
 | `inner_ip` / `nexthop` | Guest NIC CIDR and its default-route next hop | Request network namespace or node's per-profile `sandbox.network.e2b` / `.bare` defaults |
 | `dns` | Resolver addresses written into guest configuration | Request network namespace or `sandbox.network.dns`; the chosen path must actually reach these resolvers |
 
@@ -1233,6 +1234,28 @@ workload, then inspect Connector counters when the path fails. For inbound
 commands/files, use [Proxy/client diagnosis](node-proxy.md#connect-a-client).
 Do not patch a guest's Envd address or use a client-side HTTP proxy to compensate
 for a missing transit/Area match.
+
+**Per-sandbox GENEVE options.** If the gateway expects extra metadata, add
+`transit_geneve_opts` to the same network object. For example, send two options
+to the Area 7 gateway with this header:
+
+```http
+X-Kuasar-Sandbox-Network: {"transit_gateway_ip":"192.0.2.10","transit_geneve_vni":7,"transit_geneve_opts":["0102:02:0000002a","0102:03:1122334455667788"]}
+```
+
+- Each string encodes one hexadecimal `CLASS:TYPE:DATA` option. DATA must be a
+  multiple of 4 bytes and can be empty (`0102:02:`). Order and duplicates are
+  preserved. The 64-byte limit includes each 4-byte option header. A TLV locator
+  uses 8 bytes, leaving 56. Connector checks locator conflicts and MTU at attach.
+- To keep the inherited gateway and VNI but remove its options, send
+  `{"transit_geneve_opts":[]}`. The list applies when a port is allocated.
+  Restoring a snapshot or resuming a paused sandbox leaves the source metadata
+  intact. An active port cannot be updated in place.
+- Connector sends these options only on outbound packets to the gateway.
+  They can persist in ordinary network metadata. Keep secrets out of them.
+  Before using this field, upgrade all Orchestrator readers and ensure Connector
+  supports GENEVE options. Without requested or inherited options, the attach
+  request is unchanged.
 
 <a id="request-configuration"></a>
 

@@ -42,6 +42,9 @@ func TestBuildRepeatedSDKHeadersRegisterTriggerStatus(t *testing.T) {
 			repeatedNetwork: `{ "transit_geneve_vni": 7, "transit_gateway_ip":"192.0.2.10", "dns":["192.0.2.53"] }`},
 		{name: "empty network", network: `{}`},
 		{name: "empty DNS declaration", network: `{"dns":[]}`},
+		{name: "clear inherited options", network: `{"transit_geneve_opts":[]}`},
+		{name: "equivalent GENEVE options", network: `{"transit_geneve_opts":["102:2:0000002A","0102:03:"]}`,
+			repeatedNetwork: `{"transit_geneve_opts":["0102:02:0000002a","102:3:"]}`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			o := testOrch(t)
@@ -106,11 +109,14 @@ func TestBuildRepeatedSDKHeadersRegisterTriggerStatus(t *testing.T) {
 
 func TestBuildTriggerConfigAssertionRejectsBeforeSideEffects(t *testing.T) {
 	for _, test := range []struct {
-		name, network, target string
-		omitNetwork           bool
-		omitTarget            bool
+		name, network, target, registered string
+		omitNetwork                       bool
+		omitTarget                        bool
 	}{
 		{name: "changed Area", network: `{"dns":["192.0.2.53"],"transit_gateway_ip":"192.0.2.10","transit_geneve_vni":8}`},
+		{name: "changed option order", registered: `{"transit_geneve_opts":["0102:02:","0102:03:"]}`,
+			network: `{"transit_geneve_opts":["0102:03:","0102:02:"]}`},
+		{name: "omitted clear", registered: `{"transit_geneve_opts":[]}`, network: `{}`},
 		{name: "added network field", network: `{"dns":["192.0.2.53"],"transit_gateway_ip":"192.0.2.10","transit_geneve_vni":7,"hostname":"new"}`},
 		{name: "network absent at registration", network: registeredTestNetwork, omitNetwork: true},
 		{name: "different target", target: `{"target":{"kind":"image"}}`},
@@ -123,7 +129,7 @@ func TestBuildTriggerConfigAssertionRejectsBeforeSideEffects(t *testing.T) {
 			key, _, _ := allowlistedBuildIdentity(t, o)
 			spec := api.RegisterSpec{Profile: types.ProfileE2B, Resources: testBuildResources()}
 			if !test.omitNetwork {
-				spec.Metadata = map[string]string{sandboxcfg.NsNetwork: registeredTestNetwork}
+				spec.Metadata = map[string]string{sandboxcfg.NsNetwork: firstNonEmpty(test.registered, registeredTestNetwork)}
 			}
 			if !test.omitTarget {
 				spec.Builder.Target = &types.BuildTarget{Kind: types.BuildTargetSandbox}
