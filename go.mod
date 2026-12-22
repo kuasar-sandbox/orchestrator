@@ -16,7 +16,7 @@ require (
 	github.com/hashicorp/memberlist v0.5.4
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/kuasar-sandbox/accelerator v0.4.0
-	github.com/kuasar-sandbox/connector v0.2.0
+	github.com/kuasar-sandbox/connector v0.3.0
 	github.com/kuasar-sandbox/sandboxer v0.4.0
 	github.com/oklog/ulid/v2 v2.1.1
 	github.com/open-telemetry/opentelemetry-collector-contrib/connector/routingconnector v0.145.0
