@@ -471,6 +471,8 @@ github.com/kuasar-sandbox/sandboxer v0.3.0 h1:YPTV6eNgvQkabbqbEt4DwDQb9unNRPiifA
 github.com/kuasar-sandbox/sandboxer v0.3.0/go.mod h1:4ifPiruPH5E5rbEQolOz8q5FnjKrXoHyrZ9U9G44AUo=
 github.com/kuasar-sandbox/sandboxer v0.3.1 h1:ItenyDZ/BzL3YWHnfPWtB7eWp50Hdh1LpyolF/bpe6E=
 github.com/kuasar-sandbox/sandboxer v0.3.1/go.mod h1:4ifPiruPH5E5rbEQolOz8q5FnjKrXoHyrZ9U9G44AUo=
+github.com/kuasar-sandbox/sandboxer v0.3.2 h1:BNwXXuR6kPFnD04Ezqov7WtSkV/80bhT3xnzE6WG+rc=
+github.com/kuasar-sandbox/sandboxer v0.3.2/go.mod h1:4ifPiruPH5E5rbEQolOz8q5FnjKrXoHyrZ9U9G44AUo=
 github.com/kylelemons/godebug v1.1.0 h1:RPNrshWIDI6G2gRW9EHilWtl7Z6Sb1BR0xunSBf0SNc=
 github.com/kylelemons/godebug v1.1.0/go.mod h1:9/0rRGxNHcop5bhtWyNeEfOS8JIWk580+fNqagV/RAw=
 github.com/lightstep/go-expohisto v1.0.0 h1:UPtTS1rGdtehbbAF7o/dhkWLTDI73UifG8LbfQI7cA4=
