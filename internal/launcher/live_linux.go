@@ -7,6 +7,8 @@ import (
 	"os"
 	"strconv"
 	"strings"
+
+	"github.com/coreos/go-systemd/v22/dbus"
 )
 
 type LiveProcess struct {
@@ -30,11 +32,16 @@ func liveTicks(pid int) (int64, error) {
 
 func (s *Systemd) VerifyLiveProcess(ctx context.Context, unit string, pid int, invocation string) (LiveProcess, error) {
 	var p LiveProcess
-	props, err := s.conn.GetUnitPropertiesContext(ctx, unit)
-	if err != nil {
-		return p, err
-	}
-	specific, err := s.conn.GetUnitTypePropertiesContext(ctx, unit, "Service")
+	var props, specific map[string]any
+	err := s.read(ctx, func(conn systemdConn) error {
+		var err error
+		props, err = conn.GetUnitPropertiesContext(ctx, unit)
+		if err != nil {
+			return err
+		}
+		specific, err = conn.GetUnitTypePropertiesContext(ctx, unit, "Service")
+		return err
+	})
 	if err != nil {
 		return p, err
 	}
@@ -62,7 +69,12 @@ func (s *Systemd) VerifyLiveProcess(ctx context.Context, unit string, pid int, i
 // A pending start and a process in the old incarnation both prevent
 // retirement, even if the service has disappeared from ListUnits.
 func (s *Systemd) LiveGone(ctx context.Context, unit string, p LiveProcess) (bool, error) {
-	jobs, err := s.conn.ListJobsContext(ctx)
+	var jobs []dbus.JobStatus
+	err := s.read(ctx, func(conn systemdConn) error {
+		var err error
+		jobs, err = conn.ListJobsContext(ctx)
+		return err
+	})
 	if err != nil {
 		return false, err
 	}

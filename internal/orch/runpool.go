@@ -185,6 +185,13 @@ func (p *runPool) RetireUnassigned(ctx context.Context, runID string, fence func
 	return res.unit, res.retired, res.err
 }
 
+// Keep the pool's event loops nonblocking while the launcher reconnects.
+// Launchers without a persistent manager do not need this check.
+func (p *runPool) managerReady() bool {
+	manager, ok := p.lc.(interface{ ConnectionReady() bool })
+	return !ok || manager.ConnectionReady()
+}
+
 func (p *runPool) loop(ctx context.Context) {
 	defer close(p.done)
 	defer p.runs.forgetWaiting(p)
@@ -225,6 +232,9 @@ func (p *runPool) loop(ctx context.Context) {
 
 	ensure := func() []string {
 		need := p.size + len(pending) - len(idle) - len(starting)
+		if need > 0 && !p.managerReady() {
+			return nil
+		}
 		created := make([]string, 0, max(need, 0))
 		for ; need > 0; need-- {
 			runID, err := newRunID(p.kind)
@@ -596,6 +606,11 @@ func (p *runPool) controlLoop(ctx context.Context) {
 			return
 		case now := <-tick.C:
 			p.runs.retryRetired(p, now)
+			// Retain failed retirements and their capacity. Do not generate
+			// another failed Stop and log entry on every disconnected retry.
+			if len(stopping) > 0 && !p.managerReady() {
+				continue
+			}
 			for runID, retry := range stopping {
 				if !now.Before(retry.next) {
 					stop(runID)

@@ -332,6 +332,20 @@ func (o *Orchestrator) SetResourceControllerSocketIdentity(identity string) {
 
 // --- api.Core ---
 
+// Only new launches depend on the manager. Reads, joins and already
+// running sandboxes remain available during a systemd outage.
+func (o *Orchestrator) checkLauncher(ctx context.Context) error {
+	if manager, ok := o.lc.(interface{ EnsureConnected(context.Context) error }); ok {
+		if err := manager.EnsureConnected(ctx); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return fmt.Errorf("%w: %v", api.ErrResourceUnavailable, err)
+		}
+	}
+	return nil
+}
+
 // acceptFreshLaunch is the common standalone/cluster create admission. The
 // lifecycle lock orders initial publication against a concurrent Delete; launch
 // ownership is claimed before the durable starting row becomes visible.
@@ -364,6 +378,10 @@ func (o *Orchestrator) acceptFreshLaunch(ctx context.Context, sb *types.Sandbox,
 	}
 	preparation, err := o.prepareSandboxLaunch(ctx, sb, tmpl)
 	if err != nil {
+		return nil, nil, err
+	}
+
+	if err := o.checkLauncher(ctx); err != nil {
 		return nil, nil, err
 	}
 
@@ -2195,6 +2213,9 @@ retryAdmission:
 		}
 		launchPreparation, err := o.prepareSandboxLaunch(ctx, sb, tmpl)
 		if err != nil {
+			return nil, nil, err
+		}
+		if err := o.checkLauncher(ctx); err != nil {
 			return nil, nil, err
 		}
 		lifecycleCtx := o.launchContext()
