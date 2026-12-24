@@ -7,7 +7,9 @@ query: {backend: none, handler: none}
 collector:
   receivers:
     envd: {collection_interval: 5s}
-    sandboxstats: {resource_interval: 5s, traffic_interval: 10s, usage_interval: 1m}
+    otlp/host:
+      protocols:
+        http: {transport: unix, endpoint: /run/sandbox-telemetry/host.sock}
     sandboxotlp: {http_listen: ":4318", grpc_listen: ":4317"}
   processors:
     privatedeployment: {}
@@ -22,6 +24,6 @@ collector:
       metrics: {level: none}
     pipelines:
       metrics:
-        receivers: [envd, sandboxstats, sandboxotlp]
+        receivers: [envd, sandboxotlp, otlp/host]
         processors: [privatedeployment, batch]
         exporters: [otlp_http]

@@ -27,9 +27,17 @@ root 或服务 UID 属主。在独立 `telemetry.yaml` 的 `paths.telemetry_exec
 binding. 示例记录 lifecycle start/stop 并注册 `privatedeployment` processor factory.
 Exporter 凭据通过组件选项中的原生 config provider 提供, 如 `${env:OTLP_TOKEN}`;
 provider 失败会终止启动, 不会改选其他凭据.
-[telemetry.yaml](telemetry.yaml) 是完整 write-only 示例, 包含三个原生 receiver、
-定制 processor、batch 和 OTLP HTTP exporter. 将 `OTLP_ENDPOINT` 设置为目标地址.
-没有选定 reader 时 `/metrics` 不可用; conductor 的原生 stats 继续工作.
+[telemetry.yaml](telemetry.yaml) 是完整的只写示例。Guest 指标由 `envd` 和
+`sandboxotlp` 采集，Host 指标通过 `otlp/host` 接收。指标经自定义处理器和批处理器
+传给 OTLP HTTP 导出器。用 `OTLP_ENDPOINT` 设置目标地址。未选择读取器时
+`/metrics` 不可用，conductor 的原生统计仍可使用。
+
+按照 [Host OTLP 配置说明](../../docs/observability_zh.md#host-otlp-receiver)
+创建 `kuasar-telemetry` 组，确保服务和受信任的 Host 生产者可以访问
+`/run/sandbox-telemetry/host.sock`。已有部署从 `sandboxstats` 迁移时，先将 Host
+接收器加入管线，再升级生产者。确认导出端收到运行中沙箱由
+`sandbox.telemetry.source=runner` 上报的用量后，再移除 `sandboxstats`。
+过渡期间看板应区分两个来源。
 
 在 `collector.processors` 添加 `privatedeployment: {}`, 并将 `privatedeployment` 加入
 需要它的 pipeline `processors` 列表. 注册 factory 本身不会将它插入所有 pipeline.
