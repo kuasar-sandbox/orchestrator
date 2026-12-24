@@ -275,6 +275,27 @@ func TestHandleClusterConnectPersistsImportedDeadlineBeforeAck(t *testing.T) {
 	waitForSandbox(t, fixture.o, context.Background(), cmd.SID, func(sb *types.Sandbox) bool {
 		return sb.State == types.StatePaused
 	}, "deadline test resume rollback")
+
+	// Reopen the same KMT target on a conductor whose default is much longer.
+	// An existing-target command can retry without the migration token.
+	cfg := *fixture.o.cfg
+	cfg.Sandbox.TimeoutSec = 900
+	restarted := testOrchCfgAt(t, &cfg, fixture.dbPath)
+	startClusterConnectLauncher(t, restarted)
+	retryVS := &failingClusterConnectVS{attempted: make(chan struct{}, 1)}
+	restarted.vs = retryVS
+	retry := fixture.command(cmd.SID, "")
+	retry.CmdID = "retry-after-restart"
+	if ack := restarted.HandleCommand(context.Background(), retry); ack.Status != routesync.AckAccepted {
+		t.Fatalf("restarted target connect = %+v", ack)
+	}
+	waitClusterConnectAttempt(t, retryVS.attempted)
+	after := waitForSandbox(t, restarted, context.Background(), cmd.SID, func(sb *types.Sandbox) bool {
+		return sb.State == types.StatePaused
+	}, "restarted cluster resume rollback")
+	if after.DeadlineUnix != stored.DeadlineUnix {
+		t.Fatalf("retry deadline = %d, want %d", after.DeadlineUnix, stored.DeadlineUnix)
+	}
 }
 
 func TestHandleClusterConnectExistingTargetRejectsDeadlineUpdateFailure(t *testing.T) {
@@ -779,15 +800,8 @@ type clusterConnectFixture struct {
 	launcher     *countingLauncher
 }
 
-func newClusterConnectFixture(t *testing.T) *clusterConnectFixture {
+func startClusterConnectLauncher(t *testing.T, o *Orchestrator) *countingLauncher {
 	t.Helper()
-	dir := shortOrchestratorTestDir(t)
-	dbPath := filepath.Join(dir, "node.db")
-	o := migrationOrchestrator(t, dir, []byte("cluster-runtime"))
-	// migrationOrchestrator intentionally builds a minimal Config without loading
-	// defaults; provide the one network value needed for the async-resume probe to
-	// reach the blocking vswitch instead of failing CIDR validation first.
-	o.cfg.Sandbox.Network.E2B.InnerIP = "169.254.0.21/30"
 	// Restore launch now assigns the exact runner before task-local snapshot
 	// preparation and host network attach. Model that runner handshake instead
 	// of relying on the removed conductor-side pre-assignment snapshot probe.
@@ -800,6 +814,19 @@ func newClusterConnectFixture(t *testing.T) *clusterConnectFixture {
 	if err := o.runnerPool.Start(poolCtx); err != nil {
 		t.Fatal(err)
 	}
+	return lc
+}
+
+func newClusterConnectFixture(t *testing.T) *clusterConnectFixture {
+	t.Helper()
+	dir := shortOrchestratorTestDir(t)
+	dbPath := filepath.Join(dir, "node.db")
+	o := migrationOrchestrator(t, dir, []byte("cluster-runtime"))
+	// migrationOrchestrator intentionally builds a minimal Config without loading
+	// defaults; provide the one network value needed for the async-resume probe to
+	// reach the blocking vswitch instead of failing CIDR validation first.
+	o.cfg.Sandbox.Network.E2B.InnerIP = "169.254.0.21/30"
+	lc := startClusterConnectLauncher(t, o)
 	pair := store.KeyPair{
 		ManifestKey: strings.Repeat("6", 64),
 	}

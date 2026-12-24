@@ -70,7 +70,7 @@ func TestSnapshotPairAtomicPauseReopenAndColdMemoryCAS(t *testing.T) {
 		t.Fatalf("clear=%t %v", changed, err)
 	}
 	for _, mode := range []types.LaunchMode{types.LaunchCold, types.LaunchMemory} {
-		if changed, err := st.BeginResume(ctx, sb.ID, 0, mode, "/run/pair", "", ""); err != nil || !changed {
+		if _, changed, err := st.BeginResume(ctx, sb.ID, nil, 0, mode, "/run/pair", "", ""); err != nil || !changed {
 			t.Fatalf("resume %s=%t %v", mode, changed, err)
 		}
 		if changed, err := st.BindStartingRunner(ctx, sb.ID, "resume"); err != nil || !changed {

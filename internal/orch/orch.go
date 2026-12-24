@@ -122,8 +122,6 @@ type Orchestrator struct {
 	lifecycleCtxMu sync.RWMutex
 	lifecycleCtx   context.Context // lifecycle admission root; canceled on node shutdown
 
-	deadlineIntentMu sync.Mutex
-	deadlineIntents  map[string]struct{} // paused sandboxes whose next resume must preserve an explicit deadline
 	recoveryMu       sync.Mutex
 	recoveredResumes []*types.Sandbox // cleaned durable starting resumes awaiting run-pool startup
 
@@ -254,7 +252,6 @@ func NewResolved(cfg *config.Config, st *store.Store, lc launcher.Launcher, vs v
 		sandboxReadyTimeout:  0,
 		reg:                  map[string]*types.Sandbox{},
 		lifecycleCtx:         context.Background(),
-		deadlineIntents:      map[string]struct{}{},
 		subs:                 map[int]chan routesync.Event{},
 		routeFP:              uuid.NewString(),
 		pend:                 map[string]*pendingBuild{},
@@ -798,11 +795,6 @@ func (o *Orchestrator) launchSandbox(ctx context.Context, attempt *launchAttempt
 	}
 	if !changed {
 		return launchFailed("commit", fmt.Errorf("orch: commit launch %s: starting runner %s no longer owns the sandbox: %w", sb.ID, sb.RunID, errLaunchOwnershipLost))
-	}
-	if attempt.Kind() == launchResume {
-		// Explicit paused/starting deadline intent survives failed resumes and is
-		// consumed only by a successful exact-run terminal commit.
-		o.clearDeadlineIntent(sb.ID)
 	}
 	// Preserve narrow concurrent updates (notably SetTimeout) made after the
 	// launch started. The worker's sb is deliberately a private snapshot and
@@ -1933,19 +1925,6 @@ func (o *Orchestrator) prepareStandaloneTarget(ctx context.Context, id, apiKey, 
 	return sb, nil
 }
 
-func (o *Orchestrator) resumeDeadline(sb *types.Sandbox, requested *int64) int64 {
-	if requested != nil {
-		return *requested
-	}
-	if o.hasDeadlineIntent(sb.ID) {
-		return sb.DeadlineUnix
-	}
-	if o.cfg.Sandbox.TimeoutSec > 0 {
-		return time.Now().Add(time.Duration(o.cfg.Sandbox.TimeoutSec) * time.Second).Unix()
-	}
-	return sb.DeadlineUnix
-}
-
 // ensureResumeAccepted is the single durable resume admission used by Connect,
 // Wake, native exec, KMT restore, and cluster commands. The caller supplies an
 // authorization/identity validator that is re-run under the lifecycle lock.
@@ -2084,8 +2063,12 @@ retryAdmission:
 			}
 		}
 		if requestedDeadline != nil {
-			if err := o.st.SetDeadline(ctx, sid, *requestedDeadline); err != nil {
+			changed, err := o.st.SetDeadlineIfState(ctx, sid, types.StateStarting, *requestedDeadline)
+			if err != nil {
 				return nil, nil, err
+			}
+			if !changed {
+				return nil, nil, errLaunchOwnershipLost
 			}
 			sb.DeadlineUnix = *requestedDeadline
 			updated := o.mutateCached(sid, func(cached *types.Sandbox) { cached.DeadlineUnix = *requestedDeadline })
@@ -2096,14 +2079,8 @@ retryAdmission:
 		}
 		attempt, found := o.launches.Lookup(sid)
 		if !found {
-			if requestedDeadline != nil && sb.ResumeSource.Valid() {
-				o.markDeadlineIntent(sid)
-			}
 			o.log.Error("sandbox starting without active launch attempt", "sid", sid, "invariant", "starting_without_launch_owner")
 			return cloneSandbox(sb), nil, nil
-		}
-		if requestedDeadline != nil && attempt.Kind() == launchResume {
-			o.markDeadlineIntent(sid)
 		}
 		return cloneSandbox(sb), attempt, nil
 	case types.StatePaused:
@@ -2227,7 +2204,10 @@ retryAdmission:
 				return nil, nil, err
 			}
 		}
-		deadline := o.resumeDeadline(sb, requestedDeadline)
+		defaultDeadline := sb.DeadlineUnix
+		if o.cfg.Sandbox.TimeoutSec > 0 {
+			defaultDeadline = time.Now().Add(time.Duration(o.cfg.Sandbox.TimeoutSec) * time.Second).Unix()
+		}
 		runDir := nodepath.SandboxRunDir(o.cfg.Paths.RunRoot, sid)
 		envdUDS, ciUDS := "", ""
 		if sb.Profile == types.ProfileE2B {
@@ -2237,7 +2217,7 @@ retryAdmission:
 		if err := o.checkResourceLaunch(sb); err != nil {
 			return nil, nil, err
 		}
-		changed, err := o.st.BeginResume(ctx, sid, deadline, launchMode, runDir, envdUDS, ciUDS)
+		deadline, changed, err := o.st.BeginResume(ctx, sid, requestedDeadline, defaultDeadline, launchMode, runDir, envdUDS, ciUDS)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -2285,9 +2265,6 @@ retryAdmission:
 				kind = "template"
 			}
 			o.log.Info("resume won export finalization", "sid", sid, "export_kind", kind, "outcome", outcome)
-		}
-		if requestedDeadline != nil {
-			o.markDeadlineIntent(sid)
 		}
 		attempt.SetAcceptedAt(time.Now())
 		attempt.SetLaunchMode(launchMode)
@@ -2341,13 +2318,6 @@ func (o *Orchestrator) SetTimeout(ctx context.Context, id, apiKey string, timeou
 		updated = sb
 	}
 	o.observeSandboxUpsert(updated)
-	if sb.State == types.StatePaused {
-		o.markDeadlineIntent(id)
-	} else if sb.State == types.StateStarting {
-		if attempt, found := o.launches.Lookup(id); (found && attempt.Kind() == launchResume) || (!found && sb.ResumeSource.Valid()) {
-			o.markDeadlineIntent(id)
-		}
-	}
 	return true, nil
 }
 
@@ -3107,7 +3077,6 @@ func (o *Orchestrator) ReconcileSandboxes(ctx context.Context) error {
 			if recovered == nil || recovered.State != types.StateStarting || recovered.RunID != "" || recovered.LaunchMode != sb.LaunchMode {
 				return fmt.Errorf("reconcile: recovered resume %s lost durable starting mode", sb.ID)
 			}
-			o.markDeadlineIntent(sb.ID)
 			o.queueRecoveredResume(recovered)
 			o.observeSandboxUpsert(recovered)
 			continue
@@ -3286,7 +3255,6 @@ func (o *Orchestrator) startRecoveredResume(ctx context.Context, recovered *type
 	}
 	attempt.SetAcceptedAt(time.Now())
 	attempt.SetLaunchMode(current.LaunchMode)
-	o.markDeadlineIntent(current.ID)
 	o.cache(current)
 	o.publishUpsert(current)
 	o.observeSandboxUpsert(current)

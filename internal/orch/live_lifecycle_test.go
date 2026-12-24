@@ -593,7 +593,7 @@ func TestLiveFirstImportRetriesAfterRunnerShortage(t *testing.T) {
 		t.Fatal(err)
 	}
 	begin := func() {
-		if ok, e := o.st.BeginResume(ctx, sb.ID, 0, types.LaunchCold, runDir, "", ""); e != nil || !ok {
+		if _, ok, e := o.st.BeginResume(ctx, sb.ID, nil, 0, types.LaunchCold, runDir, "", ""); e != nil || !ok {
 			t.Fatal("resume", ok, e)
 		}
 		sb, err = o.st.Get(ctx, sb.ID)

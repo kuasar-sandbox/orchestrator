@@ -260,15 +260,16 @@ func TestReconcileCleansOrphanPoolRunners(t *testing.T) {
 			t.Fatalf("interrupted starting sandbox %s was adopted into cache", tt.id)
 		}
 		if tt.want == types.StateStarting {
-			if !o.hasDeadlineIntent(tt.id) {
-				t.Fatalf("interrupted resume %s lost durable deadline intent", tt.id)
+			// A second process can see an ordinary paused row after the
+			// interrupted launch rolls back. Exercise the actual retry CAS.
+			ctx := context.Background()
+			if changed, err := st.RollbackStartingPaused(ctx, got); err != nil || !changed {
+				t.Fatalf("rollback %s = %v, %v", tt.id, changed, err)
 			}
-			if gotDeadline := o.resumeDeadline(got, nil); gotDeadline != got.DeadlineUnix {
-				t.Fatalf("interrupted resume %s re-armed deadline=%d, want durable %d",
-					tt.id, gotDeadline, got.DeadlineUnix)
+			deadline, ok, err := st.BeginResume(ctx, tt.id, nil, 999, tt.wantMode, got.RunDir, got.EnvdUDS, got.CiUDS)
+			if err != nil || !ok || deadline != got.DeadlineUnix {
+				t.Fatalf("retry %s deadline=%d, ok=%v, err=%v, want %d", tt.id, deadline, ok, err, got.DeadlineUnix)
 			}
-		} else if o.hasDeadlineIntent(tt.id) {
-			t.Fatalf("interrupted fresh create %s gained resume deadline intent", tt.id)
 		}
 	}
 	for _, port := range []string{"create-assigned-port", "resume-assigned-port", "create-empty-port", "resume-empty-port"} {

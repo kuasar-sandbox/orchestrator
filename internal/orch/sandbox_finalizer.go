@@ -45,7 +45,6 @@ func (o *Orchestrator) acceptSandboxDeleteLocked(ctx context.Context, sb *types.
 	}
 	o.observePressureSandbox(deleting)
 	o.launches.Cancel(sb.ID)
-	o.clearDeadlineIntent(sb.ID)
 	o.uncache(sb.ID)
 	o.publishUpsert(deleting)
 	o.startSandboxDeleteFinalizer(sb.ID)
@@ -673,7 +672,6 @@ func (o *Orchestrator) finalizeSandboxDeleteOnce(ctx context.Context, sid string
 		return fmt.Errorf("orch: sandbox %s deleting ownership changed before hard delete", sid)
 	}
 	o.runs.forget(sb.RunID)
-	o.clearDeadlineIntent(sid)
 	o.uncache(sid)
 	o.publishDelete(sid)
 	o.observeSandboxDelete(sb)

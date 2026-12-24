@@ -139,7 +139,7 @@ func TestColdResumeDeleteRaceNeverMarksPausedSourceForShutdown(t *testing.T) {
 		go func() { defer group.Done(); deleted, deleteErr = st.BeginSandboxDelete(ctx, sb) }()
 		go func() {
 			defer group.Done()
-			resumed, resumeErr = st.BeginResume(ctx, sb.ID, 200, types.LaunchCold, "/run/replacement", "", "")
+			_, resumed, resumeErr = st.BeginResume(ctx, sb.ID, nil, 200, types.LaunchCold, "/run/replacement", "", "")
 		}()
 		group.Wait()
 		if deleteErr != nil || resumeErr != nil || deleted == resumed {
