@@ -1009,6 +1009,8 @@ PUT    /internal/admin/sandboxes/{id}/mmds/secrets/{name}
 DELETE /internal/admin/sandboxes/{id}/mmds/secrets/{name}
 ```
 
+管理接口的 PUT 和 DELETE 按沙箱串行更新，无需等待模板或迁移制品上传完成，包括指定 `checkpointID` 的导出。沙箱不存在或已进入 `deleting` 状态时，两种请求均返回 404。
+
 `name` 必须被该 sandbox 当前的一条 secret route 引用。PUT body 是受
 `mmds.routes.max_secret_value_bytes` 限制的 opaque bytes,完整替换当前 value;DELETE
 幂等。成功均回 204,不返回 plaintext。API 不定义 TTL/expiration 参数或 header,不从请求

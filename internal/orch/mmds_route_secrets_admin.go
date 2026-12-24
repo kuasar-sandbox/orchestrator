@@ -7,6 +7,7 @@ import (
 	"github.com/kuasar-sandbox/orchestrator/internal/api"
 	"github.com/kuasar-sandbox/orchestrator/internal/sandboxcfg"
 	"github.com/kuasar-sandbox/orchestrator/internal/store"
+	"github.com/kuasar-sandbox/orchestrator/internal/types"
 )
 
 func (o *Orchestrator) PutMMDSRouteSecretValue(ctx context.Context, sandboxID, name string, value []byte) error {
@@ -18,17 +19,22 @@ func (o *Orchestrator) DeleteMMDSRouteSecretValue(ctx context.Context, sandboxID
 }
 
 func (o *Orchestrator) mutateMMDSRouteSecretValue(ctx context.Context, sandboxID, name string, value []byte, deleteValue bool) error {
-	ctx, unlock, err := o.lockLifecycleMutation(ctx, sandboxID)
-	if err != nil {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
+	// Secret values are stored separately from the export source. Serialize
+	// through route publication with other SID mutations without waiting for upload.
+	unlock := o.lifecycle.Lock(sandboxID)
 	defer unlock()
 
 	sb, err := o.st.Get(ctx, sandboxID)
 	if err != nil {
 		return err
 	}
-	if sb == nil {
+	if sb == nil || sb.State == types.StateDeleting {
 		return fmt.Errorf("sandbox %s: %w", sandboxID, api.ErrNotFound)
 	}
 	raw, present := sb.Metadata[sandboxcfg.NsMMDS]

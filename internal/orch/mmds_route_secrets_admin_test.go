@@ -3,6 +3,7 @@ package orch
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -147,4 +148,111 @@ func TestMMDSRouteSecretStoreUsesSandboxOwner(t *testing.T) {
 	if err != nil || !found || string(values["declared"]) != "value" {
 		t.Fatalf("sandbox owner lookup metadata mismatch: found=%t err=%v", found, err)
 	}
+}
+
+func TestMMDSRouteSecretAdminDuringExport(t *testing.T) {
+	for _, tc := range []struct {
+		name                             string
+		toTemplate, keepSource, retained bool
+	}{
+		{"detached-keep", true, true, false},
+		{"detached-drop", true, false, false},
+		{"checkpoint-template", true, false, true},
+		{"checkpoint-migration", false, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newExportResumeFixture(t)
+			o, sid := f.o, f.sb.ID
+			o.cfg.MMDS.Enabled = true
+			o.cfg.MMDS.Routes.Enabled = true
+			o.cfg.MMDS.Routes.MaxSecretValueBytes = 8
+			f.sb.Metadata = map[string]string{sandboxcfg.NsMMDS: `{"routes":[{"path":"/secret","type":"secret","secret":"declared"}]}`}
+			if err := o.st.Put(f.ctx, f.sb); err != nil {
+				t.Fatal(err)
+			}
+			o.cache(f.sb)
+			var checkpointID string
+			if tc.retained {
+				checkpointID = retainExportFixture(t, f)
+			}
+
+			publisher := newBlockingExportPublisher("manifest://" + strings.Repeat("d", 64))
+			defer publisher.Release()
+			o.artifactPublisher = publisher.Publish
+			done := make(chan asyncExportResult, 1)
+			go func() {
+				result, err := o.ExportSandbox(f.ctx, f.apiKey, sid, tc.toTemplate, tc.keepSource, checkpointID)
+				done <- asyncExportResult{result: result.Result, err: err}
+			}()
+			waitPublisherStarted(t, publisher)
+			if _, err := o.Connect(f.ctx, sid, f.apiKey, "", api.ConnectOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			f.waitForRunning(t, "running during export")
+			events, unsubscribe := o.Subscribe()
+			defer unsubscribe()
+
+			// Keep publication blocked until both mutations have reached subscribers.
+			ctx, cancel := context.WithTimeout(f.ctx, 3*time.Second)
+			defer cancel()
+			if err := o.PutMMDSRouteSecretValue(ctx, sid, "declared", []byte("new")); err != nil {
+				t.Fatal(err)
+			}
+			put := receiveMMDSAdminUpsert(t, events)
+			if put.MMDSRouteSecretValues == nil || string((*put.MMDSRouteSecretValues)["declared"]) != "new" {
+				t.Fatal("updated value missing during export")
+			}
+			if err := o.DeleteMMDSRouteSecretValue(ctx, sid, "declared"); err != nil {
+				t.Fatal(err)
+			}
+			del := receiveMMDSAdminUpsert(t, events)
+			if del.MMDSRouteSecretValues == nil || len(*del.MMDSRouteSecretValues) != 0 {
+				t.Fatal("expected empty value set during export")
+			}
+			if o.exports.ActiveDone(sid) == nil {
+				t.Fatal("export finished before publisher release")
+			}
+
+			publisher.Release()
+			if result := waitExportResult(t, done); result.err != nil {
+				t.Fatal(result.err)
+			}
+			if tc.retained {
+				if cp, err := o.st.Checkpoint(f.ctx, sid, checkpointID); err != nil || cp != nil {
+					t.Fatalf("expected checkpoint consumption, err=%v", err)
+				}
+			}
+			assertLocalResumeWon(t, f)
+		})
+	}
+}
+
+func TestMMDSRouteSecretAdminRejectsDeleting(t *testing.T) {
+	o, sb := mmdsAdminTestOrchestrator(t)
+	ctx := context.Background()
+	if err := o.PutMMDSRouteSecretValue(ctx, sb.ID, "declared", []byte("old")); err != nil {
+		t.Fatal(err)
+	}
+	// Stop at delete acceptance, before the finalizer removes the durable row.
+	if changed, err := o.st.BeginSandboxDelete(ctx, sb); err != nil || !changed {
+		t.Fatalf("begin delete: changed=%t err=%v", changed, err)
+	}
+	o.uncache(sb.ID)
+	events, cancel := o.Subscribe()
+	defer cancel()
+	if err := o.PutMMDSRouteSecretValue(ctx, sb.ID, "declared", []byte("new")); !errors.Is(err, api.ErrNotFound) {
+		t.Errorf("PUT error = %v, want not found", err)
+	}
+	if err := o.DeleteMMDSRouteSecretValue(ctx, sb.ID, "declared"); !errors.Is(err, api.ErrNotFound) {
+		t.Errorf("DELETE error = %v, want not found", err)
+	}
+	values, _, found, err := o.st.GetMMDSRouteSecretValues(ctx, store.MMDSRouteSecretOwnerSandbox, sb.ID,
+		sandboxcfg.MMDSRoutesDigest(sb.Metadata[sandboxcfg.NsMMDS]))
+	if err != nil || !found || string(values["declared"]) != "old" {
+		t.Errorf("deleting sandbox value changed, err=%v", err)
+	}
+	if o.lookup(sb.ID) != nil {
+		t.Error("deleting sandbox was cached again")
+	}
+	assertNoMMDSAdminEvent(t, events)
 }
