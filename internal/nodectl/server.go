@@ -294,8 +294,7 @@ func (s *Server) dispatch(conn net.Conn, peerPID int, req *Message, token *strin
 //
 // Returning nil signals the serveConn loop to skip writing here; the
 // connection stays open and the admission worker is responsible for the
-// reply. The conn-EOF monitor cancels the queue entry if the client
-// disconnects while queued.
+// reply. Queue expiry and failed writes handle disconnected clients.
 func (s *Server) handleAdmit(conn net.Conn, peerPID int, req *Message, token *string) *Message {
 	// A recovered provisional or ACK-lost Admit is already charged. Let the
 	// matching lease owner atomically replace that charge before applying gates
