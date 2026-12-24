@@ -32,6 +32,7 @@ func TestAppConfigureOnceFreezesConfigAndRuntime(t *testing.T) {
 		cfg.Sandbox.Boot.Kernel = "/custom/kernel"
 		cfg.Sandbox.Boot.Runtime = "/custom/runtime"
 		cfg.Cluster.Labels = map[string]string{"zone": "custom"}
+		cfg.Builder.ManifestConfigs = map[string]string{"primary": "/a.yaml"}
 		runtime.Logger = wantLogger
 		runtime.Extension = extension
 		runtime.EncryptionKeys = EncryptionKeyProviderFunc(func(context.Context) ([][]byte, error) {
@@ -42,6 +43,10 @@ func TestAppConfigureOnceFreezesConfigAndRuntime(t *testing.T) {
 	app.receive = func() (*componentexec.Bootstrap, error) { return bootstrap, nil }
 	app.run = func(_ context.Context, cfg *publicconfig.Conductor, nodeCtl string, runtime *conductorapp.Runtime) error {
 		retainedConfig.Cluster.Labels["zone"] = "mutated-after-hook"
+		retainedConfig.Builder.ManifestConfigs["primary"] = "/b.yaml"
+		if cfg.Builder.ManifestConfigs["primary"] != "/a.yaml" {
+			t.Fatal("retained hook changed the active manifest profile")
+		}
 		retainedRuntime.Logger = nil
 		retainedRuntime.Extension = nil
 		if cfg.API.Domain != "custom.test" || cfg.Cluster.Labels["zone"] != "custom" {

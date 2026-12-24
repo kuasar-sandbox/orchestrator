@@ -66,6 +66,7 @@ func resolveBuildPublicationPlan(spec *configsock.BuildSpec) (BuildPublicationPl
 }
 
 type buildPublicationResources struct {
+	fanout      *manifestFanout
 	cfg         *rtconfig.ManifestConfig
 	storage     *artifact.ProcessStorage
 	keyFn       ingest.CustomerKeyFunc
@@ -101,9 +102,21 @@ func (p *buildPipeline) preparePublication() error {
 		cfg: cfg, customerKey: [32]byte(parsedKey), locations: locations,
 	}
 	resources.keyFn = func() ([32]byte, error) { return resources.customerKey, nil }
+	if len(p.spec.Paths.ManifestMirrors) > 0 {
+		if plan.ImageClassTarget != ImageClassManifestStore {
+			return errors.New("manifest mirrors require Manifest Store image publication")
+		}
+		var path string
+		resources.fanout, path, err = startManifestFanout(cfg, p.spec.Paths.ManifestMirrors)
+		if err != nil {
+			return fmt.Errorf("build publication: %w", err)
+		}
+		p.spec.Paths.ManifestConfig = path
+	}
 	resources.storage, err = artifact.NewProcessStorageWithCustomerKey(cfg, resources.keyFn)
 	if err != nil {
 		clear(resources.customerKey[:])
+		_ = resources.fanout.close()
 		return fmt.Errorf("build publication: initialize artifact storage: %w", err)
 	}
 	cleanup := true
@@ -137,7 +150,7 @@ func (r *buildPublicationResources) Close() error {
 	if r == nil {
 		return nil
 	}
-	err := r.storage.Close()
+	err := errors.Join(r.storage.Close(), r.fanout.close())
 	clear(r.customerKey[:])
 	return err
 }
@@ -266,7 +279,7 @@ func (p *buildPipeline) publishImageClassSource(role artifact.LogicalRole, sourc
 }
 
 func (p *buildPipeline) publishCurrentImageManifest() (ref string, retErr error) {
-	if p.baseImageRef != "" {
+	if p.baseImageRef != "" && (p.artifacts == nil || p.artifacts.fanout == nil) {
 		parsed, err := manifest.ParseRef(p.baseImageRef)
 		if err != nil {
 			return "", fmt.Errorf("build publication: existing image ref: %w", err)

@@ -346,13 +346,14 @@ type BuildStep struct {
 
 // BuildPaths is every host artifact/binary path the pipeline shells out to.
 type BuildPaths struct {
-	Kernel         string `json:"kernel"`
-	Runtime        string `json:"runtime"` // guest runtime erofs
-	OverlayDiffTpl string `json:"overlay_diff_tpl"`
-	BuilderDiffTpl string `json:"builder_diff_tpl"`
-	SandboxCtl     string `json:"sandbox_ctl"`
-	FlattenCtl     string `json:"flatten_ctl"` // host-side referer-hit validation only
-	ManifestConfig string `json:"manifest_config"`
+	Kernel          string   `json:"kernel"`
+	Runtime         string   `json:"runtime"` // guest runtime erofs
+	OverlayDiffTpl  string   `json:"overlay_diff_tpl"`
+	BuilderDiffTpl  string   `json:"builder_diff_tpl"`
+	SandboxCtl      string   `json:"sandbox_ctl"`
+	FlattenCtl      string   `json:"flatten_ctl"` // host-side referer-hit validation only
+	ManifestConfig  string   `json:"manifest_config"`
+	ManifestMirrors []string `json:"manifest_mirrors,omitempty"`
 }
 
 // BuildNet is the ONE pre-attached vswitch slot the build's phase

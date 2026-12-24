@@ -61,7 +61,7 @@ type publicationFixture struct {
 	locationParent string
 }
 
-func newPublicationFixture(t *testing.T) *publicationFixture {
+func newPublicationFixture(t *testing.T, opts ...grpc.ServerOption) *publicationFixture {
 	t.Helper()
 	storeRoot := t.TempDir()
 	backend, err := storefs.New(storefs.Config{Root: storeRoot})
@@ -79,7 +79,7 @@ func newPublicationFixture(t *testing.T) *publicationFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	grpcServer := grpc.NewServer()
+	grpcServer := grpc.NewServer(opts...)
 	storepb.RegisterStoreServer(grpcServer, server)
 	go func() { _ = grpcServer.Serve(listener) }()
 	t.Cleanup(func() {
@@ -198,7 +198,7 @@ func writePublicationRuntimeBundle(t *testing.T, path string) {
 	}
 }
 
-func (f *publicationFixture) pipeline(t *testing.T, buildID, imageRef string, locations map[string]string, manifestBundle bool) *buildPipeline {
+func (f *publicationFixture) pipeline(t *testing.T, buildID, imageRef string, locations map[string]string, manifestBundle bool, mirrors ...string) *buildPipeline {
 	t.Helper()
 	runDir := t.TempDir()
 	baseDir := filepath.Dir(filepath.Dir(f.localImagePath))
@@ -217,7 +217,7 @@ func (f *publicationFixture) pipeline(t *testing.T, buildID, imageRef string, lo
 			Env:                         map[string]string{manifest.CustomerKeyEnv: f.keyHex},
 			Paths: configsock.BuildPaths{
 				Kernel: f.kernel, Runtime: f.runtime, OverlayDiffTpl: f.overlay,
-				ManifestConfig: f.manifestPath,
+				ManifestConfig: f.manifestPath, ManifestMirrors: mirrors,
 			},
 			Net:              configsock.BuildNet{TapFD: configsock.TapFDConfig{Exec: []string{"/bin/true"}}},
 			Resources:        resources,
@@ -998,3 +998,48 @@ func (r workspaceTestReader) ReadAt(b []byte, off int64) (int, error) {
 }
 
 func (r workspaceTestReader) Size() int64 { return int64(r.Stream.Size()) }
+
+func TestConcurrentBuildManifestConfigs(t *testing.T) {
+	fixtures := []*publicationFixture{newPublicationFixture(t), newPublicationFixture(t)}
+	type result struct {
+		index int
+		ref   string
+		err   error
+	}
+	results := make(chan result, 2)
+	start := make(chan struct{})
+	for i, f := range fixtures {
+		p := f.pipeline(t, []string{"build-a", "build-b"}[i], f.localImageRef, nil, false)
+		payload := bytes.Repeat([]byte{byte(i + 1)}, 4096)
+		src, err := sparse.NewSource(bytes.NewReader(payload), uint64(len(payload)), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			<-start
+			ref, err := p.publishManifestSource(artifact.RoleImage, src)
+			results <- result{i, ref, err}
+		}()
+	}
+	close(start)
+	var refs [2]string
+	for range fixtures {
+		r := <-results
+		if r.err != nil {
+			t.Error(r.err)
+		}
+		refs[r.index] = r.ref
+	}
+	if refs[0] == refs[1] {
+		t.Fatal("distinct payloads returned identical references")
+	}
+	for i, f := range fixtures {
+		roots := publicationManifestRoots(t, f.storeRoot)
+		if len(roots) != 1 || !strings.HasSuffix(refs[i], roots[0]) {
+			t.Fatalf("store %d: roots=%v refs=%v", i, roots, refs)
+		}
+		if n := countPublicationFiles(t, filepath.Join(f.storeRoot, "chunk")); n != 1 {
+			t.Fatalf("store %d: got %d chunks", i, n)
+		}
+	}
+}

@@ -248,7 +248,7 @@ func clonePublicBuildResources(resources *conductorextension.BuildResources) *co
 }
 
 func publicBuildOptions(options types.BuildOptions) conductorextension.BuildOptions {
-	out := conductorextension.BuildOptions{Resources: clonePublicBuildResources(nil)}
+	out := conductorextension.BuildOptions{ManifestConfig: options.ManifestConfig, Resources: clonePublicBuildResources(nil)}
 	if options.Target != nil {
 		out.Target = &conductorextension.BuildTarget{
 			Kind: conductorextension.BuildTargetKind(options.Target.Kind), Memory: options.Target.Memory,
@@ -276,7 +276,7 @@ func publicBuildOptions(options types.BuildOptions) conductorextension.BuildOpti
 }
 
 func internalBuildOptions(options conductorextension.BuildOptions) types.BuildOptions {
-	out := types.BuildOptions{}
+	out := types.BuildOptions{ManifestConfig: options.ManifestConfig}
 	if options.Target != nil {
 		out.Target = &types.BuildTarget{
 			Kind: types.BuildTargetKind(options.Target.Kind), Memory: options.Target.Memory,

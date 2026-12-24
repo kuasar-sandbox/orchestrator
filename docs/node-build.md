@@ -244,6 +244,28 @@ An explicit registration block does not inherit omitted execution dimensions; an
 
 ### Request-scoped Builder input
 
+To write a Build to one or more Manifest Stores, configure named profiles on each execution node.
+
+```yaml
+builder:
+  manifest_configs:
+    store-a: /etc/node/manifest-a.yaml
+    store-b: /etc/node/manifest-b.yaml
+    store-c: /etc/node/manifest-c.yaml
+```
+
+On `POST /v3/templates`, set `manifest_config` to one name or a comma-separated list. The first name selects the primary. Surrounding whitespace is ignored. Empty or repeated names are invalid. Omit the field to use the node default.
+
+```http
+X-Kuasar-Sandbox-Builder: {"manifest_config":"store-a,store-b,store-c"}
+```
+
+The node stores profile names in the Build. Trigger cannot change them. Unknown names, duplicate paths and relative profile paths are rejected. All callers allowed to register Builds can select every listed profile. Expose only destinations they may write to and keep mappings consistent across nodes.
+
+The primary controls source reads, cache, encryption, chunking and write generation. Mirrors contribute Store endpoints and timeouts. All endpoints must accept the same generation and salt. A mirror with an explicit write generation must match the primary setting. The shortest positive Store timeout applies to the relay. Use distinct endpoints.
+
+Each new Store object is streamed concurrently to all destinations. Success requires every Store to accept or deduplicate the object. A failure can leave completed objects on some Stores. Retrying can reuse those objects. The Builder does not copy inherited remote dependencies or named-location checkpoint files. Mirroring requires Manifest Store image publication and rejects named-location image Bundle publication. Runtime Create keeps its node configuration and must be able to read the published graph.
+
 Build registration additionally accepts build-only kuasar-sandbox.builder / X-Kuasar-Sandbox-Builder:
 
 ```json

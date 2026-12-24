@@ -772,3 +772,66 @@ func TestIMGCreateDoesNotInheritRetainedBuildSandboxConfig(t *testing.T) {
 		t.Fatalf("IMG Create resources = %+v, want target-node defaults %+v", got, policy.Capacity)
 	}
 }
+
+func TestBuildManifestConfigPerRegistration(t *testing.T) {
+	cfg := &config.Config{ManifestConfig: "/etc/default.yaml"}
+	maxBuilds := int64(4)
+	cfg.Builder.Admission.Registration = &config.BuildAdmissionLimitConfig{MaxBuilds: &maxBuilds}
+	cfg.Builder.ManifestConfigs = map[string]string{"a": "/etc/a.yaml", "b": "/etc/b.yaml", "relative": "relative.yaml"}
+	o := testOrchCfg(t, cfg)
+	ctx := context.Background()
+	key, _, _ := allowlistedBuildIdentity(t, o)
+	for _, name := range []string{"a,b", "b", "", "/etc/other.yaml", "relative"} {
+		var opts types.BuildOptions
+		if name != "" {
+			_, parsed, err := buildcfg.Extract(map[string]string{buildcfg.NsBuilder: `{"manifest_config":"` + name + `"}`})
+			if err != nil {
+				t.Fatal(err)
+			}
+			opts = parsed
+		}
+		b, err := o.RegisterBuild(ctx, key, api.RegisterSpec{Profile: types.ProfileBare, Resources: testBuildResources(), Builder: opts})
+		if name == "/etc/other.yaml" || name == "relative" {
+			if !errors.Is(err, api.ErrBadRequest) {
+				t.Fatalf("unlisted path: %v", err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		stored, err := o.st.GetBuild(ctx, b.BuildID)
+		if err != nil || stored == nil || stored.Builder.ManifestConfig != name {
+			t.Fatalf("profile %q not persisted: %v", name, err)
+		}
+		o.pend[b.BuildID] = &pendingBuild{build: stored, runDir: t.TempDir(), baseDir: t.TempDir()}
+	}
+	for id, p := range o.pend {
+		spec, _, found, err := o.BuildSpecFor(ctx, "build:"+id)
+		if err != nil || !found {
+			t.Fatalf("BuildSpecFor: %v", err)
+		}
+		primary, _, _ := strings.Cut(p.build.Builder.ManifestConfig, ",")
+		want := cfg.Builder.ManifestConfigs[primary]
+		if want == "" {
+			want = "/etc/default.yaml"
+		}
+		if p.build.Builder.ManifestConfig == "a,b" && (len(spec.Paths.ManifestMirrors) != 1 || spec.Paths.ManifestMirrors[0] != "/etc/b.yaml") {
+			t.Fatalf("missing mirror in spec: %v", spec.Paths.ManifestMirrors)
+		}
+		if spec.Paths.ManifestConfig != want {
+			t.Fatalf("got %q want %q", spec.Paths.ManifestConfig, want)
+		}
+	}
+}
+
+func TestInvalidManifestMirrors(t *testing.T) {
+	cfg := &config.Config{ManifestConfig: "/default.yaml"}
+	cfg.Builder.ManifestConfigs = map[string]string{"a": "/a.yaml", "b": "/b.yaml", "alias": "/a.yaml"}
+	o := testOrchCfg(t, cfg)
+	for _, names := range []string{"a,a", "a,alias", "a,missing", "a,b,b", "a,"} {
+		if err := o.validateBuildOptions(types.BuildOptions{ManifestConfig: names}, false); !errors.Is(err, api.ErrBadRequest) {
+			t.Fatalf("names %v: %v", names, err)
+		}
+	}
+}

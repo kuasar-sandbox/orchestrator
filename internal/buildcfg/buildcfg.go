@@ -49,10 +49,11 @@ func Marshal(opts types.BuildOptions) (string, error) {
 }
 
 type optionsInput struct {
-	Target    json.RawMessage `json:"target"`
-	Resources json.RawMessage `json:"resources"`
-	Referer   json.RawMessage `json:"referer"`
-	Registry  json.RawMessage `json:"registry"`
+	ManifestConfig json.RawMessage `json:"manifest_config"`
+	Target         json.RawMessage `json:"target"`
+	Resources      json.RawMessage `json:"resources"`
+	Referer        json.RawMessage `json:"referer"`
+	Registry       json.RawMessage `json:"registry"`
 }
 
 func parseOptions(raw []byte) (types.BuildOptions, error) {
@@ -68,6 +69,22 @@ func parseOptions(raw []byte) (types.BuildOptions, error) {
 		return types.BuildOptions{}, fmt.Errorf("builder configuration must be a JSON object")
 	}
 	var out types.BuildOptions
+	if len(input.ManifestConfig) != 0 {
+		if err := json.Unmarshal(input.ManifestConfig, &out.ManifestConfig); err != nil || strings.TrimSpace(out.ManifestConfig) == "" {
+			return types.BuildOptions{}, fmt.Errorf("%s.manifest_config must be a non-empty string", NsBuilder)
+		}
+		names := strings.Split(out.ManifestConfig, ",")
+		seen := make(map[string]bool)
+		for i, name := range names {
+			name = strings.TrimSpace(name)
+			if name == "" || seen[name] {
+				return types.BuildOptions{}, fmt.Errorf("%s.manifest_config requires distinct non-empty profile names", NsBuilder)
+			}
+			seen[name] = true
+			names[i] = name
+		}
+		out.ManifestConfig = strings.Join(names, ",")
+	}
 	if len(input.Target) != 0 {
 		if bytes.Equal(bytes.TrimSpace(input.Target), []byte("null")) {
 			return types.BuildOptions{}, fmt.Errorf("%s.target must not be null", NsBuilder)

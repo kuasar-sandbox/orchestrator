@@ -157,6 +157,8 @@ func (t BuildTarget) ArtifactKind() Kind {
 // Build.Metadata, which configures artifact construction but is never recovered
 // from a retained Build row by a later canonical TemplateID Create.
 type BuildOptions struct {
+	// ManifestConfig lists comma-separated node profile names, primary first.
+	ManifestConfig string `json:"manifest_config,omitempty" yaml:"manifest_config,omitempty"`
 	// Target is immutable registration input. Nil means auto; resolution occurs
 	// in the tenant task after source-E defaults are available.
 	Target *BuildTarget `json:"target,omitempty" yaml:"target,omitempty"`

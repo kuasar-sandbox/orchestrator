@@ -247,6 +247,28 @@ resolved execution。仅缺少当前 schema marker 的不兼容开发数据库�
 
 ### 请求级 Builder 输入
 
+在执行节点预设 Manifest 配置名称，即可为每个 Build 指定一个或多个写入目标。
+
+```yaml
+builder:
+  manifest_configs:
+    store-a: /etc/node/manifest-a.yaml
+    store-b: /etc/node/manifest-b.yaml
+    store-c: /etc/node/manifest-c.yaml
+```
+
+在 `POST /v3/templates` 注册请求头中用 `manifest_config` 传一个名称或用英文逗号分隔的多个名称。第一个是主配置。每个名称两端的空白会被去除，空名称和重复名称会被拒绝。省略该字段时沿用节点默认配置。
+
+```http
+X-Kuasar-Sandbox-Builder: {"manifest_config":"store-a,store-b,store-c"}
+```
+
+Build 保存配置名称，Trigger 不能修改。节点拒绝未知名称、重复路径和相对路径。所有有权注册 Build 的调用方均可选择列表中的目标。只列出允许这些调用方写入的后端，并确保执行节点上的映射一致。
+
+源数据读取、缓存、加密、分块和写入代次由主配置决定。其他配置提供 Store 地址和超时。各 Store 须接受相同的代次和盐值，镜像端显式配置的写入代次须与主配置一致。转发采用各 Store 中最短的正超时。目标地址必须不同。
+
+每个新增 Store 对象并发写入所有目标。所有目标均写入或确认去重后，上传才成功。发生失败时，部分目标可能已写入，重试可复用这些对象。不会自动复制继承的远端依赖或写入命名位置的检查点文件。多写要求镜像发布到 Manifest Store，选择命名位置的镜像 Bundle 发布模式时会报错。后续 Create 沿用运行节点的配置，该配置须能读取整个制品图。
+
 构建注册额外接受 **build-only** 命名空间 `kuasar-sandbox.builder`,对应请求头
 `X-Kuasar-Sandbox-Builder`,当前形态:
 

@@ -98,7 +98,7 @@ func projectSteps(steps []types.TemplateStep) []conductorextension.BuildStep {
 }
 
 func projectBuildOptions(options types.BuildOptions) conductorextension.BuildOptions {
-	out := conductorextension.BuildOptions{}
+	out := conductorextension.BuildOptions{ManifestConfig: options.ManifestConfig}
 	if options.Target != nil {
 		out.Target = &conductorextension.BuildTarget{
 			Kind: conductorextension.BuildTargetKind(options.Target.Kind), Memory: options.Target.Memory,
@@ -152,7 +152,7 @@ func cloneBuildView(view conductorextension.BuildView) conductorextension.BuildV
 }
 
 func cloneBuildOptions(options conductorextension.BuildOptions) conductorextension.BuildOptions {
-	out := conductorextension.BuildOptions{}
+	out := conductorextension.BuildOptions{ManifestConfig: options.ManifestConfig}
 	if options.Target != nil {
 		target := *options.Target
 		out.Target = &target

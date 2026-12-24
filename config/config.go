@@ -124,6 +124,7 @@ func (c *Conductor) Clone() *Conductor {
 		watermark.Ratio = clonePtr(c.Sandbox.Resources.WatermarkHigh.Ratio)
 		out.Sandbox.Resources.WatermarkHigh = &watermark
 	}
+	out.Builder.ManifestConfigs = cloneMap(c.Builder.ManifestConfigs)
 	out.Builder.Admission.Registration = cloneBuildAdmissionLimit(c.Builder.Admission.Registration)
 	out.Builder.Admission.Execution = cloneBuildAdmissionLimit(c.Builder.Admission.Execution)
 	out.Builder.Referer.Fallback = clonePtr(c.Builder.Referer.Fallback)
@@ -718,6 +719,7 @@ type BootConfig struct {
 // step execution happen in microVMs booted from the same guest runtime; only artifact
 // streaming and the final uploads run on the host (run-builder).
 type BuilderConfig struct {
+	ManifestConfigs  map[string]string      `yaml:"manifest_configs,omitempty" json:"manifest_configs,omitempty"`
 	Admission        BuilderAdmissionConfig `yaml:"admission" json:"admission"`
 	RegistrationTTL  string                 `yaml:"registration_ttl" json:"registration_ttl"`   // default 1h
 	QueueTTL         string                 `yaml:"queue_ttl" json:"queue_ttl"`                 // default 30m

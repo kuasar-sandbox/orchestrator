@@ -172,6 +172,7 @@ func TestConductorCloneIsDeep(t *testing.T) {
 			},
 		},
 		Builder: config.BuilderConfig{
+			ManifestConfigs: map[string]string{"primary": "/a.yaml"},
 			Admission: config.BuilderAdmissionConfig{Execution: &config.BuildAdmissionLimitConfig{
 				MaxBuilds: &max,
 				Resources: config.BuildAdmissionResourcesConfig{CPU: &cpu, Memory: &memory},
@@ -206,6 +207,10 @@ func TestConductorCloneIsDeep(t *testing.T) {
 	*clone.Builder.Admission.Execution.Resources.CPU = "4"
 	*clone.Builder.Admission.Execution.Resources.Memory = "8GiB"
 	clone.Builder.FilesStorage.Bucket = "other"
+	clone.Builder.ManifestConfigs["primary"] = "/b.yaml"
+	if cfg.Builder.ManifestConfigs["primary"] != "/a.yaml" {
+		t.Fatal("clone shares builder manifest configs")
+	}
 	clone.ResourceListen.CgroupScanPaths[0] = "/b"
 	*clone.Checkpoint.MergeRef = true
 	clone.Checkpoint.Remote.Manifest = false

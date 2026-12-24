@@ -315,7 +315,7 @@ func TestBuildRegisterCanonicalizesAliasesAndAssertsBuilderHeader(t *testing.T) 
 		}, nil
 	}}
 	handler, apiKey := newMigrationTestHandler(t, core)
-	headers := header(builderHeader, `{"target":{"kind":"sandbox","memory":false},"resources":{"cpu":2,"memory":"2GiB","storage":"64GiB"},"referer":{"enabled":false}}`)
+	headers := header(builderHeader, `{"manifest_config":" store-a, store-b ,store-c ","target":{"kind":"sandbox","memory":false},"resources":{"cpu":2,"memory":"2GiB","storage":"64GiB"},"referer":{"enabled":false}}`)
 	response := migrationRequest(t, handler, apiKey, http.MethodPost, "/v3/templates",
 		strings.NewReader(`{"cpuCount":2,"cpu_count":2.0,"memoryMB":2048,"memory_mb":2048,"extension":null}`), headers)
 	if response.Code != http.StatusAccepted {
@@ -324,7 +324,7 @@ func TestBuildRegisterCanonicalizesAliasesAndAssertsBuilderHeader(t *testing.T) 
 	if got.Resources != (types.BuildResources{CPU: 2000, Memory: 2 << 30, Storage: 64 << 30}) {
 		t.Fatalf("canonical resources = %+v", got.Resources)
 	}
-	if got.Builder.Resources != nil || got.Builder.Referer == nil || got.Builder.Target == nil ||
+	if got.Builder.ManifestConfig != "store-a,store-b,store-c" || got.Builder.Resources != nil || got.Builder.Referer == nil || got.Builder.Target == nil ||
 		got.Builder.Target.Kind != types.BuildTargetSandbox || got.Builder.Target.Memory {
 		t.Fatalf("builder resources were not extracted from build-only options: %+v", got.Builder)
 	}
@@ -361,6 +361,13 @@ func TestBuildRegisterStrictResourceBoundaryRejectsBeforeCore(t *testing.T) {
 		{name: "body header memory conflict", body: `{"cpuCount":2,"memoryMB":2048}`, headers: header(builderHeader, `{"resources":{"memory":"1GiB"}}`)},
 		{name: "empty builder header", body: `{"cpuCount":2,"memoryMB":2048}`, headers: header(builderHeader, ``)},
 		{name: "null builder header", body: `{"cpuCount":2,"memoryMB":2048}`, headers: header(builderHeader, `null`)},
+		{name: "duplicate profile", body: `{"cpuCount":2,"memoryMB":2048}`, headers: header(builderHeader, `{"manifest_config":"a, a"}`)},
+		{name: "empty profile", body: `{"cpuCount":2,"memoryMB":2048}`, headers: header(builderHeader, `{"manifest_config":"a, ,b"}`)},
+		{name: "trailing comma", body: `{"cpuCount":2,"memoryMB":2048}`, headers: header(builderHeader, `{"manifest_config":"a,"}`)},
+		{name: "leading comma", body: `{"cpuCount":2,"memoryMB":2048}`, headers: header(builderHeader, `{"manifest_config":",b"}`)},
+		{name: "separate mirrors", body: `{"cpuCount":2,"memoryMB":2048}`, headers: header(builderHeader, `{"manifest_mirrors":["b"]}`)},
+		{name: "null manifest config", body: `{"cpuCount":2,"memoryMB":2048}`, headers: header(builderHeader, `{"manifest_config":null}`)},
+		{name: "empty manifest config", body: `{"cpuCount":2,"memoryMB":2048}`, headers: header(builderHeader, `{"manifest_config":"  "}`)},
 		{name: "unknown builder field", body: `{"cpuCount":2,"memoryMB":2048}`, headers: header(builderHeader, `{"future":true}`)},
 		{name: "duplicate builder leaf", body: `{"cpuCount":2,"memoryMB":2048}`, headers: header(builderHeader, `{"resources":{"cpu":2,"cpu":2}}`)},
 		{name: "null builder leaf", body: `{"cpuCount":2,"memoryMB":2048}`, headers: header(builderHeader, `{"resources":{"storage":null}}`)},

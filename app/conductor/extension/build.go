@@ -56,10 +56,12 @@ type BuildStep struct {
 
 // BuildOptions contains durable, non-secret build-only controls.
 type BuildOptions struct {
-	Target    *BuildTarget
-	Resources *BuildResources
-	Referer   *BuildRefererOptions
-	Registry  *BuildRegistryOptions
+	// ManifestConfig lists comma-separated node profile names, primary first.
+	ManifestConfig string
+	Target         *BuildTarget
+	Resources      *BuildResources
+	Referer        *BuildRefererOptions
+	Registry       *BuildRegistryOptions
 }
 
 type BuildRefererOptions struct {

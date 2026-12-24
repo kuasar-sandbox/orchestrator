@@ -442,7 +442,32 @@ func buildSandboxNamespaces(metadata map[string]string) []string {
 	return namespaces
 }
 
+// Resolve only node-owned paths. The first profile also serves reads.
+func (o *Orchestrator) buildManifestConfigs(opts types.BuildOptions) (string, []string, error) {
+	if opts.ManifestConfig == "" {
+		return o.cfg.ManifestConfig, nil, nil
+	}
+	var paths []string
+	seen := make(map[string]bool)
+	for _, name := range strings.Split(opts.ManifestConfig, ",") {
+		name = strings.TrimSpace(name)
+		path := o.cfg.Builder.ManifestConfigs[name]
+		if name == "" || !filepath.IsAbs(path) {
+			return "", nil, fmt.Errorf("%w: unknown or invalid builder manifest profile %q", api.ErrBadRequest, name)
+		}
+		if seen[filepath.Clean(path)] {
+			return "", nil, fmt.Errorf("%w: duplicate builder manifest profile %q", api.ErrBadRequest, name)
+		}
+		seen[filepath.Clean(path)] = true
+		paths = append(paths, path)
+	}
+	return paths[0], paths[1:], nil
+}
+
 func (o *Orchestrator) validateBuildOptions(opts types.BuildOptions, fromTemplate bool) error {
+	if _, _, err := o.buildManifestConfigs(opts); err != nil {
+		return err
+	}
 	if opts.Target != nil {
 		if err := opts.Target.Validate(); err != nil {
 			return fmt.Errorf("%w: %v", api.ErrBadRequest, err)
@@ -2112,7 +2137,10 @@ func (o *Orchestrator) BuildTaskSpecFor(ctx context.Context, buildID, runID stri
 	if err != nil || (tmpl.Kind != types.KindSbx && tmpl.Kind != types.KindSnp) {
 		return nil, false, fmt.Errorf("build: invalid Sandbox/Snapshot template %q", b.FromTemplate)
 	}
-	manifestConfig := o.cfg.ManifestConfig
+	manifestConfig, _, err := o.buildManifestConfigs(b.Builder)
+	if err != nil {
+		return nil, false, err
+	}
 	if manifestConfig != "" && !filepath.IsAbs(manifestConfig) {
 		manifestConfig, err = filepath.Abs(manifestConfig)
 		if err != nil {
@@ -2313,6 +2341,10 @@ func (o *Orchestrator) buildSpecForPending(ctx context.Context, pend *pendingBui
 		return nil, err
 	}
 
+	manifestConfig, mirrors, err := o.buildManifestConfigs(b.Builder)
+	if err != nil {
+		return nil, err
+	}
 	spec := &configsock.BuildSpec{
 		BuildID:                     b.BuildID,
 		Profile:                     string(b.Profile),
@@ -2332,13 +2364,14 @@ func (o *Orchestrator) buildSpecForPending(ctx context.Context, pend *pendingBui
 		ReadyCmd:                    b.ReadyCmd,
 		Env:                         nil,
 		Paths: configsock.BuildPaths{
-			Kernel:         o.cfg.Sandbox.Boot.Kernel,
-			Runtime:        o.cfg.Sandbox.Boot.Runtime,
-			OverlayDiffTpl: o.cfg.Sandbox.Boot.OverlayDiffTemplate,
-			BuilderDiffTpl: o.cfg.Builder.DiffTemplate,
-			SandboxCtl:     o.executables.SandboxCtl(),
-			FlattenCtl:     o.executables.FlattenCtl(),
-			ManifestConfig: o.cfg.ManifestConfig,
+			Kernel:          o.cfg.Sandbox.Boot.Kernel,
+			Runtime:         o.cfg.Sandbox.Boot.Runtime,
+			OverlayDiffTpl:  o.cfg.Sandbox.Boot.OverlayDiffTemplate,
+			BuilderDiffTpl:  o.cfg.Builder.DiffTemplate,
+			SandboxCtl:      o.executables.SandboxCtl(),
+			FlattenCtl:      o.executables.FlattenCtl(),
+			ManifestConfig:  manifestConfig,
+			ManifestMirrors: mirrors,
 		},
 		BootCmdline: o.cfg.Sandbox.Boot.Cmdline,
 		Net: configsock.BuildNet{
