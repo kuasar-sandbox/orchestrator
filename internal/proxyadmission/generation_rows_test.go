@@ -162,10 +162,11 @@ func TestMasterAndSurvivorProgressWithStoppedChild(t *testing.T) {
 				panic(err)
 			}
 			_ = ready.Close()
-			// Stop the entire child while its process-local slot mutex is held.
-			if err := syscall.Kill(os.Getpid(), syscall.SIGSTOP); err != nil {
-				panic(err)
-			}
+			// Hold the slot until the parent has observed STOP and killed us.
+			// A process-directed self-stop can return before the group stops.
+			var b [1]byte
+			_, err := os.Stdin.Read(b[:])
+			panic(fmt.Sprintf("child stop barrier released unexpectedly: %v", err))
 		}
 		_, err = worker.TryAcquire(Binding{Slot: uint32(slot), Generation: generation, Limits: config.MaxInflight{Total: 1}}, ServiceForward)
 		if err != nil {
@@ -211,7 +212,13 @@ func TestMasterAndSurvivorProgressWithStoppedChild(t *testing.T) {
 		var output bytes.Buffer
 		command.Stdout = &output
 		command.Stderr = &output
+		hold, err := command.StdinPipe()
+		if err != nil {
+			cancel()
+			t.Fatal(err)
+		}
 		if err := command.Start(); err != nil {
+			_ = hold.Close()
 			cancel()
 			t.Fatal(err)
 		}
@@ -219,6 +226,7 @@ func TestMasterAndSurvivorProgressWithStoppedChild(t *testing.T) {
 		_ = readyW.Close()
 		func() {
 			defer cancel()
+			defer hold.Close()
 			defer func() { _ = command.Process.Kill(); _ = command.Wait(); _ = readyR.Close() }()
 			if err := readyR.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
 				t.Fatal(err)
@@ -227,10 +235,13 @@ func TestMasterAndSurvivorProgressWithStoppedChild(t *testing.T) {
 			if _, err := io.ReadFull(readyR, b[:]); err != nil {
 				t.Fatalf("child readiness: %v", err)
 			}
+			if err := command.Process.Signal(syscall.SIGSTOP); err != nil {
+				t.Fatal(err)
+			}
 			// Observe STOP without reaping the child; Wait remains the supervisor's
 			// responsibility after Kill. This is a real process-shared mmap test.
 			var status syscall.WaitStatus
-			if _, err := syscall.Wait4(command.Process.Pid, &status, syscall.WUNTRACED, nil); err != nil || !status.Stopped() {
+			if _, err := syscall.Wait4(command.Process.Pid, &status, syscall.WUNTRACED, nil); err != nil || !status.Stopped() || status.StopSignal() != syscall.SIGSTOP {
 				t.Fatalf("child not stopped: %v status=%v", err, status)
 			}
 			if _, err := survivor.TryAcquire(old, ServiceForward); !errors.Is(err, ErrLimitReached) {

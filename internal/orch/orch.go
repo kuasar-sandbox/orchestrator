@@ -332,6 +332,20 @@ func (o *Orchestrator) SetResourceControllerSocketIdentity(identity string) {
 
 // --- api.Core ---
 
+// Only new launches depend on the manager. Reads, joins and already
+// running sandboxes remain available during a systemd outage.
+func (o *Orchestrator) checkLauncher(ctx context.Context) error {
+	if manager, ok := o.lc.(interface{ EnsureConnected(context.Context) error }); ok {
+		if err := manager.EnsureConnected(ctx); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return fmt.Errorf("%w: %v", api.ErrResourceUnavailable, err)
+		}
+	}
+	return nil
+}
+
 // acceptFreshLaunch is the common standalone/cluster create admission. The
 // lifecycle lock orders initial publication against a concurrent Delete; launch
 // ownership is claimed before the durable starting row becomes visible.
@@ -364,6 +378,10 @@ func (o *Orchestrator) acceptFreshLaunch(ctx context.Context, sb *types.Sandbox,
 	}
 	preparation, err := o.prepareSandboxLaunch(ctx, sb, tmpl)
 	if err != nil {
+		return nil, nil, err
+	}
+
+	if err := o.checkLauncher(ctx); err != nil {
 		return nil, nil, err
 	}
 
@@ -2197,6 +2215,9 @@ retryAdmission:
 		if err != nil {
 			return nil, nil, err
 		}
+		if err := o.checkLauncher(ctx); err != nil {
+			return nil, nil, err
+		}
 		lifecycleCtx := o.launchContext()
 		if err := lifecycleCtx.Err(); err != nil {
 			return nil, nil, fmt.Errorf("orch: lifecycle is stopping: %w", err)
@@ -2379,6 +2400,11 @@ func (o *Orchestrator) prepareSandboxLaunch(ctx context.Context, sb *types.Sandb
 		// admission. Request-owned fields and immutable node defaults are still
 		// checked here; inherited fields and capacity arrive asynchronously from
 		// the exact runner's task-local E/S reader.
+		if capacity := spec.Resource.Capacity; capacity != nil && capacity.CPU != nil {
+			if err := sandboxcfg.ValidateCPUCapacity(*capacity.CPU); err != nil {
+				return nil, fmt.Errorf("%w: %v", api.ErrBadRequest, err)
+			}
+		}
 		if _, err := o.resolveNetwork(tmpl.Profile, spec.Network, o.cfg.Sandbox.Network.Hostname); err != nil {
 			return nil, err
 		}

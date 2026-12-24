@@ -351,6 +351,8 @@ parser 对未知字段和这些越权字段直接报错,不会静默忽略。
 | `sandbox.resources.network.pps` | `0`（不限速） | virtio-net 帧处理次数/秒，RX 与 TX 独立计量；非负整数 |
 | `resource_listen` | 缺省(不内置) | controller endpoint 的唯一配置源:`socket` 解析为 bind 用的绝对 `Listen` 与 owner/inventory/lease/sandbox.yaml 使用的 canonical `SocketIdentity`;sandbox client 经 canonical path 连接同一 socket inode。`enabled` 开关及其余调参见 node-resource.md [resource_listen](#resource_listen)。省略或 disabled = 静态 cgroup |
 
+Cloud Hypervisor KVM 支持的 vCPU 数量上限为 x86_64 上的 8192 和 ARM64 上的 255。启动节点在受理 Create 前拒绝超过上限的显式请求。该上限与宿主机物理核数无关。
+
 <a id="diff-cow-qos"></a>
 
 ### Diffstore QoS

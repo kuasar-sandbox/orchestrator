@@ -29,10 +29,19 @@ Runtime contains process-local bindings. The example logs lifecycle start/stop a
 registers the `privatedeployment` processor factory. Native config providers supply
 exporter credentials through component options, for example `${env:OTLP_TOKEN}`;
 provider failure fails startup instead of selecting alternative credentials.
-[telemetry.yaml](telemetry.yaml) is a complete write-only example using all three
-native receivers, the custom processor, batch and an OTLP HTTP exporter. Set
-`OTLP_ENDPOINT` to the destination. With no selected reader, `/metrics` remains
-unavailable; native conductor stats continue to work.
+[telemetry.yaml](telemetry.yaml) is a complete write-only example. It collects
+Guest metrics through `envd` and `sandboxotlp`, and Host metrics through
+`otlp/host`. The custom processor and batch processor feed the OTLP HTTP
+exporter. Set `OTLP_ENDPOINT` to the destination. Without a reader, `/metrics`
+remains unavailable. Native conductor stats continue to work.
+
+Use the [Host OTLP setup](../../docs/observability.md#host-otlp-receiver)
+to create the `kuasar-telemetry` group and allow the service and trusted Host
+producers to access `/run/sandbox-telemetry/host.sock`. When migrating a
+`sandboxstats` deployment, add the Host receiver to the pipeline first, then
+upgrade the producers. Verify that the exporter receives usage from
+`sandbox.telemetry.source=runner` for running sandboxes before removing
+`sandboxstats`. Keep the two sources separate in dashboards during the transition.
 
 Add `privatedeployment: {}` to `collector.processors` and include
 `privatedeployment` in the desired pipeline's `processors` list. Merely registering

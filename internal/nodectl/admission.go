@@ -222,7 +222,7 @@ func (a *AdmissionController) processQueueLocked() []admissionDiagnostic {
 	defer a.queueMu.Unlock()
 	var diagnostics []admissionDiagnostic
 
-	// 1. cancelled (conn EOF / TTL fired)
+	// 1. Queue TTL expired. A disconnected peer may no longer receive the reply.
 	for e := a.queue.Front(); e != nil; {
 		next := e.Next()
 		p := e.Value.(*PendingAdmit)
@@ -239,6 +239,13 @@ func (a *AdmissionController) processQueueLocked() []admissionDiagnostic {
 				Msg:    "queued admit canceled (TTL or client disconnect)",
 			})
 			_ = p.conn.Close()
+			diagnostics = append(diagnostics, admissionDiagnostic{
+				level: slog.LevelInfo,
+				msg:   "admission queue entry canceled",
+				attrs: []any{"event", "admit_queue_canceled", "sandbox_id", p.req.SandboxID,
+					"reason", "ttl_expired", "queue_position", p.queuedPos,
+					"waited_ms", time.Since(p.queuedAt).Milliseconds()},
+			})
 		default:
 		}
 		e = next
@@ -578,19 +585,23 @@ func (a *AdmissionController) ConsumeToken() bool {
 	return a.consumeToken()
 }
 
-// Enqueue inserts a pending admit at the tail. Caller is responsible
-// for arranging conn-EOF monitoring (the goroutine that calls
-// PendingAdmit.cancel on read EOF). Returns false if queue is at cap.
+// Enqueue adds a pending admit at the tail. The TTL callback cancels
+// queued entries. Only serveConn may read from the peer.
 func (a *AdmissionController) Enqueue(req *Message, conn net.Conn, peerPID int) (*PendingAdmit, bool) {
 	launch, err := a.resolveLaunch(req.SandboxID, peerPID)
 	if err != nil {
 		return nil, false
 	}
 	a.queueMu.Lock()
-	defer a.queueMu.Unlock()
 	if a.queue.Len() >= a.policy.QueueMaxDepth {
+		a.queueMu.Unlock()
+		if a.logger != nil {
+			a.logger.Info("admission queue full", "event", "admit_queue_full",
+				"sandbox_id", req.SandboxID, "queue_max_depth", a.policy.QueueMaxDepth)
+		}
 		return nil, false
 	}
+	defer a.queueMu.Unlock()
 	p := &PendingAdmit{
 		req:       req,
 		conn:      conn,

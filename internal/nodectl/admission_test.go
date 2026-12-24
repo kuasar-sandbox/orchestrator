@@ -427,3 +427,144 @@ func TestNewToken_Format(t *testing.T) {
 		t.Errorf("token length = %d, want 32 hex chars", len(t1))
 	}
 }
+
+func TestServer_AdmitQueueFullWireRejectionAndDiagnostic(t *testing.T) {
+	state := NewState(1000<<20, 8000, 0, 0, Watermarks{
+		HighFactor: .90, LowFactor: .70, EmergencyFactor: .05, StartupFactor: 1,
+	})
+	admission := NewAdmissionController(AdmissionPolicy{
+		Rate: 100, Burst: 100, QueueTTL: time.Hour, QueueMaxDepth: 1,
+	})
+	logs := &queueLockCheckingWriter{queueMu: &admission.queueMu}
+	logger := slog.New(slog.NewJSONHandler(logs, nil))
+	admission.SetWiring(state, logger, func(*PendingAdmit) (*Message, error) { return nil, nil })
+	srv := &Server{
+		State: state, Admission: admission, Logf: t.Logf,
+	}
+
+	// Consume main headroom so that incoming requests are short-term blocked
+	// (800 MiB reserved leaves 150 MiB headroom after 50 MiB emergency buffer,
+	// while remaining in zone yellow rather than zone red).
+	installReservationForTest(t, state, Reservation{
+		Token: "existing-token", SandboxID: "existing",
+		Capacity: Resources{MemoryBytes: 800 << 20}, ConfiguredAllocatable: Resources{MemoryBytes: 128 << 20},
+		ReservationMemory: 800 << 20, Stage: StageSettled,
+	})
+
+	c1Client, c1Server := net.Pipe()
+	defer c1Client.Close()
+	defer c1Server.Close()
+	c2Client, c2Server := net.Pipe()
+	defer c2Client.Close()
+	defer c2Server.Close()
+
+	req1 := &Message{
+		Type: TypeAdmit, SandboxID: "sb-1",
+		CapacityMemoryBytes: 256 << 20, FloorMemoryBytes: 64 << 20, StartupBudgetMemory: 200 << 20,
+	}
+	token1 := ""
+	// First request is short-term blocked and enqueued; handleAdmit returns nil to signal async handling.
+	resp1 := srv.handleAdmit(c1Server, 4242, req1, &token1)
+	if resp1 != nil {
+		t.Fatalf("first admit expected nil (queued), got %+v", resp1)
+	}
+	if admission.QueueDepth() != 1 {
+		t.Fatalf("queue depth = %d, want 1", admission.QueueDepth())
+	}
+
+	// Second request arrives while queue is at capacity (QueueMaxDepth = 1).
+	defer admission.queue.Front().Value.(*PendingAdmit).ttlTimer.Stop()
+	req2 := &Message{
+		Type: TypeAdmit, SandboxID: "sb-2",
+		CapacityMemoryBytes: 256 << 20, FloorMemoryBytes: 64 << 20, StartupBudgetMemory: 200 << 20,
+	}
+	token2 := ""
+	resp2 := srv.handleAdmit(c2Server, 4243, req2, &token2)
+	if resp2 == nil {
+		t.Fatal("second admit expected wire rejection, got nil")
+	}
+	if resp2.Status != StatusRejected || resp2.Reason != "queue_full" {
+		t.Fatalf("second admit response = %+v, want StatusRejected reason=queue_full", resp2)
+	}
+	if resp2.Msg != "admission queue at capacity" {
+		t.Fatalf("second admit Msg = %q, want %q", resp2.Msg, "admission queue at capacity")
+	}
+
+	// Verify lock-free diagnostic emission.
+	if logs.wroteWhileLocked {
+		t.Fatal("queue diagnostic was written while queueMu was held")
+	}
+	var record map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(logs.buf.Bytes()), &record); err != nil {
+		t.Fatalf("decode queue diagnostic: %v: %s", err, logs.buf.String())
+	}
+	if record["event"] != "admit_queue_full" || record["sandbox_id"] != "sb-2" ||
+		record["queue_max_depth"] != float64(1) {
+		t.Fatalf("queue diagnostic = %v", record)
+	}
+
+	// Verify queue depth is unchanged.
+	if admission.QueueDepth() != 1 {
+		t.Fatalf("queue depth = %d, want 1 (unchanged)", admission.QueueDepth())
+	}
+
+	// Verify state reservations are unchanged (only the initial existing reservation exists).
+	snapshot := state.ResourceSnapshot()
+	if snapshot.ReservationCount != 1 || snapshot.Reserved.MemoryBytes != 800<<20 {
+		t.Fatalf("unexpected state reservations after queue_full rejection: %+v", snapshot)
+	}
+}
+
+func TestAdmissionQueueTTLDiagnostic(t *testing.T) {
+	for _, closed := range []bool{false, true} {
+		t.Run(map[bool]string{false: "connected", true: "closed"}[closed], func(t *testing.T) {
+			state := newTestState(t, 1<<30)
+			a := newTestAdmission(t, AdmissionPolicy{QueueTTL: 10 * time.Millisecond, QueueMaxDepth: 1}, state)
+			logs := &queueLockCheckingWriter{queueMu: &a.queueMu}
+			a.logger = slog.New(slog.NewJSONHandler(logs, nil))
+			client, server := net.Pipe()
+			defer server.Close()
+			defer client.Close()
+			if err := server.SetWriteDeadline(time.Now().Add(3 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			entry, ok := a.Enqueue(&Message{SandboxID: "sb-ttl"}, server, 4242)
+			if !ok {
+				t.Fatal("enqueue failed")
+			}
+			if closed {
+				client.Close()
+			}
+			select {
+			case <-entry.cancelCh:
+			case <-time.After(2 * time.Second):
+				t.Fatal("queue TTL did not expire")
+			}
+			if closed {
+				a.processQueue()
+			} else {
+				done := make(chan struct{})
+				go func() { a.processQueue(); close(done) }()
+				if err := client.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+					t.Fatal(err)
+				}
+				reply, err := ReadMessage(client)
+				<-done
+				if err != nil || reply.Status != StatusRejected || reply.Reason != "queue_canceled" {
+					t.Fatalf("response=%+v error=%v", reply, err)
+				}
+			}
+			a.processQueue()
+			if a.QueueDepth() != 0 || logs.wroteWhileLocked || state.ResourceSnapshot().ReservationCount != 0 {
+				t.Fatal("queue cleanup or logging lock invariant failed")
+			}
+			var record map[string]any
+			if err := json.Unmarshal(logs.buf.Bytes(), &record); err != nil {
+				t.Fatal(err)
+			}
+			if record["event"] != "admit_queue_canceled" || record["reason"] != "ttl_expired" || record["sandbox_id"] != "sb-ttl" || record["queue_position"] != float64(0) || record["waited_ms"] == nil {
+				t.Fatalf("diagnostic=%v", record)
+			}
+		})
+	}
+}

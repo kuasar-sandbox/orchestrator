@@ -285,6 +285,9 @@ func (o *Orchestrator) TriggerBuild(ctx context.Context, apiKey, tid, bid string
 	if err := o.validateBuildOptions(b.Builder, b.FromTemplate != ""); err != nil {
 		return err
 	}
+	if err := o.checkLauncher(ctx); err != nil {
+		return err
+	}
 	// Kind remains unset until the worker returns a target-consistent terminal
 	// artifact. Requested target is immutable registration input.
 	b.Kind = ""

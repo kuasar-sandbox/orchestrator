@@ -2,6 +2,7 @@ package sandboxcfg
 
 import (
 	"errors"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -511,4 +512,22 @@ func mustResourcePatch(t *testing.T, raw string) ResourcePatch {
 		t.Fatal(err)
 	}
 	return patch
+}
+
+func TestCloudHypervisorCPUCapacity(t *testing.T) {
+	limit := 255
+	if runtime.GOARCH == "amd64" {
+		limit = 8192
+	}
+	for _, cpu := range []int{limit, limit + 1, 99999} {
+		node := NodeResourcePolicy{Capacity: NodeCapacityPolicy{CPU: cpu}}
+		if err := ValidateNodeResourcePolicy(node, false); (err != nil) != (cpu > limit) {
+			t.Errorf("node capacity %d: %v", cpu, err)
+		}
+		patch := ResourcePatch{Capacity: &CapacityPatch{CPU: &cpu}}
+		_, err := ResolveResources(ResourceResolveInput{Patch: patch})
+		if (cpu > limit && !errors.Is(err, ErrInvalidResourceRequest)) || (cpu == limit && err != nil) {
+			t.Errorf("requested capacity %d: %v", cpu, err)
+		}
+	}
 }
