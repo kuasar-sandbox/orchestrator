@@ -8,6 +8,25 @@ Thank you for contributing to `kuasar-sandbox/orchestrator`.
 
 Documentation changes follow the shared [documentation contribution policy](https://github.com/kuasar-sandbox/kuasar-sandbox/blob/main/CONTRIBUTING.md#documentation-contributions).
 
+## When to propose a change first
+
+**Open a proposal issue for discussion first** if you plan to do any of the following.
+
+- Add a feature, even if it is optional or disabled by default.
+- Change a public API, CLI, configuration option, default behavior or compatibility guarantee.
+- Change the architecture, component responsibilities, cross-component behavior or protocols.
+- Change a persisted format, data lifecycle, trust boundary, deployment requirement or upgrade path.
+
+**You can submit a PR directly** for documentation, tests, a focused fix that restores agreed behavior, or a behavior-preserving internal refactor. If a fix also changes a contract listed above, propose that change first.
+
+Search existing issues and reuse a matching proposal. Discuss a single-component change in its owning repository. For cross-component work, open one RFC in the [project repository](https://github.com/kuasar-sandbox/kuasar-sandbox/issues). Submit each implementation PR in the repository that owns the code.
+
+Explain the use case and why existing behavior falls short. Outline the smallest viable change, its scope and alternatives, and the responsibilities of each affected component. Cover compatibility, security, deployment impact and how to verify the result.
+
+**Wait for a maintainer to explicitly accept the design and scope in the issue before starting implementation or opening an implementation PR, including a draft.** Link the proposal and the acceptance decision in every implementation PR. Passing CI does not count as proposal acceptance.
+
+Target `main` for new features. Use supported release branches for maintenance fixes.
+
 <a id="contribution-workflow"></a>
 
 ## Contribution workflow
@@ -58,12 +77,12 @@ fetched upstream target, not from an unrelated feature branch.
 A pull request should:
 
 - have a focused scope and a clear description of the problem and solution;
-- link the relevant issue when one exists;
+- link the required proposal and acceptance decision, or any relevant issue for other changes;
 - include or update tests and documentation when behavior changes;
 - contain no credentials, private keys, tokens, customer data, or unrelated generated files;
 - describe validation already performed and any operational or compatibility risk.
 
-Draft pull requests are welcome for early feedback, but they are not merge candidates.
+Use a draft for early feedback once any required proposal has been accepted. Mark the PR ready for review before merging.
 
 <a id="source-ownership"></a>
 
