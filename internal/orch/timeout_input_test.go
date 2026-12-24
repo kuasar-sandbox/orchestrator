@@ -72,14 +72,25 @@ func TestStandaloneTimeoutRejectsWithoutLifecycleMutation(t *testing.T) {
 					if err != nil || !reflect.DeepEqual(after, before) || !reflect.DeepEqual(f.o.lookup(f.sb.ID), cached) {
 						t.Fatalf("timeout=%d changed stored/cached sandbox: get error=%v", seconds, err)
 					}
-					if _, found := f.o.launches.Lookup(f.sb.ID); found || f.launcher.starts.Load() != 0 || f.o.hasDeadlineIntent(f.sb.ID) {
-						t.Fatalf("timeout=%d scheduled resume or changed deadline intent", seconds)
+					if _, found := f.o.launches.Lookup(f.sb.ID); found || f.launcher.starts.Load() != 0 {
+						t.Fatalf("timeout=%d scheduled resume", seconds)
 					}
 				}
 				select {
 				case event := <-events:
 					t.Fatalf("rejected timeout published route event %+v", event)
 				default:
+				}
+				if state == types.StatePaused {
+					// A rejected timeout must not pin the previous deadline.
+					if ok, err := f.o.st.ClearPausedRunDir(f.ctx, f.sb.ID, before.RunDir, before.EnvdUDS, before.CiUDS); err != nil || !ok {
+						t.Fatalf("clear paused paths = %v, %v", ok, err)
+					}
+					fallback := before.DeadlineUnix + 600
+					deadline, ok, err := f.o.st.BeginResume(f.ctx, f.sb.ID, nil, fallback, types.LaunchMemory, before.RunDir, "", "")
+					if err != nil || !ok || deadline != fallback {
+						t.Fatalf("retry deadline = %d, ok=%v, err=%v, want %d", deadline, ok, err, fallback)
+					}
 				}
 			})
 		}

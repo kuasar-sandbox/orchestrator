@@ -27,7 +27,7 @@ func TestStartingCASLifecyclePreservesConcurrentFields(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	changed, err := st.BeginResume(ctx, sb.ID, 200, types.LaunchCold, sb.RunDir, sb.EnvdUDS, sb.CiUDS)
+	_, changed, err := st.BeginResume(ctx, sb.ID, nil, 200, types.LaunchCold, sb.RunDir, sb.EnvdUDS, sb.CiUDS)
 	if err != nil || changed {
 		t.Fatalf("BeginResume with cleanup ownership = %v, %v; want CAS miss", changed, err)
 	}
@@ -37,17 +37,17 @@ func TestStartingCASLifecyclePreservesConcurrentFields(t *testing.T) {
 	if changed, err := st.ClearPausedNetwork(ctx, sb.ID, sb.VswitchPort); err != nil || !changed {
 		t.Fatalf("ClearPausedNetwork = %v, %v", changed, err)
 	}
-	if changed, err := st.BeginResume(ctx, sb.ID, 200, types.LaunchCold, sb.RunDir, sb.EnvdUDS, sb.CiUDS); err != nil || changed {
+	if _, changed, err := st.BeginResume(ctx, sb.ID, nil, 200, types.LaunchCold, sb.RunDir, sb.EnvdUDS, sb.CiUDS); err != nil || changed {
 		t.Fatalf("BeginResume with RunDir ownership = %v, %v; want CAS miss", changed, err)
 	}
 	if changed, err := st.ClearPausedRunDir(ctx, sb.ID, sb.RunDir, sb.EnvdUDS, sb.CiUDS); err != nil || !changed {
 		t.Fatalf("ClearPausedRunDir = %v, %v", changed, err)
 	}
-	changed, err = st.BeginResume(ctx, sb.ID, 200, types.LaunchCold, sb.RunDir, sb.EnvdUDS, sb.CiUDS)
+	_, changed, err = st.BeginResume(ctx, sb.ID, nil, 200, types.LaunchCold, sb.RunDir, sb.EnvdUDS, sb.CiUDS)
 	if err != nil || !changed {
 		t.Fatalf("BeginResume after ownership cleanup = %v, %v", changed, err)
 	}
-	if changed, err := st.BeginResume(ctx, sb.ID, 201, types.LaunchCold, sb.RunDir, sb.EnvdUDS, sb.CiUDS); err != nil || changed {
+	if _, changed, err := st.BeginResume(ctx, sb.ID, nil, 201, types.LaunchCold, sb.RunDir, sb.EnvdUDS, sb.CiUDS); err != nil || changed {
 		t.Fatalf("second BeginResume = %v, %v; want CAS miss", changed, err)
 	}
 	got, err := st.Get(ctx, sb.ID)

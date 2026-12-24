@@ -98,12 +98,9 @@ Proxy registration 应用先行路由更新并确认有序 barrier。它不等�
 节点关闭约束。route barrier 失败返回 503,但不会撤销已经提交的 timeout 更新或 resume
 acceptance;已受理的 launch 独立继续。此响应屏障不改变 cluster CmdConnect 的受理及归属协议。
 
-paused/starting 上的显式 deadline intent 在同一
-conductor 进程内的恢复失败回 paused 后继续保留,只在某次 exact-run 成功提交 running 后
-消费。V1 没有持久 intent 字段,所以 Reconcile 可从仍为 starting 的中断 resume 推断并在
-本次进程内保守恢复 intent,避免紧随其后的普通 Wake/Connect 被 node default 覆盖。如果该行
-已经回到 paused 后 conductor 再次重启,数据库中已没有办法把它与普通 paused/default-rearm
-区分。
+在已暂停的沙箱或正在恢复的沙箱上显式设置超时后，即使恢复失败或 conductor 多次重启，无参重试也会沿用原来的绝对截止时间。已经过期的时间不会自动顺延。重新显式设置时以新值为准。只有当前运行实例成功进入 running，才会用掉本次选择。此后普通暂停再恢复时仍可按节点默认值重新计时。
+
+升级时节点会增加可空的 `resume_deadline_intent` 列。已有的 paused 行沿用普通重计时策略。旧版中断的恢复若从 starting 回滚，会保留已受理的截止时间。令牌和 API 无需变更。此次改动之前、其余表结构兼容的 conductor 可以打开升级后的表，进入 running 时也会清除标记。回退期间旧版仍按原有的进程内策略执行，重试时应显式传入所需的超时。
 
 Exec session 的完整请求、CEL 条件、凭据与失败语义见[访问与代理](node-proxy_zh.md#exec-session-api)。
 

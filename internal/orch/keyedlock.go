@@ -39,22 +39,3 @@ func (g *keyedLockGroup) Lock(key string) func() {
 		g.mu.Unlock()
 	}
 }
-
-func (o *Orchestrator) markDeadlineIntent(sid string) {
-	o.deadlineIntentMu.Lock()
-	o.deadlineIntents[sid] = struct{}{}
-	o.deadlineIntentMu.Unlock()
-}
-
-func (o *Orchestrator) hasDeadlineIntent(sid string) bool {
-	o.deadlineIntentMu.Lock()
-	_, ok := o.deadlineIntents[sid]
-	o.deadlineIntentMu.Unlock()
-	return ok
-}
-
-func (o *Orchestrator) clearDeadlineIntent(sid string) {
-	o.deadlineIntentMu.Lock()
-	delete(o.deadlineIntents, sid)
-	o.deadlineIntentMu.Unlock()
-}

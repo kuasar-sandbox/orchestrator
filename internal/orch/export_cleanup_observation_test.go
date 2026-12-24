@@ -221,7 +221,7 @@ func TestExportRetirementWaitDoesNotCrossResumeRollback(t *testing.T) {
 				if err := o.cleanupPausedOwnership(ctx, cloneSandbox(sb)); err != nil {
 					t.Fatal(err)
 				}
-				if ok, err := o.st.BeginResume(ctx, sb.ID, 0, types.LaunchMemory, sb.RunDir, sb.EnvdUDS, sb.CiUDS); err != nil || !ok {
+				if _, ok, err := o.st.BeginResume(ctx, sb.ID, nil, 0, types.LaunchMemory, sb.RunDir, sb.EnvdUDS, sb.CiUDS); err != nil || !ok {
 					t.Fatalf("BeginResume = %v, %v", ok, err)
 				}
 				starting, err := o.st.Get(ctx, sb.ID)

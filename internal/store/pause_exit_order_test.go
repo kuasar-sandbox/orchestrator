@@ -90,7 +90,7 @@ func TestPauseExitFactOrders(t *testing.T) {
 					if ok, err := st.ClearPausedRunner(ctx, sb.ID, sb.RunID); err != nil || !ok {
 						t.Fatalf("clear runner: %v %v", ok, err)
 					}
-					if ok, err := st.BeginResume(ctx, sb.ID, 0, types.LaunchCold, "/new/run", "/new/envd", "/new/ci"); err != nil || !ok {
+					if _, ok, err := st.BeginResume(ctx, sb.ID, nil, 0, types.LaunchCold, "/new/run", "/new/envd", "/new/ci"); err != nil || !ok {
 						t.Fatalf("resume: %v %v", ok, err)
 					}
 					if _, err := st.AcceptSandboxExecutionResult(ctx, sb.ID, sb.RunID, result); !errors.Is(err, ErrSandboxExecutionOwnership) {

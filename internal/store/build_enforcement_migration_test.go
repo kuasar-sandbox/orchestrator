@@ -75,9 +75,9 @@ func testDropBuildEnforcementPreservingBusinessData(t *testing.T, withActions bo
 	if oldSchema == schema {
 		t.Fatal("old schema column was not inserted")
 	}
-	// Keep the unrelated additive publication schema constant. This test
+	// Keep the unrelated publication and deadline triggers constant. This test
 	// checks that dropping the obsolete build column changes no indexes.
-	if _, err := db.Exec(oldSchema + liveSchema); err != nil {
+	if _, err := db.Exec(oldSchema + liveSchema + resumeDeadlineSchema); err != nil {
 		t.Fatal(err)
 	}
 	for _, statement := range []string{

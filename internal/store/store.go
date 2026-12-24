@@ -78,6 +78,7 @@ CREATE TABLE IF NOT EXISTS sandboxes (
   template_id          TEXT NOT NULL,
   state                TEXT NOT NULL,
   deadline_unix        INTEGER NOT NULL DEFAULT 0,
+  resume_deadline_intent INTEGER CHECK(resume_deadline_intent IN (0,1)),
   run_dir              TEXT NOT NULL,
   base_dir             TEXT NOT NULL,
   run_id               TEXT NOT NULL DEFAULT '',
@@ -227,6 +228,13 @@ CREATE TRIGGER IF NOT EXISTS resource_recovery_delete AFTER DELETE ON sandboxes 
 END;
 `
 
+// Install only after adding the column to older databases.
+const resumeDeadlineSchema = `CREATE TRIGGER IF NOT EXISTS clear_resume_deadline_intent
+AFTER UPDATE OF state ON sandboxes
+WHEN NEW.resume_deadline_intent IS NOT NULL AND NEW.state NOT IN ('starting','paused')
+BEGIN UPDATE sandboxes SET resume_deadline_intent=NULL WHERE id=NEW.id; END;
+`
+
 // Open opens (creating if needed) the sqlite store with the encryption box used
 // for tenant and sandbox credentials at rest. The file should be 0600.
 func Open(path string, box *secretbox.Box) (*Store, error) {
@@ -285,6 +293,18 @@ func Open(path string, box *secretbox.Box) (*Store, error) {
 	if err := ensureColumn(ctx, db, "sandboxes", "idle_timeout", "INTEGER"); err != nil {
 		db.Close()
 		return nil, err
+	}
+	// NULL identifies a legacy or unarmed row. Never infer intent from a
+	// paused row's deadline (zero and expired deadlines can both be explicit).
+	if err := ensureColumn(ctx, db, "sandboxes", "resume_deadline_intent", "INTEGER CHECK(resume_deadline_intent IN (0,1))"); err != nil {
+		db.Close()
+		return nil, err
+	}
+	// Consume in the exact state transition, including prepared/image commits
+	// and a previous-version writer after rollback. A stale CAS fires no trigger.
+	if _, err := db.ExecContext(ctx, resumeDeadlineSchema); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("store: install resume deadline cleanup: %w", err)
 	}
 	// NULL is a known initial zero: this sandbox has never asserted a hold.
 	if err := ensureColumn(ctx, db, "sandboxes", "hold_value", "INTEGER CHECK(hold_value >= 0)"); err != nil {
@@ -942,22 +962,35 @@ func sandboxUpdateChanged(operation, id string, result sql.Result) (bool, error)
 // the canonical runtime paths for its next incarnation. Runner, network, and
 // RunDir ownership must already have been fenced, released, and exact-cleared;
 // this CAS must never discard identities still needed by the paused finalizer.
+// Select and return the accepted deadline in the same CAS. An explicit
+// request wins, then a pending selection, then the node's ordinary re-arm.
 func (s *Store) BeginResume(
 	ctx context.Context,
 	id string,
-	deadlineUnix int64,
+	requested *int64, defaultDeadline int64,
 	mode types.LaunchMode,
 	runDir, envdUDS, ciUDS string,
-) (bool, error) {
+) (int64, bool, error) {
 	if mode != types.LaunchCold && mode != types.LaunchMemory {
-		return false, fmt.Errorf("store: begin resume sandbox %s: invalid launch mode %q", id, mode)
+		return 0, false, fmt.Errorf("store: begin resume sandbox %s: invalid launch mode %q", id, mode)
 	}
 	if runDir == "" {
-		return false, fmt.Errorf("store: begin resume sandbox %s: empty run dir", id)
+		return 0, false, fmt.Errorf("store: begin resume sandbox %s: empty run dir", id)
 	}
-	result, err := s.db.ExecContext(ctx, `
+	// Cancellation while reading RETURNING must not leave an accepted
+	// starting row without a launch owner.
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, false, fmt.Errorf("store: begin resume sandbox %s: %w", id, err)
+	}
+	defer tx.Rollback()
+	var deadline int64
+	err = tx.QueryRowContext(ctx, `
 		UPDATE sandboxes
-		   SET pressure_version=pressure_version+1, state=?, deadline_unix=?, launch_mode=?, run_dir=?, envd_uds=?, ci_uds=?,
+		   SET pressure_version=pressure_version+1, state=?,
+		       deadline_unix=COALESCE(?, CASE WHEN resume_deadline_intent=1 THEN deadline_unix ELSE ? END),
+		       resume_deadline_intent=(? IS NOT NULL OR COALESCE(resume_deadline_intent,0)),
+		       launch_mode=?, run_dir=?, envd_uds=?, ci_uds=?,
 		       sandbox_result_run_id='', sandbox_result_json=''
 		 WHERE id=? AND state=?
 		   AND run_id='' AND floatingip='' AND vswitch_port='' AND inner_ip='' AND port_mac=''
@@ -966,15 +999,22 @@ func (s *Store) BeginResume(
 		   AND ((resume_source_kind='snapshot' AND resume_sandbox_ref<>'') OR
 		        (resume_source_kind='sandbox' AND resume_sandbox_ref=''))
 		   AND ((?=? AND resume_source_kind=?) OR
-		        (?=? AND resume_source_kind IN (?,?)))`,
-		string(types.StateStarting), deadlineUnix, string(mode), runDir, envdUDS, ciUDS,
+		        (?=? AND resume_source_kind IN (?,?)))
+		 RETURNING deadline_unix`,
+		string(types.StateStarting), requested, defaultDeadline, requested, string(mode), runDir, envdUDS, ciUDS,
 		id, string(types.StatePaused),
 		string(mode), string(types.LaunchMemory), string(types.ResumeSourceSnapshot),
-		string(mode), string(types.LaunchCold), string(types.ResumeSourceSnapshot), string(types.ResumeSourceSandbox))
-	if err != nil {
-		return false, fmt.Errorf("store: begin resume sandbox %s: %w", id, err)
+		string(mode), string(types.LaunchCold), string(types.ResumeSourceSnapshot), string(types.ResumeSourceSandbox)).Scan(&deadline)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
 	}
-	return sandboxUpdateChanged("begin resume", id, result)
+	if err != nil {
+		return 0, false, fmt.Errorf("store: begin resume sandbox %s: %w", id, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, false, fmt.Errorf("store: commit begin resume sandbox %s: %w", id, err)
+	}
+	return deadline, true, nil
 }
 
 // SetStartingResources transfers freshly attached network ownership to the
@@ -1641,6 +1681,8 @@ func (s *Store) commitSandboxDead(ctx context.Context, sb *types.Sandbox, rollba
 	return sandboxUpdateChanged("commit dead", sb.ID, result)
 }
 
+// A legacy interrupted resume has a known accepted deadline but no policy
+// field. Preserve it conservatively. New implicit attempts carry a known 0.
 func (s *Store) RollbackStartingPaused(ctx context.Context, sb *types.Sandbox) (bool, error) {
 	if sb == nil || sb.State != types.StateStarting || !sb.ResumeSource.Valid() {
 		return false, nil
@@ -1648,6 +1690,7 @@ func (s *Store) RollbackStartingPaused(ctx context.Context, sb *types.Sandbox) (
 	result, err := s.db.ExecContext(ctx, `
 		UPDATE sandboxes
 		   SET pressure_version=pressure_version+1, state=?, launch_mode='', run_id='', floatingip='', vswitch_port='', inner_ip='', port_mac='',
+		       resume_deadline_intent=COALESCE(resume_deadline_intent,1),
 		       run_dir='', envd_uds='', ci_uds=''
 		 WHERE id=? AND state=? AND launch_mode=?
 		   AND run_id=? AND floatingip=? AND vswitch_port=? AND inner_ip=? AND port_mac=?
@@ -1976,7 +2019,11 @@ func (s *Store) SetDeadlineIfState(ctx context.Context, id string, expected type
 	default:
 		return false, fmt.Errorf("store: set deadline sandbox %s: invalid state %q", id, expected)
 	}
-	result, err := s.db.ExecContext(ctx, `UPDATE sandboxes SET deadline_unix=? WHERE id=? AND state=?`, unix, id, string(expected))
+	result, err := s.db.ExecContext(ctx, `
+		UPDATE sandboxes SET deadline_unix=?,
+		       resume_deadline_intent=CASE WHEN state='paused' OR (state='starting' AND resume_source_ref<>'')
+		                                   THEN 1 ELSE resume_deadline_intent END
+		 WHERE id=? AND state=?`, unix, id, string(expected))
 	if err != nil {
 		return false, fmt.Errorf("store: set deadline sandbox %s: %w", id, err)
 	}

@@ -441,9 +441,6 @@ func (o *Orchestrator) launchArtifactSandbox(ctx context.Context, attempt *launc
 	if !changed {
 		return launchFailed("runtime", fmt.Errorf("orch: commit launch %s: exact runner ownership lost: %w", sb.ID, errLaunchOwnershipLost))
 	}
-	if attempt.Kind() == launchResume {
-		o.clearDeadlineIntent(sb.ID)
-	}
 	running := o.mutateCached(sb.ID, func(cached *types.Sandbox) {
 		cached.State = types.StateRunning
 		cached.PauseReason, cached.ResourceObligation = "", false

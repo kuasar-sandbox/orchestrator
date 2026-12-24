@@ -393,6 +393,11 @@ func TestConnectExplicitTimeoutWinsAfterAsyncResume(t *testing.T) {
 }
 
 func TestExplicitResumeDeadlineIntentSurvivesFailureUntilSuccess(t *testing.T) {
+	t.Run("same_process", func(t *testing.T) { testFailedResumeDeadline(t, false) })
+	t.Run("repeated_restart", func(t *testing.T) { testFailedResumeDeadline(t, true) })
+}
+
+func testFailedResumeDeadline(t *testing.T, restart bool) {
 	cfg := &config.Config{}
 	cfg.Sandbox.TimeoutSec = 900
 	assigned := make(chan string, 1)
@@ -441,15 +446,26 @@ func TestExplicitResumeDeadlineIntentSurvivesFailureUntilSuccess(t *testing.T) {
 	if paused.DeadlineUnix != explicitDeadline {
 		t.Fatalf("failed resume deadline = %d, want %d", paused.DeadlineUnix, explicitDeadline)
 	}
-	if !o.hasDeadlineIntent(sb.ID) {
-		t.Fatal("failed resume consumed the explicit deadline intent")
+	if restart {
+		// Drop process-local state twice before the no-timeout retry.
+		lc = &countingLauncher{}
+		for i := 0; i < 2; i++ {
+			o = New(cfg, o.st, lc, stubVS{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+			if err := o.ReconcileSandboxes(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+		o.allowLegacyAssignmentWithoutRunSession = true
+		o.SetProxyRouteBarrierCoordinator(immediateRouteBarrierCoordinator{})
+		lc.orch = o
+		o.SetClusterContext(ctx)
+		if err := o.StartRunPools(ctx); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		lc.connectGate = nil
+		lc.readinessWire = nil
 	}
-
-	// The first attempt has fully cleaned up before paused becomes visible to its
-	// waiter. A normal retry must preserve the explicit deadline, then consume
-	// the in-memory intent only after the exact runner commits running.
-	lc.connectGate = nil
-	lc.readinessWire = nil
 	retry, err := o.Connect(ctx, sb.ID, apiKey, "", api.ConnectOptions{})
 	if err != nil || retry == nil || retry.State != types.StateStarting || retry.DeadlineUnix != explicitDeadline {
 		t.Fatalf("retry Connect = %+v, %v; want preserved deadline %d", retry, err, explicitDeadline)
@@ -460,15 +476,10 @@ func TestExplicitResumeDeadlineIntentSurvivesFailureUntilSuccess(t *testing.T) {
 	if running.DeadlineUnix != explicitDeadline {
 		t.Fatalf("running deadline = %d, want %d", running.DeadlineUnix, explicitDeadline)
 	}
-	// The running commit precedes consumption of the in-memory deadline intent.
-	// Join terminal publication before checking that postcondition.
 	if attempt, found := o.launches.Lookup(sb.ID); found {
 		if err := attempt.wait(ctx); err != nil {
 			t.Fatalf("resume launch failed after running commit: %v", err)
 		}
-	}
-	if o.hasDeadlineIntent(sb.ID) {
-		t.Fatal("successful resume retained the consumed deadline intent")
 	}
 }
 
