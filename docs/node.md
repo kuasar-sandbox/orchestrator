@@ -810,6 +810,8 @@ PUT    /internal/admin/sandboxes/{id}/mmds/secrets/{name}
 DELETE /internal/admin/sandboxes/{id}/mmds/secrets/{name}
 ```
 
+Admin PUT and DELETE serialize updates per sandbox without waiting for template or migration uploads, including exports of retained checkpoints. Both return 404 if the sandbox is missing or has entered `deleting`.
+
 Name must be referenced by a current secret route. PUT replaces opaque bytes within max_secret_value_bytes; DELETE is idempotent. Success is 204 without plaintext. There is no TTL/expiry input or Content-Type-derived value metadata; response content type belongs to the route. Only successful store CAS publishes Upsert. Logs record SID/name/outcome, never body. Authentication remains socket 0600, SO_PEERCRED and optional admin pidfile.
 
 **③ Plugin plane:** PUT /internal/plugin/{id}/register registers Proxy master or an observer and holds the h2c connection as both lease and routesync stream ([node-proxy.md](node-proxy.md) [routesync and shared route views](node-proxy.md#route-synchronization)). First body frame is register{caps}; route_wake subscriptions can later send wake/route_barrier_ack. Response is hello(policy) → initial upserts → bookmark → live upsert/delete/barrier. Wake/ACK share a serialized upstream writer.
