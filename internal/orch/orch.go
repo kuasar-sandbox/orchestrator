@@ -2379,6 +2379,11 @@ func (o *Orchestrator) prepareSandboxLaunch(ctx context.Context, sb *types.Sandb
 		// admission. Request-owned fields and immutable node defaults are still
 		// checked here; inherited fields and capacity arrive asynchronously from
 		// the exact runner's task-local E/S reader.
+		if capacity := spec.Resource.Capacity; capacity != nil && capacity.CPU != nil {
+			if err := sandboxcfg.ValidateCPUCapacity(*capacity.CPU); err != nil {
+				return nil, fmt.Errorf("%w: %v", api.ErrBadRequest, err)
+			}
+		}
 		if _, err := o.resolveNetwork(tmpl.Profile, spec.Network, o.cfg.Sandbox.Network.Hostname); err != nil {
 			return nil, err
 		}

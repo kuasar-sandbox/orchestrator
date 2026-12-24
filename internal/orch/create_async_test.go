@@ -12,6 +12,7 @@ import (
 	"github.com/kuasar-sandbox/orchestrator/internal/api"
 	"github.com/kuasar-sandbox/orchestrator/internal/config"
 	"github.com/kuasar-sandbox/orchestrator/internal/routesync"
+	"github.com/kuasar-sandbox/orchestrator/internal/sandboxcfg"
 	"github.com/kuasar-sandbox/orchestrator/internal/store"
 	"github.com/kuasar-sandbox/orchestrator/internal/types"
 	"github.com/kuasar-sandbox/orchestrator/internal/vswitch"
@@ -156,6 +157,25 @@ func createRequestFixture(t *testing.T, o *Orchestrator, marker string) api.Crea
 		TimeoutSec: 60,
 		Metadata:   map[string]string{"test-key": "test-value"},
 		EnvVars:    map[string]string{"TEST_ENV": "test-value"},
+	}
+}
+
+func TestCreateRejectsImpossibleCPUCapacityBeforeLaunch(t *testing.T) {
+	lc := &countingLauncher{}
+	o, ctx := newAsyncConnectTestOrchestrator(t, &config.Config{}, lc)
+	vs := &checkpointVS{}
+	o.vs = vs
+	req := createRequestFixture(t, o, "b")
+	req.Metadata[sandboxcfg.NsResource] = `{"capacity":{"cpu":99999},"allocatable":{"cpu":1}}`
+	for _, kind := range []types.Kind{types.KindImg, types.KindSbx, types.KindSnp} {
+		req.TemplateID = types.TemplateID{Profile: types.ProfileBare, Kind: kind, Ref: "manifest://" + strings.Repeat("a", 64)}.String()
+		created, err := o.Create(ctx, req)
+		if !errors.Is(err, api.ErrBadRequest) || !strings.Contains(err.Error(), "capacity.cpu") || created != nil {
+			t.Fatalf("%s: Create accepted=%v, error=%v, want invalid capacity", kind, created != nil, err)
+		}
+	}
+	if lc.starts.Load() != 0 || vs.attaches.Load() != 0 {
+		t.Fatalf("invalid capacity started %d units, attached %d ports", lc.starts.Load(), vs.attaches.Load())
 	}
 }
 

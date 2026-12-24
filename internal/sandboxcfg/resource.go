@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"runtime"
 	"strings"
 
 	rtconfig "github.com/kuasar-sandbox/sandboxer/pkg/config"
@@ -135,6 +136,20 @@ func MaterializedNodeResourcePolicy(policy NodeResourcePolicy) NodeResourcePolic
 	return policy
 }
 
+// ValidateCPUCapacity checks the Cloud Hypervisor KVM limit on the launch
+// node. Host core count and scheduling weights do not limit guest topology.
+func ValidateCPUCapacity(cpu int) error {
+	// Cloud Hypervisor v51.1 vmm/src/config.rs, MAX_SUPPORTED_CPUS.
+	limit := 255
+	if runtime.GOARCH == "amd64" {
+		limit = 8192
+	}
+	if cpu > limit {
+		return fmt.Errorf("resources.capacity.cpu=%d exceeds the Cloud Hypervisor limit of %d on %s", cpu, limit, runtime.GOARCH)
+	}
+	return nil
+}
+
 // ValidateNodeResourcePolicy rejects malformed conductor policy before the
 // daemon creates sockets, cgroups, networks, or runners.
 func ValidateNodeResourcePolicy(policy NodeResourcePolicy, dynamic bool) error {
@@ -147,6 +162,9 @@ func ValidateNodeResourcePolicy(policy NodeResourcePolicy, dynamic bool) error {
 	}
 	if policy.Capacity.CPU <= 0 {
 		return errors.New("sandbox.resources.capacity.cpu must be > 0")
+	}
+	if err := ValidateCPUCapacity(policy.Capacity.CPU); err != nil {
+		return err
 	}
 	capMem, err := positiveSize("sandbox.resources.capacity.memory", policy.Capacity.Memory)
 	if err != nil {
@@ -911,6 +929,9 @@ func ResolveResources(input ResourceResolveInput) (rtconfig.ResourcesConfig, err
 		return rtconfig.ResourcesConfig{}, errors.New("resources.capacity.cpu must be > 0")
 	}
 
+	if err := ValidateCPUCapacity(capacity.CPU); err != nil {
+		return rtconfig.ResourcesConfig{}, fmt.Errorf("%w: %v", ErrInvalidResourceRequest, err)
+	}
 	allocCPU := float64(capacity.CPU)
 	if input.Patch.Allocatable != nil && input.Patch.Allocatable.CPU != nil {
 		allocCPU = *input.Patch.Allocatable.CPU

@@ -294,6 +294,8 @@ These fields belong to Conductor configuration. Shared loading, path and environ
 | `sandbox.resources.network.pps` | `0` (unrestricted) | Virtio-net frame operations per second, independently for RX and TX; nonnegative integer |
 | `resource_listen` | Absent/not embedded | Sole controller endpoint source: socket resolves to absolute bind Listen and canonical SocketIdentity for ownership/inventory/lease/Sandbox YAML. Clients reach the same socket inode through its canonical path. enabled and tuning are in node-resource [resource_listen](#resource_listen). Omitted/disabled means static cgroups |
 
+The Cloud Hypervisor KVM ceiling is 8192 vCPUs on x86_64 and 255 on ARM64. The launch node rejects larger explicit requests before accepting Create. Host core count does not set this ceiling.
+
 <a id="diff-cow-qos"></a>
 
 ### Diffstore QoS
