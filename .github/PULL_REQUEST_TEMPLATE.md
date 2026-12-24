@@ -4,7 +4,8 @@
 
 ## Related issue
 
-<!-- Use "Closes #123" or link the relevant issue. -->
+<!-- If CONTRIBUTING.md requires a proposal, wait for a maintainer to accept the design and scope before opening even a draft PR. Link the proposal and the acceptance decision here.
+For other changes, use "Closes #123" or link the relevant issue when applicable. -->
 
 ## Validation
 
