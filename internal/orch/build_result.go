@@ -2,7 +2,9 @@ package orch
 
 import (
 	"fmt"
+	"strings"
 
+	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
 	"github.com/kuasar-sandbox/orchestrator/internal/types"
 )
 
@@ -14,12 +16,18 @@ func validateBuildResult(build *types.Build, result types.BuildResult) error {
 		return fmt.Errorf("build result has no build definition")
 	}
 	if result.Error != "" {
+		if result.PublishedStores != "" {
+			return fmt.Errorf("failed result claims published stores")
+		}
 		if result.Target.Kind != "" || result.Target.Memory || result.ImageRef != "" ||
 			result.SandboxRef != "" || result.SnapshotRef != "" ||
 			result.StartCmd != "" || result.ReadyCmd != "" {
 			return fmt.Errorf("failed build result must not contain a target, commands, or artifact")
 		}
 		return nil
+	}
+	if err := validatePublishedStores(build.Builder, result.PublishedStores); err != nil {
+		return err
 	}
 	if result.FailureStage != "" {
 		return fmt.Errorf("successful build result contains failure_stage")
@@ -108,4 +116,33 @@ func buildSourceMayInheritCommands(build *types.Build) bool {
 		return true
 	}
 	return template.Kind == types.KindSbx || template.Kind == types.KindSnp
+}
+
+// A worker may only report an ordered subset of the immutable selection.
+func validatePublishedStores(opts types.BuildOptions, actual string) error {
+	if opts.ManifestConfig == "" && opts.WritePolicy == "" && actual == "" {
+		return nil
+	}
+	// Typed registrations and hooks may keep spaces around a selector.
+	// The worker always reports canonical names in the requested order.
+	names, err := manifest.StoreNames(opts.ManifestConfig, opts.WritePolicy)
+	if err != nil {
+		return err
+	}
+	if actual == strings.Join(names, ",") {
+		return nil
+	}
+	if opts.WritePolicy != manifest.WriteAny || actual == "" {
+		return fmt.Errorf("incomplete or unexpected published stores")
+	}
+	remaining := strings.Split(actual, ",")
+	for _, name := range names {
+		if name == remaining[0] {
+			remaining = remaining[1:]
+			if len(remaining) == 0 {
+				return nil
+			}
+		}
+	}
+	return fmt.Errorf("invalid published stores")
 }

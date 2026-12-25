@@ -201,7 +201,8 @@ func runBuilder(args []string, log *slog.Logger) error {
 	}
 	res := builder.Run(workCtx, spec, vmmCgroup, reportPhase, log)
 	post := configsock.BuildResult{
-		Target: res.Target, ImageRef: res.ImageRef, SandboxRef: res.SandboxRef, SnapshotRef: res.SnapshotRef,
+		PublishedStores: res.PublishedStores,
+		Target:          res.Target, ImageRef: res.ImageRef, SandboxRef: res.SandboxRef, SnapshotRef: res.SnapshotRef,
 		StartCmd: res.StartCmd, ReadyCmd: res.ReadyCmd, Error: res.Error,
 	}
 	if err := retryBuildConfigSocket(taskCtx, log, "result", func(callCtx context.Context) error {

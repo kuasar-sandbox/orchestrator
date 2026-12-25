@@ -28,6 +28,7 @@ func TestBuildTriggerAssertionScopeAndStrictInput(t *testing.T) {
 		{name: "network empty", header: "X-Kuasar-Sandbox-Network", value: ``},
 		{name: "invalid gateway", header: "X-Kuasar-Sandbox-Network", value: `{"transit_gateway_ip":"bad"}`},
 		{name: "multiple network headers", header: "X-Kuasar-Sandbox-Network", value: `{}`, duplicate: true},
+		{name: "target plus manifest config", header: builderHeader, value: `{"target":{"kind":"sandbox"},"manifest_config":"store-b"}`},
 		{name: "target plus resources", header: builderHeader, value: `{"target":{"kind":"sandbox"},"resources":{"cpu":2}}`},
 		{name: "target plus referer", header: builderHeader, value: `{"target":{"kind":"sandbox"},"referer":{"enabled":false}}`},
 		{name: "target plus registry", header: builderHeader, value: `{"target":{"kind":"sandbox"},"registry":{"tls":{"insecure_skip_verify":true}}}`},

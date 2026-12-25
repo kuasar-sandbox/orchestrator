@@ -22,6 +22,11 @@ import (
 // the native dependency plan; staging paths never enter the published graph.
 func (p *buildPipeline) publishWorkspaceTarget(image *sandboxfile.FlattenedImage, cfg *rtconfig.SandboxConfig, portable *rtconfig.PortableSandboxConfig) (_ string, retErr error) {
 	a := p.artifacts
+	if a.stores != nil {
+		return p.publishStoreGraph(artifact.RoleSandbox, func(pub *artifact.Publisher) (artifact.PublishResult, error) {
+			return p.publishSelectedWorkspace(pub, cfg, portable)
+		})
+	}
 	var destination *artifact.Publisher
 	var err error
 	switch p.publication.ImageClassTarget {

@@ -157,6 +157,9 @@ func (t BuildTarget) ArtifactKind() Kind {
 // Build.Metadata, which configures artifact construction but is never recovered
 // from a retained Build row by a later canonical TemplateID Create.
 type BuildOptions struct {
+	// ManifestConfig selects comma-separated store.targets names for this Build.
+	ManifestConfig string `json:"manifest_config,omitempty" yaml:"manifest_config,omitempty"`
+	WritePolicy    string `json:"write_policy,omitempty" yaml:"write_policy,omitempty"`
 	// Target is immutable registration input. Nil means auto; resolution occurs
 	// in the tenant task after source-E defaults are available.
 	Target *BuildTarget `json:"target,omitempty" yaml:"target,omitempty"`
@@ -196,18 +199,20 @@ type BuildRegistryTLSOptions struct {
 // can finish unit/runtime cleanup without losing a successful result. None of
 // these fields contains tenant credentials.
 type BuildResult struct {
-	Target       BuildTarget `json:"target"`
-	ImageRef     string      `json:"image_ref,omitempty"`
-	SandboxRef   string      `json:"sandbox_ref,omitempty"`
-	SnapshotRef  string      `json:"snapshot_ref,omitempty"`
-	StartCmd     string      `json:"start_cmd,omitempty"`
-	ReadyCmd     string      `json:"ready_cmd,omitempty"`
-	Error        string      `json:"error,omitempty"`
-	FailureStage string      `json:"failure_stage,omitempty"`
+	PublishedStores string      `json:"published_stores,omitempty"`
+	Target          BuildTarget `json:"target"`
+	ImageRef        string      `json:"image_ref,omitempty"`
+	SandboxRef      string      `json:"sandbox_ref,omitempty"`
+	SnapshotRef     string      `json:"snapshot_ref,omitempty"`
+	StartCmd        string      `json:"start_cmd,omitempty"`
+	ReadyCmd        string      `json:"ready_cmd,omitempty"`
+	Error           string      `json:"error,omitempty"`
+	FailureStage    string      `json:"failure_stage,omitempty"`
 }
 
 // Build is one template build plus its retention-bounded status/index history.
 type Build struct {
+	PublishedStores        string // ordered target names confirmed by the publisher, never endpoints
 	ManifestKeyFingerprint string `json:"-"` // validated material identity, retained from the existing database column
 
 	WorkspacePlan []workspace.Prepared `json:"-"`

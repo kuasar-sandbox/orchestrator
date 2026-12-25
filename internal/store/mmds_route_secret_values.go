@@ -650,6 +650,7 @@ func (s *Store) PutBuildTerminal(ctx context.Context, build, cleanedRuntime *typ
 			terminal.FinishedUnix = current.FinishedUnix
 		}
 		terminal.PersistID, terminal.Kind = current.PersistID, current.Kind
+		terminal.PublishedStores = current.PublishedStores
 		terminal.StartCmd, terminal.ReadyCmd = current.StartCmd, current.ReadyCmd
 		terminal.Names, terminal.Aliases = current.Names, current.Aliases
 	} else if current.CancelRequestedUnix != 0 && current.ExecutionResult == nil {
@@ -658,7 +659,7 @@ func (s *Store) PutBuildTerminal(ctx context.Context, build, cleanedRuntime *typ
 		terminal.Names, terminal.Aliases = current.Names, current.Aliases
 	}
 	result, err := tx.ExecContext(ctx, `UPDATE builds SET
-		persist_id=?,kind=?,start_cmd=?,ready_cmd=?,status=?,reason=?,run_id='',
+		published_stores=?,persist_id=?,kind=?,start_cmd=?,ready_cmd=?,status=?,reason=?,run_id='',
 		names_json=?,aliases_json=?,metadata_json=?,execution_claimed=0,
 		execution_claimed_unix=0,phase='',phase_sandbox_id='',
 		runtime_vswitch_port='',runtime_floating_ip='',runtime_port_mac='',runtime_envd_access_token_enc='',runtime_prepare_json='',
@@ -666,7 +667,7 @@ func (s *Store) PutBuildTerminal(ctx context.Context, build, cleanedRuntime *typ
 		WHERE build_id=? AND template_id=? AND run_id=? AND status=? AND execution_claimed=? AND execution_claimed_unix=?
 		  AND runtime_vswitch_port=? AND runtime_floating_ip=? AND runtime_port_mac=?
 		  AND runtime_prepare_json=?`,
-		terminal.PersistID, string(terminal.Kind), terminal.StartCmd, terminal.ReadyCmd,
+		terminal.PublishedStores, terminal.PersistID, string(terminal.Kind), terminal.StartCmd, terminal.ReadyCmd,
 		string(terminal.Status), terminal.Reason, mjs(terminal.Names), mjs(terminal.Aliases),
 		mj(terminal.Metadata), terminal.FinishedUnix, terminal.BuildID, terminal.TemplateID, terminal.RunID, string(current.Status), current.ExecutionClaimed, current.ExecutionClaimedUnix, expectedPort, expectedIP, expectedMAC, expectedPrepare)
 	if err != nil {

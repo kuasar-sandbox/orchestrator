@@ -24,10 +24,15 @@ import (
 )
 
 func TestWorkspacePublishedGraphKeepsEveryLayer(t *testing.T) {
-	for _, target := range []string{"bundle", "store"} {
+	for _, target := range []string{"bundle", "store", "dual"} {
 		t.Run(target, func(t *testing.T) {
 			fixture := newPublicationFixture(t)
 			p := fixture.pipeline(t, "workspace-publication", fixture.localImageRef, nil, target == "bundle")
+			var mirror *publicationFixture
+			if target == "dual" {
+				mirror = newPublicationFixture(t)
+				selectBuildStores(t, p, fixture, mirror, "a,b", "all")
+			}
 			ctx, a := p.ctx, p.artifacts
 			image, err := p.openCurrentImage()
 			if err != nil {
@@ -86,7 +91,12 @@ func TestWorkspacePublishedGraphKeepsEveryLayer(t *testing.T) {
 			var parent fetch.Stream
 			var parentFile *artifact.OpenedFile
 			var path string
-			if target == "store" {
+			if target != "bundle" {
+				if mirror != nil {
+					if got := publicationManifestRoots(t, mirror.storeRoot); len(got) != 3 || !slices.Equal(got, publicationManifestRoots(t, fixture.storeRoot)) {
+						t.Fatalf("mirror graph %v", got)
+					}
+				}
 				if ref.Scheme != manifest.RefSchemeManifest {
 					t.Fatalf("store E %q", result)
 				}

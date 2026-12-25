@@ -56,10 +56,13 @@ type BuildStep struct {
 
 // BuildOptions contains durable, non-secret build-only controls.
 type BuildOptions struct {
-	Target    *BuildTarget
-	Resources *BuildResources
-	Referer   *BuildRefererOptions
-	Registry  *BuildRegistryOptions
+	// ManifestConfig selects comma-separated store.targets names for this Build.
+	ManifestConfig string
+	WritePolicy    string
+	Target         *BuildTarget
+	Resources      *BuildResources
+	Referer        *BuildRefererOptions
+	Registry       *BuildRegistryOptions
 }
 
 type BuildRefererOptions struct {

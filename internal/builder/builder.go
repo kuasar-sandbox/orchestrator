@@ -44,6 +44,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/kuasar-sandbox/orchestrator/internal/configsock"
@@ -65,13 +66,14 @@ func Run(parent context.Context, spec *configsock.BuildSpec, vmmCgroup *os.File,
 
 // Result mirrors orch.buildResult.
 type Result struct {
-	Target      types.BuildTarget `json:"target"`
-	ImageRef    string            `json:"image_ref,omitempty"`
-	SandboxRef  string            `json:"sandbox_ref,omitempty"`
-	SnapshotRef string            `json:"snapshot_ref,omitempty"`
-	StartCmd    string            `json:"start_cmd,omitempty"`
-	ReadyCmd    string            `json:"ready_cmd,omitempty"`
-	Error       string            `json:"error,omitempty"`
+	PublishedStores string            `json:"published_stores,omitempty"`
+	Target          types.BuildTarget `json:"target"`
+	ImageRef        string            `json:"image_ref,omitempty"`
+	SandboxRef      string            `json:"sandbox_ref,omitempty"`
+	SnapshotRef     string            `json:"snapshot_ref,omitempty"`
+	StartCmd        string            `json:"start_cmd,omitempty"`
+	ReadyCmd        string            `json:"ready_cmd,omitempty"`
+	Error           string            `json:"error,omitempty"`
 }
 
 type buildPipeline struct {
@@ -241,6 +243,15 @@ func (p *buildPipeline) run() (res Result) {
 		res.ImageRef = ref
 	default:
 		return fail(fmt.Errorf("unsupported resolved build target %+v", p.target))
+	}
+	if p.artifacts.stores != nil {
+		if err := p.ctx.Err(); err != nil {
+			return fail(err)
+		}
+		res.PublishedStores = strings.Join(p.artifacts.stores.ActiveStores(), ",")
+		if res.PublishedStores == "" {
+			return fail(fmt.Errorf("no complete publication"))
+		}
 	}
 	res.Target = p.target
 	res.StartCmd, res.ReadyCmd = p.startCmd, p.readyCmd

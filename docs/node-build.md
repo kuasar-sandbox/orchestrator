@@ -278,6 +278,32 @@ Build checkpoint Header/metadata accepts only `merge_ref`/`drop_caches` with tru
 
 Build temporary VMs and final template derive from one NetworkSpec: absent hostname uses build-short-ID temporarily and node sandbox hostname in the template, excluding the temporary name. Phase C stores final effective network metadata in its E so Create/restore remains self-describing without Build history. Precedence is current request, then artifact, then node/profile defaults. Image outputs have no Sandbox-metadata channel and cannot recover it from old retained Build rows; SBX/SNP use their E.
 
+### Select Store destinations per Build
+
+Define the named endpoints once in the node's `manifest.yaml`. Keep the existing chunker, encryption and tenant key settings.
+
+```yaml
+store:
+  endpoint: "read-fallback:unix:///run/store-a.sock,unix:///run/store-b.sock"
+  targets:
+    a: unix:///run/store-a.sock
+    b: unix:///run/store-b.sock
+  pool: 4
+  timeout: 30s
+```
+
+Supply the selection when registering with `POST /v3/templates`. Omit it on the subsequent `POST /v2/templates/{tid}/builds/{bid}`.
+
+```http
+X-Kuasar-Sandbox-Builder: {"manifest_config":"a,b","write_policy":"any"}
+```
+
+- Use `a`, `b` or `a,b` to select destinations by name. Omitting both fields retains the default endpoint and existing reuse behavior. The node rejects unknown, duplicated or empty names, duplicate endpoints and a policy without a selection. Keep name mappings stable while Builds are pending.
+- The default `all` requires every selected destination. `any` requires at least one destination to complete the entire Build publication. Writes run concurrently and wait for the participating operations to finish or time out. Incompatible generation or salt fails admission. A destination that fails any required stage drops out for the rest of that Build.
+- A ready status includes `"publishedStores":["b"]` if only B completed the example above. The list follows request order. It is absent for failures and unselected Builds. Retry with a new Build to fill missing copies. Earlier objects remain available for deduplication.
+- Existing source images are read through the configured reader and republished to the selected destinations even for a zero-step Build. Workspace and memory graphs must have all required Store dependencies on each reported destination. Retained remote parents are checked in place. Named files remain external. Image Bundle publication (`checkpoint.remote.manifest`) excludes Store selection.
+- Template IDs carry no routing information. Configure the optional `read-fallback:` syntax on every node that must read either copy, including the cache origin when using cache-ctl. Ordinary writes use the first endpoint. Two store-ctl processes sharing one data directory provide only one physical copy.
+
 <a id="execution-and-publication"></a>
 
 ## Target-aware execution and publication

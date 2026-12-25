@@ -443,6 +443,18 @@ func buildSandboxNamespaces(metadata map[string]string) []string {
 }
 
 func (o *Orchestrator) validateBuildOptions(opts types.BuildOptions, fromTemplate bool) error {
+	if opts.ManifestConfig != "" || opts.WritePolicy != "" {
+		if o.cfg.Checkpoint.Remote.Manifest {
+			return fmt.Errorf("%w: store selection requires Manifest Store image publication", api.ErrBadRequest)
+		}
+		cfg, err := rtconfig.LoadManifestConfig(o.cfg.ManifestConfig)
+		if err != nil {
+			return fmt.Errorf("load builder manifest config: %w", err)
+		}
+		if _, err := cfg.Store.ResolveStores(opts.ManifestConfig, opts.WritePolicy); err != nil {
+			return fmt.Errorf("%w: %v", api.ErrBadRequest, err)
+		}
+	}
 	if opts.Target != nil {
 		if err := opts.Target.Validate(); err != nil {
 			return fmt.Errorf("%w: %v", api.ErrBadRequest, err)
@@ -1047,6 +1059,7 @@ func buildTerminalOutcome(b *types.Build, res *buildResult, runErr error) {
 		return
 	}
 	b.StartCmd, b.ReadyCmd = res.StartCmd, res.ReadyCmd
+	b.PublishedStores = res.PublishedStores
 	b.Status, b.Reason = types.BuildReady, ""
 	b.Names = appendUnique(b.Names, b.PersistID)
 	b.Aliases = appendUnique(b.Aliases, b.PersistID)
@@ -1488,7 +1501,8 @@ func directImageBuildResult(build *types.Build, imageBundleLocation bool) (*buil
 	if imageBundleLocation {
 		return nil, false, nil
 	}
-	if build == nil || build.FromImage != "" || build.FromTemplate == "" || len(build.Steps) != 0 {
+	// An existing reference proves nothing about its presence on selected stores.
+	if build == nil || build.Builder.ManifestConfig != "" || build.FromImage != "" || build.FromTemplate == "" || len(build.Steps) != 0 {
 		return nil, false, nil
 	}
 	template, err := types.ParseTemplateID(build.FromTemplate)
@@ -2323,6 +2337,8 @@ func (o *Orchestrator) buildSpecForPending(ctx context.Context, pend *pendingBui
 		FromTemplateRef:             fromTemplateRef,
 		FromTemplateKind:            fromTemplateKind,
 		RequestedTarget:             cloneBuildTarget(b.Builder.Target),
+		ManifestTargets:             b.Builder.ManifestConfig,
+		WritePolicy:                 b.Builder.WritePolicy,
 		RefLocations:                refLocations,
 		CheckpointMode:              o.cfg.Checkpoint.Mode,
 		CheckpointRefLocationParent: checkpointParent,

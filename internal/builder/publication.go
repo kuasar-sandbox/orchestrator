@@ -66,6 +66,7 @@ func resolveBuildPublicationPlan(spec *configsock.BuildSpec) (BuildPublicationPl
 }
 
 type buildPublicationResources struct {
+	stores      *manifest.MultiStoreWriter
 	cfg         *rtconfig.ManifestConfig
 	storage     *artifact.ProcessStorage
 	keyFn       ingest.CustomerKeyFunc
@@ -113,6 +114,18 @@ func (p *buildPipeline) preparePublication() error {
 		}
 	}()
 
+	if p.spec.ManifestTargets != "" {
+		if plan.ImageClassTarget != ImageClassManifestStore {
+			return errors.New("store selection requires Manifest Store image publication")
+		}
+		resources.stores, err = cfg.NewMultiStoreWriter(p.ctx, p.spec.ManifestTargets, p.spec.WritePolicy, func(name string, cause error) {
+			p.log.Warn("build store unavailable", "bid", p.spec.BuildID, "store", name, "err", cause)
+			p.progress("store %q unavailable during publication", name)
+		})
+		if err != nil {
+			return fmt.Errorf("build publication: %w", err)
+		}
+	}
 	if plan.ImageClassTarget == ImageClassCheckpointBundleLocation {
 		// Validate the parent without minting the real publication name. The
 		// actual name is minted immediately before each image-class publication.
@@ -138,6 +151,9 @@ func (r *buildPublicationResources) Close() error {
 		return nil
 	}
 	err := r.storage.Close()
+	if r.stores != nil {
+		err = errors.Join(err, r.stores.Close())
+	}
 	clear(r.customerKey[:])
 	return err
 }
@@ -187,6 +203,9 @@ func (p *buildPipeline) openCurrentImage() (*sandboxfile.FlattenedImage, error) 
 }
 
 func (p *buildPipeline) publishManifestSource(role artifact.LogicalRole, source sparse.Source) (string, error) {
+	if p.artifacts.stores != nil {
+		return p.publishSelectedSource(role, source)
+	}
 	publisher, err := artifact.NewManifestPublisher(
 		p.artifacts.storage, p.artifacts.cfg, p.artifacts.locations, nil,
 	)
@@ -266,7 +285,7 @@ func (p *buildPipeline) publishImageClassSource(role artifact.LogicalRole, sourc
 }
 
 func (p *buildPipeline) publishCurrentImageManifest() (ref string, retErr error) {
-	if p.baseImageRef != "" {
+	if p.baseImageRef != "" && (p.artifacts == nil || p.artifacts.stores == nil) {
 		parsed, err := manifest.ParseRef(p.baseImageRef)
 		if err != nil {
 			return "", fmt.Errorf("build publication: existing image ref: %w", err)

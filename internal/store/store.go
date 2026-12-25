@@ -163,6 +163,7 @@ CREATE TABLE IF NOT EXISTS builds (
   resources_memory   INTEGER NOT NULL,
   resources_storage  INTEGER NOT NULL DEFAULT 0,
   metadata_json     TEXT NOT NULL DEFAULT '{}',
+  published_stores TEXT NOT NULL DEFAULT '',
   builder_json      TEXT NOT NULL DEFAULT '{}',
   instance_config_enc TEXT NOT NULL,
   waiting_unix      INTEGER NOT NULL DEFAULT 0,
@@ -301,6 +302,10 @@ func Open(path string, box *secretbox.Box) (*Store, error) {
 			db.Close()
 			return nil, fmt.Errorf("store: drop obsolete build enforcement column: %w", err)
 		}
+	}
+	if err := ensureColumn(ctx, db, "builds", "published_stores", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		db.Close()
+		return nil, err
 	}
 	if err := ensureColumn(ctx, db, "builds", "runtime_prepare_json", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		db.Close()
@@ -1894,7 +1899,7 @@ func (s *Store) Delete(ctx context.Context, id string) error {
 var buildCols = `build_id,template_id,persist_id,api_secret_hash,api_secret_enc,manifest_key_hash,manifest_key_enc,profile,kind,
   from_image,from_template,start_cmd,ready_cmd,steps_json,status,reason,run_id,names_json,aliases_json,created_unix,registry_auth_enc,
   registration_image_repo,registration_registry_auth_enc,registration_mmds_routes_digest,registration_mmds_values_digest,registration_request_digest,cluster_group,
-  resources_cpu,resources_memory,resources_storage,metadata_json,builder_json,instance_config_enc,
+  resources_cpu,resources_memory,resources_storage,metadata_json,builder_json,instance_config_enc,published_stores,
   waiting_unix,waiting_sequence,execution_claimed,execution_claimed_unix,phase,phase_sandbox_id,
   runtime_vswitch_port,runtime_floating_ip,runtime_port_mac,runtime_envd_access_token_enc,runtime_prepare_json,execution_result_json,finished_unix,cancel_requested_unix,delete_requested_unix`
 
@@ -1906,7 +1911,7 @@ func (s *Store) scanBuild(row interface{ Scan(...any) error }) (*types.Build, er
 	if err := row.Scan(&b.BuildID, &b.TemplateID, &b.PersistID, &apiHash, &apiEnc, &manifestHash, &manifestEnc, &profile, &kind,
 		&b.FromImage, &b.FromTemplate, &b.StartCmd, &b.ReadyCmd, &steps, &status, &b.Reason, &b.RunID, &names, &aliases, &b.CreatedUnix, &raEnc,
 		&b.RegistrationImageRepo, &registrationRAEnc, &b.RegistrationMMDSRoutesDigest, &b.RegistrationMMDSValuesDigest, &b.RegistrationRequestDigest, &b.ClusterGroup,
-		&b.Resources.CPU, &b.Resources.Memory, &b.Resources.Storage, &meta, &builder, &instanceConfigEnc,
+		&b.Resources.CPU, &b.Resources.Memory, &b.Resources.Storage, &meta, &builder, &instanceConfigEnc, &b.PublishedStores,
 		&b.WaitingUnix, &b.WaitingSequence, &executionClaimed, &b.ExecutionClaimedUnix, &b.Phase, &b.PhaseSandboxID,
 		&b.RuntimeVswitchPort, &b.RuntimeFloatingIP, &b.RuntimePortMAC, &runtimeEnvdAccessTokenEnc, &b.RuntimePrepareJSON, &executionResultJSON, &b.FinishedUnix, &b.CancelRequestedUnix, &b.DeleteRequestedUnix); err != nil {
 		return nil, err
@@ -1968,10 +1973,10 @@ const buildInsertSQL = `
 	INSERT INTO builds (build_id,template_id,persist_id,api_secret_hash,api_secret_enc,manifest_key_hash,manifest_key_enc,profile,kind,
 	  from_image,from_template,start_cmd,ready_cmd,steps_json,status,reason,run_id,names_json,aliases_json,created_unix,registry_auth_enc,
 	  registration_image_repo,registration_registry_auth_enc,registration_mmds_routes_digest,registration_mmds_values_digest,registration_request_digest,cluster_group,
-	  resources_cpu,resources_memory,resources_storage,metadata_json,builder_json,instance_config_enc,
+	  resources_cpu,resources_memory,resources_storage,metadata_json,builder_json,instance_config_enc,published_stores,
 	  waiting_unix,waiting_sequence,execution_claimed,execution_claimed_unix,phase,phase_sandbox_id,
 	  runtime_vswitch_port,runtime_floating_ip,runtime_port_mac,runtime_envd_access_token_enc,runtime_prepare_json,execution_result_json,finished_unix,cancel_requested_unix,delete_requested_unix)
-	VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+	VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
 
 const buildUpsertSQL = buildInsertSQL + `
 	ON CONFLICT(build_id) DO UPDATE SET
@@ -1984,7 +1989,7 @@ const buildUpsertSQL = buildInsertSQL + `
 	  registry_auth_enc=excluded.registry_auth_enc, cluster_group=excluded.cluster_group,
 	  resources_cpu=excluded.resources_cpu, resources_memory=excluded.resources_memory,
 	  resources_storage=excluded.resources_storage,
-	  metadata_json=excluded.metadata_json, builder_json=excluded.builder_json,
+	  metadata_json=excluded.metadata_json, builder_json=excluded.builder_json,published_stores=excluded.published_stores,
 	  instance_config_enc=excluded.instance_config_enc,
 	  waiting_unix=excluded.waiting_unix, waiting_sequence=excluded.waiting_sequence,
 	  execution_claimed=excluded.execution_claimed,
@@ -2075,7 +2080,7 @@ func (s *Store) prepareBuildWrite(b *types.Build) ([]any, error) {
 		mjs(b.Names), mjs(b.Aliases), b.CreatedUnix, raEnc,
 		b.RegistrationImageRepo, registrationRAEnc, b.RegistrationMMDSRoutesDigest, b.RegistrationMMDSValuesDigest, b.RegistrationRequestDigest, b.ClusterGroup,
 		b.Resources.CPU, b.Resources.Memory, b.Resources.Storage,
-		mj(b.Metadata), mb(b.Builder), instanceConfigEnc, b.WaitingUnix, b.WaitingSequence,
+		mj(b.Metadata), mb(b.Builder), instanceConfigEnc, b.PublishedStores, b.WaitingUnix, b.WaitingSequence,
 		boolInt(b.ExecutionClaimed), b.ExecutionClaimedUnix,
 		b.Phase, b.PhaseSandboxID,
 		b.RuntimeVswitchPort, b.RuntimeFloatingIP, b.RuntimePortMAC, runtimeEnvdAccessTokenEnc, b.RuntimePrepareJSON, executionResultJSON, b.FinishedUnix, b.CancelRequestedUnix, b.DeleteRequestedUnix,

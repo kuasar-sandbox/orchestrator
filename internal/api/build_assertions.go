@@ -57,7 +57,7 @@ func parseBuildTriggerAssertions(h http.Header) (*sandboxcfg.NetworkSpec, *types
 		if err != nil {
 			return nil, nil, err
 		}
-		if options.Target == nil || options.Resources != nil || options.Referer != nil || options.Registry != nil {
+		if options.ManifestConfig != "" || options.WritePolicy != "" || options.Target == nil || options.Resources != nil || options.Referer != nil || options.Registry != nil {
 			return nil, nil, fmt.Errorf("trigger-time builder configuration is deprecated; only a repeated registered target is accepted")
 		}
 		// Require canonical keys so case aliases cannot replace an earlier

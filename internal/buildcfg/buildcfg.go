@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
 	"github.com/kuasar-sandbox/orchestrator/internal/strictjson"
 	"github.com/kuasar-sandbox/orchestrator/internal/types"
 )
@@ -49,10 +50,12 @@ func Marshal(opts types.BuildOptions) (string, error) {
 }
 
 type optionsInput struct {
-	Target    json.RawMessage `json:"target"`
-	Resources json.RawMessage `json:"resources"`
-	Referer   json.RawMessage `json:"referer"`
-	Registry  json.RawMessage `json:"registry"`
+	WritePolicy    json.RawMessage `json:"write_policy"`
+	ManifestConfig json.RawMessage `json:"manifest_config"`
+	Target         json.RawMessage `json:"target"`
+	Resources      json.RawMessage `json:"resources"`
+	Referer        json.RawMessage `json:"referer"`
+	Registry       json.RawMessage `json:"registry"`
 }
 
 func parseOptions(raw []byte) (types.BuildOptions, error) {
@@ -68,6 +71,21 @@ func parseOptions(raw []byte) (types.BuildOptions, error) {
 		return types.BuildOptions{}, fmt.Errorf("builder configuration must be a JSON object")
 	}
 	var out types.BuildOptions
+	if len(input.WritePolicy) > 0 {
+		if err := json.Unmarshal(input.WritePolicy, &out.WritePolicy); err != nil || out.WritePolicy == "" {
+			return types.BuildOptions{}, fmt.Errorf("%s.write_policy must be all or any", NsBuilder)
+		}
+	}
+	if len(input.ManifestConfig) > 0 || out.WritePolicy != "" {
+		if err := json.Unmarshal(input.ManifestConfig, &out.ManifestConfig); err != nil {
+			return types.BuildOptions{}, fmt.Errorf("%s.manifest_config must be a string when selecting stores", NsBuilder)
+		}
+		names, err := manifest.StoreNames(out.ManifestConfig, out.WritePolicy)
+		if err != nil {
+			return types.BuildOptions{}, err
+		}
+		out.ManifestConfig = strings.Join(names, ",")
+	}
 	if len(input.Target) != 0 {
 		if bytes.Equal(bytes.TrimSpace(input.Target), []byte("null")) {
 			return types.BuildOptions{}, fmt.Errorf("%s.target must not be null", NsBuilder)

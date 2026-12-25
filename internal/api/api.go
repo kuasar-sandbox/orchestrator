@@ -1330,6 +1330,9 @@ func (a *API) buildStatus(w http.ResponseWriter, r *http.Request) {
 	if b.Phase != "" {
 		resp["phase"] = map[string]any{"name": b.Phase, "sandboxID": b.PhaseSandboxID}
 	}
+	if b.Status == types.BuildReady && b.PublishedStores != "" {
+		resp["publishedStores"] = strings.Split(b.PublishedStores, ",")
+	}
 	if b.Reason != "" {
 		resp["reason"] = map[string]any{"message": b.Reason}
 	}

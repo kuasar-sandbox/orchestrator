@@ -311,6 +311,32 @@ Build 临时 VM 与最终模板使用同一 NetworkSpec resolver；未声明 hos
   Create/restore 仍可恢复逻辑网络。IMG 没有 Sandbox metadata 通道，只使用当前 Create/group/node
   配置，绝不从 retention 内旧 Build row 回填；SBX/SNP 长期权威是自身 E。
 
+### 每次 Build 选择 Store
+
+在节点的 `manifest.yaml` 中集中配置目标。分块、加密和租户密钥沿用现有配置。
+
+```yaml
+store:
+  endpoint: "read-fallback:unix:///run/store-a.sock,unix:///run/store-b.sock"
+  targets:
+    a: unix:///run/store-a.sock
+    b: unix:///run/store-b.sock
+  pool: 4
+  timeout: 30s
+```
+
+仅在注册 `POST /v3/templates` 时指定目标。后续触发 `POST /v2/templates/{tid}/builds/{bid}` 时省略这两个字段。
+
+```http
+X-Kuasar-Sandbox-Builder: {"manifest_config":"a,b","write_policy":"any"}
+```
+
+- 可选 `a`、`b` 或 `a,b`。两个字段都省略时沿用默认端点和现有复用逻辑。未知、重复或空名称、重复端点、只给策略不给目标都会被拒绝。任务排队期间应保持名称映射稳定。
+- 默认 `all` 要求全部成功。`any` 要求至少一个目标完成本次 Build 的所有必要发布阶段。各端并发写入，等待参与操作结束或超时。generation 或 salt 不一致会导致准入失败。某端一旦在必要阶段失败，本次 Build 后续阶段不再使用该端。
+- 上例若只有 B 成功，ready 状态会带上 `"publishedStores":["b"]`。列表按请求顺序返回。失败或未选目标时省略。补齐副本需要发起新 Build，已上传的对象可去重。
+- 即使没有构建步骤，也会通过现有读端读取源镜像并发布到所选目标。Workspace 和内存快照会逐端确认 Store 依赖完整，包括原地保留的远程父对象。命名位置文件仍在外部。镜像 Bundle 发布模式（`checkpoint.remote.manifest`）不接受 Store 选择。
+- Template ID 不含路由信息。需要读取任一副本的节点可配置 `read-fallback:`，启用 cache-ctl 时也要配置缓存的 origin。常规写入走首个端点。两个 store-ctl 共用同一数据目录时只有一份物理副本。
+
 <a id="execution-and-publication"></a>
 
 ## 按目标执行与发布

@@ -324,6 +324,15 @@ func (p *buildPipeline) publishSnapshot(bundle string) (string, error) {
 	// Sandboxer applies mode only to new payloads and preserves each existing
 	// artifact carrier, including mixed E/S. ImageClass has its own publisher.
 	p.progress("publishing template checkpoint snapshot")
+	if p.artifacts != nil && p.artifacts.stores != nil && p.publication.CheckpointClassTarget == CheckpointClassManifestStore {
+		return p.publishStoreGraph(artifact.RoleSnapshot, func(pub *artifact.Publisher) (artifact.PublishResult, error) {
+			configured, e := pub.WithMode(p.spec.CheckpointMode)
+			if e != nil {
+				return artifact.PublishResult{}, e
+			}
+			return configured.PublishFrozen(p.ctx, artifact.FrozenPublishSource{Reference: bundle}, artifact.RewriteOptions{})
+		})
+	}
 	args, err := publishCheckpointArtifactArgs(p.spec, p.publication.CheckpointClassTarget, bundle)
 	if err != nil {
 		return "", err
@@ -335,6 +344,13 @@ func (p *buildPipeline) publishSnapshot(bundle string) (string, error) {
 	report, err := artifact.DecodePublishReport(out, artifact.RoleSnapshot)
 	if err != nil {
 		return "", err
+	}
+	if p.artifacts != nil && p.artifacts.stores != nil {
+		if err := p.artifacts.stores.RunOnStores(p.ctx, func(name string) error {
+			return p.verifyStoreRefs(name, report)
+		}); err != nil {
+			return "", err
+		}
 	}
 	ref := report.SnapshotRef
 	p.progress("published template checkpoint snapshot: %s", ref)

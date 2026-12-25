@@ -263,6 +263,8 @@ type Provider interface {
 // everything its target-selected import/materialize/capture pipeline needs.
 // Secrets ride in BuildTaskSpec.Env, never on disk.
 type BuildSpec struct {
+	ManifestTargets  string             `json:"manifest_targets,omitempty"`
+	WritePolicy      string             `json:"write_policy,omitempty"`
 	BuildID          string             `json:"build_id"`
 	Profile          string             `json:"profile"`
 	RunID            string             `json:"run_id,omitempty"`
