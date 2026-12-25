@@ -66,9 +66,12 @@ func TestCheckpointCleanupFailureRetainsMarkerAndRestartRetries(t *testing.T) {
 	restarted.vs = f.vs
 	proof := filepath.Join(t.TempDir(), "cleanup.args")
 	checkpointCleanupTool(t, restarted, "printf '%s\\n' \"$@\" > '"+proof+"'\n")
+	// Startup can run another GC pass after releasing RunDir. Preserve
+	// the arguments from the cleanup that actually precedes removal.
+	beforeRemoval := proof + ".before-removal"
 	restarted.removeSandboxRunDir = func(path string) error {
-		if _, err := os.Stat(proof); err != nil {
-			return errors.New("RunDir removal preceded checkpoint cleanup")
+		if err := os.Rename(proof, beforeRemoval); err != nil {
+			return fmt.Errorf("capture cleanup arguments before RunDir removal: %w", err)
 		}
 		return os.RemoveAll(path)
 	}
@@ -80,7 +83,7 @@ func TestCheckpointCleanupFailureRetainsMarkerAndRestartRetries(t *testing.T) {
 	if err != nil || row.RunDir != "" || row.ResumeSource != f.sb.ResumeSource || row.State != types.StatePaused {
 		t.Fatalf("restart did not finish exact owner: %+v %v", row, err)
 	}
-	args, err := os.ReadFile(proof)
+	args, err := os.ReadFile(beforeRemoval)
 	if err != nil {
 		t.Fatal(err)
 	}
