@@ -256,6 +256,7 @@ node worker 统计一次.
 | `workspace list` / `attach` / `export` | 查看已声明的磁盘、向运行中沙箱的空盘位接盘，或从已暂停沙箱导出具名磁盘。需要磁盘属主的 `E2B_API_KEY`（[Workspace 存储](sandbox-lifecycle_zh.md#workspace-storage)）。 |
 | `builder status` / `builder cancel <build-id>` / `builder delete <transient-template-id> [--cancel]` | 查看持久用量、transient ID、操作意图与 claim; 取消执行或删除一条 Build 记录 ([取消与删除 Build 记录](node-build_zh.md#cancel-and-delete-a-build-record)) |
 | `config` | 配置规范化/校验,或输出带注释骨架 |
+| `maintenance` | [独立节点计划维护](#maintenance)，支持排空、封闭和恢复接单 |
 | `manifest-key` | `add`/`remove`/`check`/`list`:create/build/import 凭据对白名单管理([密钥与归属模型(APISecret + ManifestKey 凭据对,加密存 sqlite)](node-proxy_zh.md#credential-model);集群下另由 registry 租约写入,[集群接入(node-link)](cluster_zh.md#node-attachment)) |
 | `group apply` | 通过 Node 业务 API 读取一次并条件应用 Group JSON；根凭据单独安装（[Node Group 权威](cluster_zh.md#node-group-权威)） |
 | `export-sandbox` / `import-sandbox` | 暂停沙箱转模板 / 跨机迁移([Artifact lifecycle、转模板与迁移](sandbox-lifecycle_zh.md#capture-and-pause)) |
@@ -287,6 +288,21 @@ export E2B_DOMAIN=sandboxes.example.com        # 生产(TLS, DNS / TLS)
 ```
 
 集群中直接维护 Group 时，在每个目标 Node 通过 `manifest-key add` 安装同一租户凭据对，再执行 `group apply`。可选 Placer 则可通过 Registry/NodeLink 在受信 Group 导入中原子安装/续期凭据对。Node 仅连接 Registry 不会自动获得凭据，完整顺序见[最小集群配置](cluster_zh.md#minimum-cluster)。
+
+<a id="maintenance"></a>
+
+## 独立节点计划维护
+
+独立部署的 Conductor 通过本机管理 socket 执行计划维护，已接入 NodeLink 的节点拒绝这组切换。默认地址为 `/run/sandbox/node-ctl.socket`。自定义 `paths.config_socket` 时设置 `NODE_CTL_SOCKET`，或在命令后追加 `--socket PATH`。访问受 socket 权限（0600）和可选的 `paths.admin_pidfile` 白名单保护。
+
+1. 执行 `node-ctl maintenance drain`。Conductor 持久记录 `draining`，停止接收新建、导入、恢复、自动唤醒及 Build 注册和触发。已入队的 Build 继续调度。用户仍可查询、暂停、导出、删除沙箱及取消 Build。
+2. 轮询 `node-ctl maintenance status`。暂停或删除运行中的沙箱，等待构建和写回完成。对仍生效的 Live 发布，确认不再需要后撤回或等待过期。等待超时不会强杀任务。
+3. 排空后执行 `node-ctl maintenance seal`。Conductor 在禁止新写入的同时复核所有阻塞项，成功后持久记录 `sealed`。**仅当命令成功且同时返回 `phase=sealed`、`drained=true` 时才可进入计划停机流程**。冲突时 CLI 返回非零退出码并输出当前 JSON 状态。排除阻塞项再重试。单次状态查询不能作为停机依据。
+4. 重启时保留数据库、密钥和制品目录，确认恢复完成、凭据有效且网络正常后执行 `node-ctl maintenance resume` 恢复接单。该命令也可用于取消维护。重复执行 `drain` 会保持已有的封闭状态。旧库首次升级时初始化为 `running`，以后每次启动均在开放监听前恢复原阶段。回退到旧版 Conductor 后维护标记将不再生效。
+
+本机接口为 `GET /internal/admin/maintenance`。切换阶段使用同一路径的 `PUT`，请求体示例为 `{"phase":"draining"}`。状态冲突返回 HTTP 409，启动恢复期间返回 503。封闭后业务 API 写入及本机管理变更均返回 503，仍可只读核验凭据。
+
+JSON 中的 `sandboxes` 包含清理未完成的沙箱。`builds` 等于 `queuedBuilds` 与 `runningBuilds` 之和，后者含运行归属或删除尚未清理的 Build。`ownedRuns` 统计已分配、正在退出或持有内存的单元。`livePublications` 和 `liveSessions` 表示 Live 依赖。`inflight` 统计仍在执行的写请求及后台任务占用的保护计数，一次操作可能占用多项。未分配的预热单元和已完成持久化及清理的暂停沙箱可以保留。
 
 <a id="conductor-command"></a>
 

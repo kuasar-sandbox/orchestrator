@@ -20,6 +20,15 @@ import (
 )
 
 func TestBuildCancelBeforeRunBindingRetainsExactUnitFence(t *testing.T) {
+	testBuildCancelBeforeRunBinding(t, false)
+}
+
+func TestMaintenanceQueuedBuildStillDispatchedAndCancelable(t *testing.T) {
+	testBuildCancelBeforeRunBinding(t, true)
+}
+
+func testBuildCancelBeforeRunBinding(t *testing.T, drain bool) {
+	t.Helper()
 	cfg := buildNetworkTestConfig()
 	cfg.Paths.RunRoot, cfg.Paths.BaseRoot = t.TempDir(), t.TempDir()
 	cfg.Units.Builder, cfg.Builder.TotalTimeoutSec = "sandbox-builder@.service", 120
@@ -56,6 +65,12 @@ func TestBuildCancelBeforeRunBindingRetainsExactUnitFence(t *testing.T) {
 	b := registerTriggerTestBuild(t, o, key)
 	if err := o.TriggerBuild(ctx, key, b.TemplateID, b.BuildID, api.TriggerSpec{FromImage: "registry.test/hang:v1"}, api.BuildAuth{}); err != nil {
 		t.Fatal(err)
+	}
+	if drain {
+		got, err := o.Maintenance(ctx, "draining")
+		if err != nil || got.Drained || got.QueuedBuilds != 1 || got.RunningBuilds != 0 {
+			t.Fatal(got, err)
+		}
 	}
 	poolDone = make(chan struct{})
 	go func() { defer close(poolDone); o.BuildPool(ctx, time.Hour) }()
@@ -95,6 +110,12 @@ func TestBuildCancelBeforeRunBindingRetainsExactUnitFence(t *testing.T) {
 	row, err := o.st.GetBuild(ctx, b.BuildID)
 	if err != nil || row.RunID != "" || !row.ExecutionClaimed || owner == nil || owner.cancelExecution == nil {
 		t.Fatalf("prebinding ownership = %+v, %v", row, err)
+	}
+	if drain {
+		got, err := o.Maintenance(ctx, "")
+		if err != nil || got.Drained || got.Builds != 1 {
+			t.Fatal(got, err)
+		}
 	}
 	// Commit the action and notify its sole owner under the event fence,
 	// matching requestBuildAction's cancellation-first transaction boundary.

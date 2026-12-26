@@ -159,6 +159,11 @@ func (o *Orchestrator) newRegisteredBuild(ctx context.Context, apiKey string, sp
 // RegisterBuild handles POST /v3/templates (e2b v2 build system): record a
 // registered build; the base image + start command arrive at trigger time.
 func (o *Orchestrator) RegisterBuild(ctx context.Context, apiKey string, spec api.RegisterSpec) (*types.Build, error) {
+	endAdmission, admitted := o.maintenance.begin(true)
+	if !admitted {
+		return nil, api.ErrResourceUnavailable
+	}
+	defer endAdmission()
 	return o.newRegisteredBuild(ctx, apiKey, spec)
 }
 
@@ -166,6 +171,11 @@ func (o *Orchestrator) RegisterBuild(ctx context.Context, apiKey string, spec ap
 // image + steps + e2b start command and queue the build for the pool. Bare
 // builds reject start/ready commands and always produce an image.
 func (o *Orchestrator) TriggerBuild(ctx context.Context, apiKey, tid, bid string, spec api.TriggerSpec, auth api.BuildAuth) error {
+	endAdmission, admitted := o.maintenance.begin(true)
+	if !admitted {
+		return api.ErrResourceUnavailable
+	}
+	defer endAdmission()
 	if err := validateBuildIDRequest(bid); err != nil {
 		return err
 	}
@@ -706,6 +716,11 @@ func (o *Orchestrator) BuildPool(ctx context.Context, interval time.Duration) {
 	t := time.NewTicker(interval)
 	defer t.Stop()
 	runPass := func() {
+		finishPass, ok := o.BeginMaintenanceWrite()
+		if !ok {
+			return
+		}
+		defer finishPass()
 		now := time.Now()
 		if err := o.reapRequestedBuilds(ctx); err != nil {
 			o.log.Warn("retry requested build deletion", "err", err)

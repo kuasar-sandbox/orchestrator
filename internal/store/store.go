@@ -36,6 +36,11 @@ type Store struct {
 }
 
 const schema = `
+CREATE TABLE IF NOT EXISTS node_maintenance (
+ id INTEGER PRIMARY KEY CHECK (id=1),
+ phase TEXT NOT NULL CHECK (phase IN ('running','draining','sealed'))
+);
+INSERT OR IGNORE INTO node_maintenance(id,phase) VALUES (1,'running');
 CREATE TABLE IF NOT EXISTS node_group_sequence (id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL CHECK(revision>=0));
 INSERT OR IGNORE INTO node_group_sequence(id,revision) VALUES(1,0);
 CREATE TABLE IF NOT EXISTS node_groups (
