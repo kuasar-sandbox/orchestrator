@@ -143,13 +143,22 @@ func (s *liveService) reconcile(ctx context.Context) error {
 // hold its lifecycle lock for the duration of a slow storage operation.
 func (s *liveService) finishLiveSession(ctx context.Context, sid string, l store.LiveSession) error {
 	o := s.o
+	// Acquire the cleanup guard before removing the durable session. The
+	// asynchronous lookup can wait on the SID lock after the last reader
+	// disappears and must keep a maintenance seal from racing that handoff.
+	finish, err := o.acceptedOps.Begin(ctx)
+	if err != nil {
+		return err
+	}
 	removed, err := o.st.FinishLive(ctx, l)
 	if err != nil || !removed {
+		finish()
 		return err
 	}
 	// Only the last reader of a logically deleted checkpoint needs a
 	// fresh cleanup pass. Recheck the current incarnation in the worker.
 	s.wg.Go(func() {
+		defer finish()
 		unlock := o.lifecycle.Lock(sid)
 		defer unlock()
 		sb, err := o.st.Get(ctx, sid)

@@ -214,6 +214,15 @@ func TestLiveResetKeepsRetainedPublication(t *testing.T) {
 }
 
 func TestLiveLastReaderReschedulesPausedCleanup(t *testing.T) {
+	testLiveLastReaderCleanup(t, false)
+}
+
+func TestMaintenanceLastLiveReaderCleanupHandoff(t *testing.T) {
+	testLiveLastReaderCleanup(t, true)
+}
+
+func testLiveLastReaderCleanup(t *testing.T, drain bool) {
+	t.Helper()
 	ctx := t.Context()
 	f, p, root := retainedLiveFixture(t, false)
 	o, id := f.o, f.sb.ID
@@ -254,8 +263,25 @@ func TestLiveLastReaderReschedulesPausedCleanup(t *testing.T) {
 		t.Fatal("initial sweep missed a pinned root", err)
 	}
 	service := &liveService{o: o}
+	unlock := func() {}
+	if drain {
+		if status, err := o.Maintenance(ctx, "draining"); err != nil || status.LiveSessions != 1 {
+			t.Fatal(status, err)
+		}
+		// Force the window between durable session removal and deferred
+		// cleanup. The final reader is gone but cleanup still owns the SID.
+		unlock = sync.OnceFunc(o.lifecycle.Lock(id))
+		defer unlock()
+	}
 	if err = service.finishLiveSession(ctx, id, l); err != nil {
 		t.Fatal(err)
+	}
+	if drain {
+		got, err := o.Maintenance(ctx, "sealed")
+		if !errors.Is(err, configsock.ErrMaintenanceConflict) || got.Drained || got.LiveSessions != 0 || got.Inflight == 0 {
+			t.Fatal(got, err)
+		}
+		unlock()
 	}
 	service.wg.Wait()
 	deadline, cancel := context.WithTimeout(ctx, 5*time.Second)
