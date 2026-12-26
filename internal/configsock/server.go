@@ -490,6 +490,8 @@ type Deps struct {
 	BuilderActionAdmin           BuilderActionAdmin
 	BuilderAdmissionAdmin        BuilderAdmissionAdmin
 	ResourcePressureAdmin        ResourcePressureAdmin
+	MaintenanceAdmin             MaintenanceAdmin
+	MaintenanceReady             <-chan struct{} // closed after startup recovery and listener binding
 	MaxMMDSRouteSecretValueBytes int
 	API                          http.Handler     // api plane (e2b control plane + export/import); the fallback
 	AdminPidfile                 string           // optional PID allowlist gating the admin plane ("" => socket perms only)
@@ -583,10 +585,17 @@ func (s *Server) router() http.Handler {
 	mux.HandleFunc("POST "+PathRunSandboxResult, s.handleSandboxResult)
 	mux.HandleFunc("POST "+PathRunBuildResult, s.handleBuildResult)
 	mux.HandleFunc("POST "+PathRunBuildPhase, s.handleBuildPhase)
+	if s.deps.MaintenanceAdmin != nil {
+		mux.HandleFunc("GET "+PathAdminMaintenance, s.handleMaintenance)
+		mux.HandleFunc("PUT "+PathAdminMaintenance, s.handleMaintenance)
+	}
+	guard := func(pattern string, handler http.HandlerFunc) {
+		mux.Handle(pattern, GuardWrites(s.deps.MaintenanceAdmin, handler))
+	}
 	mux.HandleFunc(PathAdminManifestKey, s.handleAdminKeys) // GET=list, POST=add/remove/check
 	if s.deps.BuilderActionAdmin != nil {
-		mux.HandleFunc("POST "+PathAdminBuildCancel, s.handleAdminBuildAction)
-		mux.HandleFunc("DELETE "+PathAdminBuildDelete, s.handleAdminBuildAction)
+		guard("POST "+PathAdminBuildCancel, s.handleAdminBuildAction)
+		guard("DELETE "+PathAdminBuildDelete, s.handleAdminBuildAction)
 	}
 	if s.deps.ResourcePressureAdmin != nil {
 		mux.HandleFunc("GET "+PathAdminResourcePressure, s.handleAdminResourcePressure)
@@ -595,11 +604,11 @@ func (s *Server) router() http.Handler {
 		mux.HandleFunc("GET "+PathAdminBuilderAdmission, s.handleAdminBuilderAdmission)
 	}
 	if s.deps.MMDSRouteSecretAdmin != nil {
-		mux.HandleFunc(PathAdminMMDSRouteSecretPut, s.handleAdminMMDSRouteSecretPut)
-		mux.HandleFunc(PathAdminMMDSRouteSecretDelete, s.handleAdminMMDSRouteSecretDelete)
+		guard(PathAdminMMDSRouteSecretPut, s.handleAdminMMDSRouteSecretPut)
+		guard(PathAdminMMDSRouteSecretDelete, s.handleAdminMMDSRouteSecretDelete)
 	}
 	if s.deps.GuestHold != nil && s.deps.Plugins != nil {
-		mux.HandleFunc("POST /internal/plugin/{id}/hold", s.handleGuestHold)
+		guard("POST /internal/plugin/{id}/hold", s.handleGuestHold)
 	}
 	if s.deps.RouteSource != nil && s.deps.Plugins != nil {
 		mux.HandleFunc(routesync.PluginRegisterPattern, s.handlePluginRegister) // plugin plane: register + route stream
@@ -1039,6 +1048,16 @@ func (s *Server) handleAdminKeys(w http.ResponseWriter, r *http.Request) {
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.ManifestKey == "" {
 			writeJSON(w, http.StatusBadRequest, &AdminKeyResponse{Op: req.Op, Error: "manifest_key required"})
 			return
+		}
+		// The CLI sends credential verification via POST. Keep this read
+		// available to the administrator before the node leaves maintenance.
+		if req.Op != "check" && s.deps.MaintenanceAdmin != nil {
+			done, ok := s.deps.MaintenanceAdmin.BeginMaintenanceWrite()
+			if !ok {
+				writeJSON(w, http.StatusServiceUnavailable, &AdminKeyResponse{Op: req.Op, Error: "node sealed for maintenance"})
+				return
+			}
+			defer done()
 		}
 		resp := s.adminOp(r.Context(), req)
 		code := http.StatusOK

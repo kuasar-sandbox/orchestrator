@@ -93,6 +93,8 @@ func main() {
 			log.Info("checkpoint garbage collection deferred", "err", err)
 			os.Exit(checkpointCleanupDeferredExitCode)
 		}
+	case "maintenance":
+		err = maintenanceCmd(os.Args[2:], os.Stdout)
 	case "manifest-key":
 		err = manifestKeyCmd(os.Args[2:], log)
 	case "workspace":
@@ -119,7 +121,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: node-ctl {conductor|proxy|telemetry|run-sandbox|run-builder|config|manifest-key|workspace|group|export-sandbox|withdraw-live|import-sandbox|checkpoint-cleanup|resource|builder} [args]\n       node-ctl --version")
+	fmt.Fprintln(os.Stderr, "usage: node-ctl {conductor|proxy|telemetry|run-sandbox|run-builder|config|manifest-key|maintenance|workspace|group|export-sandbox|withdraw-live|import-sandbox|checkpoint-cleanup|resource|builder} [args]\n       node-ctl --version")
 	os.Exit(2)
 }
 

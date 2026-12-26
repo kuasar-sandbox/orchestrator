@@ -60,6 +60,7 @@ type vsClient interface {
 }
 
 type Orchestrator struct {
+	maintenance  maintenanceGate
 	liveRuntime  liveRuntimeDigest
 	groupMu      sync.Mutex // orders Group commits, snapshots and transient reports
 	groupSubs    map[uint64]chan routesync.GroupEvent
@@ -2003,6 +2004,7 @@ func (o *Orchestrator) ensureResumeAcceptedPreparedFrom(
 	}()
 
 	var waiting pausedRetirementWait
+	var finishAdmission func()
 retryAdmission:
 	sb, err := o.st.Get(ctx, sid)
 	if err != nil {
@@ -2084,6 +2086,14 @@ retryAdmission:
 		}
 		return cloneSandbox(sb), attempt, nil
 	case types.StatePaused:
+		if finishAdmission == nil {
+			var admitted bool
+			finishAdmission, admitted = o.maintenance.begin(true)
+			if !admitted {
+				return nil, nil, api.ErrResourceUnavailable
+			}
+			defer finishAdmission()
+		}
 		if sb.Import != nil && !sb.Import.EverRan && sb.Import.Root != nil && sb.Import.Root.Expired(time.Now().UnixMilli()) {
 			return nil, nil, api.ErrWorkspaceConflict
 		}
@@ -2823,6 +2833,10 @@ func (o *Orchestrator) Reaper(ctx context.Context, interval time.Duration) {
 		case <-ctx.Done():
 			return
 		case tick := <-t.C:
+			finish, ok := o.BeginMaintenanceWrite()
+			if !ok {
+				continue
+			}
 			// Collect past-deadline sandboxes (read-only scan), then pause them
 			// after the scan — pauseSandbox writes the store, which must not run
 			// while RangeByState's read cursor is open.
@@ -2850,6 +2864,7 @@ func (o *Orchestrator) Reaper(ctx context.Context, interval time.Duration) {
 			if err := o.reapTerminalHistory(ctx, tick); err != nil {
 				o.log.Warn("reaper prune terminal history", "err", err)
 			}
+			finish()
 		}
 	}
 }

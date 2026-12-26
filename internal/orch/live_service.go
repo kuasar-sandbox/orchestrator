@@ -174,6 +174,11 @@ func (s *liveService) finishLiveSession(ctx context.Context, sid string, l store
 
 func (s *liveService) admit(ctx context.Context, conn *net.TCPConn, deadline time.Time) int {
 	o := s.o
+	finish, ok := o.BeginMaintenanceWrite()
+	if !ok {
+		return 503
+	}
+	defer finish()
 	cfg := o.cfg.Checkpoint.LiveListen
 	cfg.Defaults()
 	c, err := livewire.Accept(conn, cfg.AdvertisedAddr)

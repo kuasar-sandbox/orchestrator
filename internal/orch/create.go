@@ -17,6 +17,11 @@ import (
 )
 
 func (o *Orchestrator) Create(ctx context.Context, req api.CreateReq) (*types.Sandbox, error) {
+	endAdmission, admitted := o.maintenance.begin(true)
+	if !admitted {
+		return nil, api.ErrResourceUnavailable
+	}
+	defer endAdmission()
 	if err := types.ValidateIdleTimeout(req.IdleTimeout); err != nil {
 		return nil, fmt.Errorf("%w: %v", api.ErrBadRequest, err)
 	}

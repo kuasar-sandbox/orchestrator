@@ -656,6 +656,11 @@ func (o *Orchestrator) importSandboxWithKeyOptions(
 	options api.ImportOptions,
 	mmdsImport standaloneMMDSImport,
 ) (*types.Sandbox, error) {
+	endAdmission, admitted := o.maintenance.begin(true)
+	if !admitted {
+		return nil, api.ErrResourceUnavailable
+	}
+	defer endAdmission()
 	if targetID != "" && !types.ValidLocalSandboxID(targetID) {
 		return nil, fmt.Errorf("import-sandbox: invalid target sandbox ID: %w", api.ErrBadRequest)
 	}

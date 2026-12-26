@@ -80,6 +80,9 @@ func Run(parent context.Context, cfg *publicconfig.Conductor, nodeCtlExecutable 
 		cfg.Sandbox.Network.Switch,
 		vswitch.WithTapFDSocket(cfg.Sandbox.Network.TapFDSocket),
 	), runtime.Files, logger)
+	if err := core.RestoreMaintenance(ctx); err != nil {
+		return fmt.Errorf("restore maintenance: %w", err)
+	}
 	core.SetExecutables(executables)
 	core.SetMetrics(mx)
 	core.SetLifecycleContext(ctx)
@@ -115,6 +118,7 @@ func Run(parent context.Context, cfg *publicconfig.Conductor, nodeCtlExecutable 
 			return err
 		}
 	}
+	apiHandler = configsock.GuardWrites(core, apiHandler)
 	if err := core.RestoreRunPoolIdentities(ctx); err != nil {
 		return fmt.Errorf("restore run pool identities: %w", err)
 	}
@@ -202,7 +206,11 @@ func Run(parent context.Context, cfg *publicconfig.Conductor, nodeCtlExecutable 
 		// enter the native reader. Start itself must never wait for startup.
 		close(startedExtension.statsReady)
 	}
+	// The local socket is needed during Build recovery. Wait until the API
+	// listener is bound before an admin can authorize shutdown or resume.
+	maintenanceReady := make(chan struct{})
 	configServer := configsock.New(cfg.Paths.ConfigSocket, configsock.Deps{
+		MaintenanceReady: maintenanceReady, MaintenanceAdmin: core,
 		Provider: core, Admin: core, MMDSRouteSecretAdmin: core, GuestHold: core, BuilderAdmissionAdmin: core, BuilderActionAdmin: core, ResourcePressureAdmin: core,
 		MaxMMDSRouteSecretValueBytes: cfg.MMDS.Routes.MaxSecretValueBytes,
 		API:                          apiHandler, AdminPidfile: cfg.Paths.AdminPidfile,
@@ -254,6 +262,7 @@ func Run(parent context.Context, cfg *publicconfig.Conductor, nodeCtlExecutable 
 		return fmt.Errorf("listen %s: %w", cfg.API.Listen, err)
 	}
 	logger.Info("node-ctl conductor serving API", "listen", cfg.API.Listen, "domain", cfg.API.Domain)
+	close(maintenanceReady)
 	return appnet.Serve(ctx, listener, apiHandler, runtime.APITLS)
 }
 

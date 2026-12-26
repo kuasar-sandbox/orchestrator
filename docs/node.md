@@ -184,6 +184,7 @@ Proxy master can register an optional stats_socket. Each worker pushes Prometheu
 | `workspace list` / `attach` / `export` | Inspect declared disks, attach a disk to an empty slot on a running sandbox, or export a named disk from a paused sandbox. Requires the owner's `E2B_API_KEY` ([Workspace storage](sandbox-lifecycle.md#workspace-storage)). |
 | `builder status` / `builder cancel <build-id>` / `builder delete <transient-template-id> [--cancel]` | Inspect durable usage, transient IDs, operation intent and claims; cancel execution or delete one Build record ([Cancel and delete a Build record](node-build.md#cancel-and-delete-a-build-record)) |
 | `config` | Normalize/validate configuration or print a commented template |
+| `maintenance` | Drain, seal and resume a [standalone node](#maintenance) |
 | `manifest-key` | `add`/`remove`/`check`/`list`: manage credential-pair allowlisting for create/build/import ([Credentials and ownership: encrypted APISecret/ManifestKey pairs](node-proxy.md#credential-model)); Registry also writes leased entries ([Cluster integration (node-link)](cluster.md#node-attachment)) |
 | `group apply` | Read once and conditionally apply Group JSON through the Node business API; install roots separately ([Node Group authority](cluster.md#node-group-authority)) |
 | `export-sandbox` / `import-sandbox` | Promote paused sandboxes to templates or migrate them ([Artifact capture, templates and migration](sandbox-lifecycle.md#capture-and-pause)) |
@@ -215,6 +216,21 @@ export E2B_DOMAIN=sandboxes.example.com        # Production (TLS, DNS / TLS)
 ```
 
 For direct Group maintenance in cluster mode, install the same tenant pair on each intended Node through `manifest-key add`, then use `group apply`. The optional Placer can instead install/renew the pair atomically with a trusted Group import through Registry/NodeLink. Merely connecting a Node does not provision credentials; see the [minimum cluster setup](cluster.md#minimum-cluster).
+
+<a id="maintenance"></a>
+
+## Standalone node maintenance
+
+Use the local admin socket to prepare a **standalone** Conductor for planned shutdown. A node connected through NodeLink rejects these transitions. Set `NODE_CTL_SOCKET` or append `--socket PATH` for a custom `paths.config_socket`. The default is `/run/sandbox/node-ctl.socket`. Access requires the socket permissions (0600) and, when configured, the `paths.admin_pidfile` allowlist.
+
+1. Run `node-ctl maintenance drain`. Conductor persists `draining` and stops accepting new sandboxes, imports, resumes, automatic wakes, Build registrations and triggers. Already queued Builds can still run. Users can query, pause, export or delete sandboxes and cancel Builds.
+2. Poll `node-ctl maintenance status`. Pause or delete running sandboxes, wait for active Builds and writeback, and withdraw unused Live publications or wait for expiry. Conductor never kills work to meet a deadline.
+3. Run `node-ctl maintenance seal` once drained. A successful seal rechecks blockers while excluding new writes and persists `sealed`. Proceed with planned shutdown only on success with **both** `phase=sealed` and `drained=true`. A conflict returns the current JSON status and a nonzero exit code. Recheck before retrying. A status read alone cannot authorize shutdown.
+4. Preserve the database, keys and artifact locations across restart. Verify recovery, credentials and connectivity, then run `node-ctl maintenance resume` to admit work. This also cancels a planned drain. Repeating `drain` on a sealed node keeps it sealed. An existing database starts at `running` on first upgrade. Subsequent restarts restore its phase before opening listeners. Older Conductor versions do not enforce the marker.
+
+The local endpoint is `GET /internal/admin/maintenance` for status and `PUT` on the same path with a JSON body such as `{"phase":"draining"}`. It returns HTTP 409 for a blocked transition and 503 during startup recovery. While sealed, business API writes and local admin mutations return 503. Read-only credential checks remain available.
+
+The JSON counters describe blockers. `sandboxes` includes unfinished cleanup, `builds` equals `queuedBuilds` plus `runningBuilds` (including retained execution or deletion work), and `ownedRuns` counts assigned, retiring or memory-holding units. `livePublications` and `liveSessions` track Live dependencies. `inflight` counts active write and background-operation guards. One operation can hold several guards. Unassigned warm units and fully persisted paused sandboxes can remain.
 
 <a id="conductor-command"></a>
 
