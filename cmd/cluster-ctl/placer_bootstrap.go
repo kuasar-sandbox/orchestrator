@@ -137,12 +137,16 @@ func retryHTTP2Shutdown(err error) bool {
 	case *http2.GoAwayError:
 		return e != nil && e.ErrCode == http2.ErrCodeNo
 	}
-	// net/http's bundled HTTP/2 uses a private GoAwayError with no public
-	// marker or As method. Check its exact type identity and code, never its
-	// message. Keep the existing Transport/ALPN configuration; unknown shapes
-	// fail closed, and the real HTTP/2 regression guards toolchain changes.
+	// Go 1.27 moved net/http's private GOAWAY error into an internal
+	// package. Match the exact identities and wire code on both versions.
 	v := reflect.ValueOf(err)
-	if v.Kind() != reflect.Struct || v.Type().PkgPath() != "net/http" || v.Type().Name() != "http2GoAwayError" {
+	if v.Kind() != reflect.Struct {
+		return false
+	}
+	typ := v.Type()
+	bundled := typ.PkgPath() == "net/http" && typ.Name() == "http2GoAwayError"
+	internal := typ.PkgPath() == "net/http/internal/http2" && typ.Name() == "GoAwayError"
+	if !bundled && !internal {
 		return false
 	}
 	code := v.FieldByName("ErrCode")

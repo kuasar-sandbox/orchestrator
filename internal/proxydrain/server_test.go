@@ -277,6 +277,9 @@ func TestDrainWaitsForCompleteStreamingResponse(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer response.Body.Close()
+			if protocol == "h2c" && response.ProtoMajor != 2 {
+				t.Fatalf("protocol = %s, want cleartext HTTP/2", response.Proto)
+			}
 			<-entered
 			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 			defer cancel()

@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"golang.org/x/net/http2"
-	"golang.org/x/net/http2/h2c"
 )
 
 // ErrForcedClose identifies a drain that exhausted its original deadline.
@@ -49,18 +48,18 @@ func New(ctx context.Context, handler http.Handler, tlsConfig *tls.Config, ready
 	s.http = &http.Server{ReadHeaderTimeout: 10 * time.Second, BaseContext: func(net.Listener) context.Context { return ctx }}
 	if tlsConfig != nil {
 		s.http.TLSConfig = tlsConfig.Clone()
+		if err := http2.ConfigureServer(s.http, &http2.Server{}); err != nil {
+			return nil, err
+		}
+	} else {
+		// Keep prior-knowledge h2c connections on the server we drain.
+		// On Go 1.27 the hijacking h2c handler serves them on a separate
+		// server that never receives our Shutdown notification.
+		s.http.Protocols = new(http.Protocols)
+		s.http.Protocols.SetHTTP1(true)
+		s.http.Protocols.SetUnencryptedHTTP2(true)
 	}
-	// ConfigureServer registers the same HTTP/2 connection set for TLS and h2c.
-	// Its shutdown hook sends GOAWAY to both; net/http alone does not track h2c.
-	h2 := &http2.Server{}
-	if err := http2.ConfigureServer(s.http, h2); err != nil {
-		return nil, err
-	}
-	guard := s.guard(handler)
-	s.http.Handler = guard
-	if tlsConfig == nil {
-		s.http.Handler = h2c.NewHandler(guard, h2)
-	}
+	s.http.Handler = s.guard(handler)
 	s.trackContexts()
 	return s, nil
 }
