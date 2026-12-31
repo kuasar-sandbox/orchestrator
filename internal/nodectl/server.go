@@ -681,6 +681,12 @@ const maxAdminListPageEntries = 1024
 
 func (s *Server) handleAdminList(req *Message) *Message {
 	reservations := s.State.ReservationViews()
+	// Keep the original identity fields aligned with the projected rows until
+	// the page bounds are known. Use the same cursor as ReservationView.Key.
+	sort.Slice(reservations, func(i, j int) bool {
+		a, b := &reservations[i], &reservations[j]
+		return clientKey(a.ClientID, a.SandboxID) < clientKey(b.ClientID, b.SandboxID)
+	})
 	views := make([]ReservationView, 0, len(reservations))
 	for _, r := range reservations {
 		lastReport := int64(0)
@@ -698,7 +704,6 @@ func (s *Server) handleAdminList(req *Message) *Message {
 		})
 	}
 
-	sort.Slice(views, func(i, j int) bool { return views[i].Key() < views[j].Key() })
 	if req.ListLimit < 0 {
 		return &Message{Type: TypeError, Msg: "admin_list list_limit must not be negative"}
 	}
@@ -724,6 +729,9 @@ func (s *Server) handleAdminList(req *Message) *Message {
 	capacity := len(views) - start
 	if capacity > limit {
 		capacity = limit
+	}
+	if capacity > 0 {
+		s.cacheCoordinator().attachReclaimStats(reservations[start:start+capacity], views[start:start+capacity])
 	}
 	page := make([]ReservationView, 0, capacity)
 	for start+len(page) < len(views) && len(page) < limit {
