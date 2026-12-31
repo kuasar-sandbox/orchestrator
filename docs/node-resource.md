@@ -602,6 +602,20 @@ low-water intents, recovery-pending and legacy participant counts. Pool snapshot
 and `node.cache.*` telemetry keep cache capacity/allocation separate from Guest
 memory; an omitted cache cap is reported as unlimited rather than divided by zero.
 
+#### Cache reclaim counters
+
+Paginated `node-ctl resource list` includes `cache_reclaim` for coordinated
+runtimes. Subtract two samples only for the same `client_id` and `stats_id`.
+Reconnects preserve the counters. A controller restart or a new runtime
+starts a new history. Completions count when the node accepts them.
+
+- `completed_tasks` includes partial and zero returns. Subtract `yield_tasks`
+  (shortage-driven tasks) to get the autonomous count, including probes.
+- `total_returned_bytes` counts actual returns. Growth never subtracts from it.
+- `reported_evicted_clean_pages` counts reported 4 KiB Clean page removals,
+  including evictions before rollback. If `unreported_tasks` increases,
+  missing or out-of-range reports make the page delta incomplete.
+
 <a id="pool-growth-limits"></a>
 
 ### Growth limits and numeric validation

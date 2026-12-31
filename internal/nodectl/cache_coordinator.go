@@ -39,6 +39,14 @@ type cacheReclaimMember struct {
 	lastIssued                 uint64
 	lastAttempt                time.Time
 	growthPending              bool
+	stats                      resource.CacheReclaimView
+}
+
+func newCacheReclaimMember(runID, cid string, pid int, pool *State) *cacheReclaimMember {
+	return &cacheReclaimMember{
+		runID: runID, sid: cid, pid: pid, pool: pool,
+		stats: resource.CacheReclaimView{StatsID: NewToken()},
+	}
 }
 
 // CacheCoordinator serializes intent, authority and completion decisions for
@@ -240,6 +248,20 @@ func (m *cacheReclaimMember) receive(in *resource.CacheReclaimState, current uin
 	if err := m.updateIntent(d.Intent); err != nil {
 		return nil, err
 	}
+	// Count only on the candidate member. Failed settlement discards the copy.
+	m.stats.CompletedTasks++
+	if d.Task.Source == resource.CacheReclaimYield {
+		m.stats.YieldTasks++
+	}
+	m.stats.TotalReturnedBytes += returned
+	// A backing rollback can restore capacity after evictions. Bound the
+	// report by the authorized shrink, not by the bytes actually returned.
+	if pages := d.EvictedCleanPages; pages != nil && *pages <= d.Task.MaxBytes/4096 {
+		m.stats.ReportedEvictedCleanPages += *pages
+	} else {
+		m.stats.UnreportedTasks++
+	}
+
 	// StateSync's current baseline is authoritative, not historical Done.Current.
 	// The live update path cannot have grown while completion is unacknowledged.
 	if recover {
@@ -266,7 +288,9 @@ func (c *CacheCoordinator) Admit(spec AdmitSpec, in *resource.CacheReclaimState)
 	if in != nil {
 		m := c.members[r.ClientID]
 		if m == nil || m.runID != in.RunID {
-			c.members[r.ClientID] = &cacheReclaimMember{runID: in.RunID, sid: r.ClientID, pid: r.PeerPID, pool: c.state.forClient(r.ClientID, r.SandboxID), growthPending: in.Current != r.CacheReservation}
+			m = newCacheReclaimMember(in.RunID, r.ClientID, r.PeerPID, c.state.forClient(r.ClientID, r.SandboxID))
+			m.growthPending = in.Current != r.CacheReservation
+			c.members[r.ClientID] = m
 		}
 	} else {
 		// State.Admit has already validated a new/replayed lifecycle. A new
@@ -295,7 +319,7 @@ func (c *CacheCoordinator) Sync(spec SyncSpec, in *resource.CacheReclaimState) (
 			return Reservation{}, nil, resource.CacheReclaimResult{}, fmt.Errorf("cache reclaim live identity changed")
 		}
 		if m == nil {
-			next = &cacheReclaimMember{runID: in.RunID, sid: clientKey(spec.ClientID, spec.SandboxID), pid: spec.PeerPID, pool: c.state.forClient(spec.ClientID, spec.SandboxID)}
+			next = newCacheReclaimMember(in.RunID, clientKey(spec.ClientID, spec.SandboxID), spec.PeerPID, c.state.forClient(spec.ClientID, spec.SandboxID))
 		} else {
 			next = cloneCacheMember(m)
 		}
@@ -636,6 +660,26 @@ func (c *CacheCoordinator) scheduleLocked(now time.Time) {
 	}
 	for _, m := range probes {
 		issue(m, resource.CacheReclaimAutonomous, m.intent.Bytes)
+	}
+}
+
+// attachReclaimStats joins only one candidate page. Reservations were copied
+// separately, so verify the live identity before copying the counters.
+// No pool locks, sorting or frame encoding under the coordinator lock.
+func (c *CacheCoordinator) attachReclaimStats(reservations []Reservation, views []ReservationView) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for i, r := range reservations {
+		if r.Provisional || !r.CacheCoordinated || r.Role != resource.RoleRuntime {
+			continue
+		}
+		m := c.members[r.ClientID]
+		if m == nil || m.pid != r.PeerPID {
+			continue
+		}
+		if runID, err := resource.CacheReclaimRunFromFeatures(r.ClientFeatures); err == nil && runID == m.runID {
+			views[i].CacheReclaim = new(m.stats)
+		}
 	}
 }
 

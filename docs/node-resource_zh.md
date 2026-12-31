@@ -584,6 +584,19 @@ outbox，再发新许可。已知缓存上限保守独立占账；无法确认�
 回收速率、在途量、低水位保留意图、恢复等待与旧参与者。池快照和 `node.cache.*` 指标
 分开显示缓存容量/已授量和 Guest 内存；缓存容量省略时表示不限，不产生虚假的百分比分母。
 
+#### 缓存回收统计
+
+`node-ctl resource list` 的分页响应为参与协调的运行实例提供 `cache_reclaim`。
+只对 `client_id` 和 `stats_id` 均相同的两次采样求差。重连保留累计值，
+控制器重启或运行实例更换后重新计数。任务按节点接受完成结果的时间计入。
+
+- `completed_tasks` 包含部分返还和零返还，减去短缺让渡次数 `yield_tasks`
+  即得主动回收次数，含重新探测。
+- `total_returned_bytes` 累加实际返还字节，后续扩容不冲减。
+- `reported_evicted_clean_pages` 累加有效上报的 4 KiB Clean 页淘汰次数，
+  包含物理回滚前的淘汰。`unreported_tasks` 增加时，存在缺报或越界上报，
+  该区间的页数增量仅覆盖有效上报。
+
 <a id="pool-growth-limits"></a>
 
 ### 增长限速与数值校验
