@@ -724,16 +724,25 @@ func testServiceRealImageReplacement(t *testing.T, scenario serviceScenario) {
 			if rolledBack.InplaceRestart.Result != "failed" || rolledBack.InplaceRestart.LastError == "" || !rolledBack.Ready || !rolledBack.ServiceReady || rolledBack.BootID != initialBoot || len(rolledBack.Instances) != 1 || rolledBack.Data != "serving" {
 				t.Fatalf("preparation failure did not preserve A: %+v", rolledBack)
 			}
-			expectedError := map[string]string{
-				"initialization": "fixture candidate initialization failed",
-				"configuration":  "Configure changed a required takeover setting",
-				"control":        "EOF",
-				"worker":         "context deadline exceeded",
-			}[scenario.preparationFault]
-			errorMatches := strings.Contains(rolledBack.InplaceRestart.LastError, expectedError)
+			var errorMatches bool
 			if scenario.preparationFault == "control" {
-				errorMatches = strings.Contains(rolledBack.InplaceRestart.LastError, "read unixpacket") &&
-					(errorMatches || strings.Contains(rolledBack.InplaceRestart.LastError, "connection reset by peer"))
+				// Go 1.27's ReadMsgUnix returns io.EOF directly. Earlier Go
+				// versions wrap it in net.OpError. Check individual errors
+				// joined during rollback, never an arbitrary EOF substring.
+				for line := range strings.SplitSeq(rolledBack.InplaceRestart.LastError, "\n") {
+					if line == io.EOF.Error() || (strings.HasPrefix(line, "read unixpacket") &&
+						(strings.HasSuffix(line, ": EOF") || strings.HasSuffix(line, ": connection reset by peer"))) {
+						errorMatches = true
+						break
+					}
+				}
+			} else {
+				expectedError := map[string]string{
+					"initialization": "fixture candidate initialization failed",
+					"configuration":  "Configure changed a required takeover setting",
+					"worker":         "context deadline exceeded",
+				}[scenario.preparationFault]
+				errorMatches = expectedError != "" && strings.Contains(rolledBack.InplaceRestart.LastError, expectedError)
 			}
 			if !errorMatches {
 				t.Fatalf("candidate fault %s took a different failure path: %s", scenario.preparationFault, rolledBack.InplaceRestart.LastError)
